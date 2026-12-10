@@ -86,7 +86,7 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
     cudf::ast::tree tree;
     std::vector<std::unique_ptr<cudf::scalar>> scalars;
     const auto& expr = createAstFromSubfieldFilters(
-        filters, tree, scalars, rowType, decimalTypes);
+        filters, tree, scalars, rowType, {.decimalTypes = decimalTypes});
     auto options =
         cudf::io::parquet_reader_options::builder(cudf::io::source_info(path))
             .build();
