@@ -321,9 +321,7 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
   }
 
   static int64_t getSkippedStridesStat(const std::shared_ptr<Task>& task) {
-    VELOX_NYI(
-        "RuntimeStats not yet implemented for the cudf CudfHiveConnector");
-    // return getTableScanRuntimeStats(task)["skippedStrides"].sum;
+    return getTableScanRuntimeStat(task, "skippedStrides");
   }
 
   static int64_t getSkippedSplitsStat(const std::shared_ptr<Task>& task) {
@@ -776,8 +774,11 @@ TEST_F(TableScanTest, abandonPreloadedSplits) {
 }
 
 // A filter that no row group can satisfy prunes every row group of the split,
-// leaving no row group passes to read.
+// leaving no row group passes to read, whether the host test or cuDF's
+// statistics pass rules them out.
 TEST_F(TableScanTest, filterPrunesAllRowGroups) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
   auto rowType = ROW({"c0"}, {BIGINT()});
   // One row group per vector, all holding values well below the filter bound.
   std::vector<RowVectorPtr> vectors = {
@@ -811,29 +812,43 @@ TEST_F(TableScanTest, filterPrunesAllRowGroups) {
                   .endTableScan()
                   .planNode();
 
-  auto task =
-      AssertQueryBuilder(duckDbQueryRunner_)
-          .plan(plan)
-          .splits(makeCudfHiveConnectorSplits({filePath}))
-          .assertResults(
-              fmt::format("SELECT c0 FROM tmp WHERE c0 = {}", kUnmatchedValue));
+  for (const auto* hostPruning : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .plan(plan)
+            .splits(makeCudfHiveConnectorSplits({filePath}))
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                CudfHiveConfig::kHostRowGroupPruningSession,
+                hostPruning)
+            .assertResults(
+                fmt::format(
+                    "SELECT c0 FROM tmp WHERE c0 = {}", kUnmatchedValue));
 
-  const auto planStats = PlanNodeStats::extract(task->taskStats(), plan->id());
-  EXPECT_EQ(planStats.outputRows, 0);
+    const auto planStats =
+        PlanNodeStats::extract(task->taskStats(), plan->id());
+    EXPECT_EQ(planStats.outputRows, 0);
+    EXPECT_EQ(getSkippedStridesStat(task), 3);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 0);
+    // cuDF's pass tests the three row groups only when the host test is off.
+    EXPECT_EQ(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        std::string_view(hostPruning) == "true" ? 0 : 3);
+  }
 }
 
-// Host-side row-group pruning and cuDF's statistics pass keep the same row
-// groups, so a scan returns the same rows and reports the same skippedStrides
-// with the session property on and off: for filters that prune every row
-// group, none or some, on integers, strings, decimals of both widths,
-// including an IN list over long decimals, and floating points with exclusive
-// bounds. cuDF's pass tests no row group when the host decides them all.
+// The session property switches between the host row-group test and cuDF's
+// statistics pass. Both keep the same row groups, so a scan returns the same
+// rows and reports the same skippedStrides and processedStrides either way,
+// and cuDF's pass tests no row group when the host decides them all.
+// CudfRowGroupPruningTest checks the decisions type by type against cuDF's
+// pass.
 TEST_F(TableScanTest, hostRowGroupPruning) {
   using cudf_velox::connector::hive::CudfHiveConfig;
   using cudf_velox::connector::hive::CudfHiveDataSource;
-  const auto rowType = ROW(
-      {"c0", "c1", "c2", "c3", "c4", "c5"},
-      {BIGINT(), VARCHAR(), DECIMAL(12, 2), DECIMAL(20, 2), DOUBLE(), REAL()});
+  const auto rowType = ROW({{"c0", BIGINT()}, {"c1", DOUBLE()}});
   // One row group per vector; two files.
   std::vector<RowVectorPtr> vectors;
   for (int group = 0; group < 3; ++group) {
@@ -841,22 +856,10 @@ TEST_F(TableScanTest, hostRowGroupPruning) {
     vectors.push_back(makeRowVector(
         rowType->names(),
         {makeFlatVector<int64_t>({base, base + 1, base + 2}),
-         makeFlatVector<std::string>(
-             {std::string(1, 'a' + 3 * group),
-              std::string(1, 'b' + 3 * group),
-              std::string(1, 'c' + 3 * group)}),
-         makeFlatVector<int64_t>(
-             {100 * base, 100 * (base + 1), 100 * (base + 2)}, DECIMAL(12, 2)),
-         makeFlatVector<int128_t>(
-             {100 * base, 100 * (base + 1), 100 * (base + 2)}, DECIMAL(20, 2)),
          makeFlatVector<double>(
              {static_cast<double>(base),
               static_cast<double>(base + 1),
-              static_cast<double>(base + 2)}),
-         makeFlatVector<float>(
-             {static_cast<float>(base),
-              static_cast<float>(base + 1),
-              static_cast<float>(base + 2)})}));
+              static_cast<double>(base + 2)})}));
   }
   const auto filePaths = makeFilePaths(2);
   for (const auto& filePath : filePaths) {
@@ -874,122 +877,22 @@ TEST_F(TableScanTest, hostRowGroupPruning) {
   };
   std::vector<TestCase> testCases;
   testCases.push_back(
-      {"below every row group",
-       SubfieldFiltersBuilder()
-           .add(
-               "c0", std::make_unique<common::BigintRange>(1'000, 1'000, false))
-           .build(),
-       "c0 BETWEEN 1000 AND 1000",
-       6});
-  testCases.push_back(
       {"overlapping every row group",
        SubfieldFiltersBuilder()
            .add("c0", std::make_unique<common::BigintRange>(0, 100, false))
            .build(),
        "c0 BETWEEN 0 AND 100",
        0});
-  testCases.push_back(
-      {"second row group only",
-       SubfieldFiltersBuilder()
-           .add("c0", std::make_unique<common::BigintRange>(4, 6, false))
-           .build(),
-       "c0 BETWEEN 4 AND 6",
-       4});
-  testCases.push_back(
-      {"string range",
-       SubfieldFiltersBuilder()
-           .add(
-               "c1",
-               std::make_unique<common::BytesRange>(
-                   "d", false, false, "f", false, false, false))
-           .build(),
-       "c1 BETWEEN 'd' AND 'f'",
-       4});
-  testCases.push_back(
-      {"short decimal range",
-       SubfieldFiltersBuilder()
-           .add("c2", std::make_unique<common::BigintRange>(400, 600, false))
-           .build(),
-       "c2 BETWEEN 4.00 AND 6.00",
-       4});
-  testCases.push_back(
-      {"long decimal range",
-       SubfieldFiltersBuilder()
-           .add(
-               "c3",
-               std::make_unique<common::HugeintRange>(
-                   int128_t{400}, int128_t{600}, false))
-           .build(),
-       "c3 BETWEEN 4.00 AND 6.00",
-       4});
-  testCases.push_back(
-      {"long decimal IN list",
-       SubfieldFiltersBuilder()
-           .add(
-               "c3",
-               common::createHugeintValues(
-                   {int128_t{200}, int128_t{800}}, false))
-           .build(),
-       "c3 IN (2.00, 8.00)",
-       2});
+  // The bound is the maximum of the first row group of each file.
   testCases.push_back(
       {"double above an exclusive bound",
        SubfieldFiltersBuilder()
            .add(
-               "c4",
+               "c1",
                std::make_unique<common::DoubleRange>(
                    3.0, false, true, 0.0, true, false, false))
            .build(),
-       "c4 > 3.0",
-       2});
-  testCases.push_back(
-      {"double above an inclusive bound",
-       SubfieldFiltersBuilder()
-           .add(
-               "c4",
-               std::make_unique<common::DoubleRange>(
-                   3.0, false, false, 0.0, true, false, false))
-           .build(),
-       "c4 >= 3.0",
-       0});
-  testCases.push_back(
-      {"double below an exclusive bound",
-       SubfieldFiltersBuilder()
-           .add(
-               "c4",
-               std::make_unique<common::DoubleRange>(
-                   0.0, true, false, 7.0, false, true, false))
-           .build(),
-       "c4 < 7.0",
-       2});
-  {
-    std::vector<std::unique_ptr<common::Filter>> outside;
-    outside.push_back(
-        std::make_unique<common::DoubleRange>(
-            0.0, true, false, 4.0, false, true, false));
-    outside.push_back(
-        std::make_unique<common::DoubleRange>(
-            6.0, false, true, 0.0, true, false, false));
-    testCases.push_back(
-        {"double outside a range",
-         SubfieldFiltersBuilder()
-             .add(
-                 "c4",
-                 std::make_unique<common::MultiRange>(
-                     std::move(outside), false))
-             .build(),
-         "c4 < 4.0 OR c4 > 6.0",
-         2});
-  }
-  testCases.push_back(
-      {"real above an exclusive bound",
-       SubfieldFiltersBuilder()
-           .add(
-               "c5",
-               std::make_unique<common::FloatRange>(
-                   3.0f, false, true, 0.0f, true, false, false))
-           .build(),
-       "c5 > 3.0",
+       "c1 > 3.0",
        2});
 
   for (const auto& testCase : testCases) {
@@ -1010,19 +913,17 @@ TEST_F(TableScanTest, hostRowGroupPruning) {
                               allRegularColumns(rowType))
                       .endTableScan()
                       .planNode();
-      auto task = AssertQueryBuilder(duckDbQueryRunner_)
-                      .plan(plan)
-                      .splits(makeCudfHiveConnectorSplits(filePaths))
-                      .connectorSessionProperty(
-                          kCudfHiveConnectorId,
-                          CudfHiveConfig::kHostRowGroupPruningSession,
-                          hostPruning)
-                      .assertResults(
-                          "SELECT c0, c1, c2, c3, c4, c5 FROM tmp WHERE " +
-                          testCase.duckDbFilter);
-      EXPECT_EQ(
-          getTableScanRuntimeStat(task, "skippedStrides"),
-          testCase.expectedSkippedStrides);
+      auto task =
+          AssertQueryBuilder(duckDbQueryRunner_)
+              .plan(plan)
+              .splits(makeCudfHiveConnectorSplits(filePaths))
+              .connectorSessionProperty(
+                  kCudfHiveConnectorId,
+                  CudfHiveConfig::kHostRowGroupPruningSession,
+                  hostPruning)
+              .assertResults(
+                  "SELECT c0, c1 FROM tmp WHERE " + testCase.duckDbFilter);
+      EXPECT_EQ(getSkippedStridesStat(task), testCase.expectedSkippedStrides);
       EXPECT_EQ(
           getTableScanRuntimeStat(task, "processedStrides"),
           6 - testCase.expectedSkippedStrides);
@@ -1036,72 +937,8 @@ TEST_F(TableScanTest, hostRowGroupPruning) {
   }
 }
 
-// A decimal the file stores at a smaller scale than the table is left to
-// cuDF's statistics pass, which prunes it whether the host test runs or not.
-TEST_F(TableScanTest, hostRowGroupPruningLeavesSplitScaleToCudf) {
-  using cudf_velox::connector::hive::CudfHiveConfig;
-  using cudf_velox::connector::hive::CudfHiveDataSource;
-  const auto rowType = ROW({"c0"}, {DECIMAL(12, 4)});
-  // One row group per file, stored as DECIMAL(9, 2).
-  auto filePaths = makeFilePaths(3);
-  std::vector<RowVectorPtr> duckDbVectors;
-  for (int group = 0; group < 3; ++group) {
-    const int64_t base = 3 * group + 1;
-    writeCompactDecimalParquet(
-        filePaths[group],
-        makeRowVector(
-            {"c0"},
-            {makeFlatVector<int64_t>(
-                {100 * base, 100 * (base + 1), 100 * (base + 2)},
-                DECIMAL(9, 2))}));
-    duckDbVectors.push_back(makeRowVector(
-        {"c0"},
-        {makeFlatVector<int64_t>(
-            {10'000 * base, 10'000 * (base + 1), 10'000 * (base + 2)},
-            DECIMAL(12, 4))}));
-  }
-  createDuckDbTable(duckDbVectors);
-
-  for (const auto* hostPruning : {"true", "false"}) {
-    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    auto plan = PlanBuilder()
-                    .startTableScan()
-                    .outputType(rowType)
-                    .tableHandle(makeTableHandle(
-                        "parquet_table",
-                        rowType,
-                        SubfieldFiltersBuilder()
-                            .add(
-                                "c0",
-                                std::make_unique<common::BigintRange>(
-                                    40'000, 60'000, false))
-                            .build()))
-                    .assignments(
-                        facebook::velox::exec::test::HiveConnectorTestBase::
-                            allRegularColumns(rowType))
-                    .endTableScan()
-                    .planNode();
-    auto task =
-        AssertQueryBuilder(duckDbQueryRunner_)
-            .plan(plan)
-            .splits(makeCudfHiveConnectorSplits(filePaths))
-            .connectorSessionProperty(
-                kCudfHiveConnectorId,
-                CudfHiveConfig::kHostRowGroupPruningSession,
-                hostPruning)
-            .assertResults(
-                "SELECT c0 FROM tmp WHERE c0 BETWEEN 4.0000 AND 6.0000");
-    EXPECT_EQ(getTableScanRuntimeStat(task, "skippedStrides"), 2);
-    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
-    // cuDF's pass tests the row group of each file either way.
-    EXPECT_EQ(
-        getTableScanRuntimeStat(
-            task, CudfHiveDataSource::kCudfStatsTestedStrides),
-        3);
-  }
-}
-
-// A filter the host decides prunes beside one left to cuDF's pass, which
+// A filter the host decides prunes beside one it leaves to cuDF's pass, here
+// on a decimal the file stores at a smaller scale than the table. cuDF's pass
 // tests every row group of the split, as it does without the host test.
 TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
   using cudf_velox::connector::hive::CudfHiveConfig;
@@ -1164,7 +1001,7 @@ TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
                     .assertResults(
                         "SELECT c0, c1 FROM tmp WHERE c0 BETWEEN 1.0000 AND "
                         "6.0000 AND c1 BETWEEN 4 AND 100");
-    EXPECT_EQ(getTableScanRuntimeStat(task, "skippedStrides"), 2);
+    EXPECT_EQ(getSkippedStridesStat(task), 2);
     EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
     EXPECT_EQ(
         getTableScanRuntimeStat(
@@ -1224,7 +1061,7 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
                 CudfHiveConfig::kHostRowGroupPruningSession,
                 hostPruning)
             .assertResults("SELECT c0 FROM tmp WHERE c0 BETWEEN 7 AND 12");
-    EXPECT_EQ(getTableScanRuntimeStat(task, "skippedStrides"), 4);
+    EXPECT_EQ(getSkippedStridesStat(task), 4);
     EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 2);
     EXPECT_EQ(
         getTableScanRuntimeStat(
@@ -1235,7 +1072,6 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
 
 // Table schemas use lowercase names while the file keeps mixed-case names. The
 // filter-only column must still be read so the pushed-down filter can find it.
-
 TEST_F(TableScanTest, mixedCaseFileColumnNames) {
   auto vector = makeRowVector(
       {"Filter_Col", "Value_Col"},

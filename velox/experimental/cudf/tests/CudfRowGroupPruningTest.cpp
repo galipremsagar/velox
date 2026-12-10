@@ -358,6 +358,12 @@ TEST_F(CudfRowGroupPruningTest, floatingPointRanges) {
       filters("c0", anyOf(below(2.0, true), above(8.0, true))),
       doubleType,
       {0, 2});
+  // Both bounds are bounds of the second row group.
+  expectPruned(
+      doublePath,
+      filters("c0", anyOf(below(4.0, true), above(6.0, true))),
+      doubleType,
+      {0, 2});
   expectPruned(
       doublePath,
       filters("c0", anyOf(below(1.0, true), above(9.0, true))),
