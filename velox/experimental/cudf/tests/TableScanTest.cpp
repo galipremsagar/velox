@@ -1135,52 +1135,82 @@ TEST_F(TableScanTest, hostRowGroupPruningLeavesTimestampsToCudf) {
 TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
   using cudf_velox::connector::hive::CudfHiveConfig;
   using cudf_velox::connector::hive::CudfHiveDataSource;
-  const auto rowType = ROW({"c0"}, {BIGINT()});
-  // Six row groups of three ascending values each.
+  const auto rowType = ROW("c0", BIGINT());
+  // Six row groups of ascending values, each much larger than the footer, so
+  // that every third of the file holds the first byte of a row group.
+  constexpr int64_t kRowsPerGroup = 1'000;
   std::vector<RowVectorPtr> vectors;
-  for (int group = 0; group < 6; ++group) {
-    const int64_t base = 3 * group + 1;
+  for (int64_t group = 0; group < 6; ++group) {
     vectors.push_back(makeRowVector(
-        {"c0"}, {makeFlatVector<int64_t>({base, base + 1, base + 2})}));
+        {"c0"}, {makeFlatVector<int64_t>(kRowsPerGroup, [&](auto row) {
+          return group * kRowsPerGroup + row + 1;
+        })}));
   }
   auto filePath = TempFilePath::create();
   writeToFile(filePath->getPath(), vectors);
   createDuckDbTable(vectors);
   const uint64_t fileSize = fs::file_size(filePath->getPath());
   const uint64_t third = fileSize / 3;
+  const auto makeSplit = [&](uint64_t index) {
+    return makeCudfHiveConnectorSplit(
+        filePath->getPath(),
+        index * third,
+        index < 2 ? third : fileSize - 2 * third);
+  };
+
+  // The filter keeps the third and the fourth row group.
+  constexpr int64_t kLower = 2 * kRowsPerGroup + 1;
+  constexpr int64_t kUpper = 4 * kRowsPerGroup;
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .outputType(rowType)
+                  .tableHandle(makeTableHandle(
+                      "parquet_table",
+                      rowType,
+                      SubfieldFiltersBuilder()
+                          .add(
+                              "c0",
+                              std::make_unique<common::BigintRange>(
+                                  kLower, kUpper, false))
+                          .build()))
+                  .assignments(
+                      facebook::velox::exec::test::HiveConnectorTestBase::
+                          allRegularColumns(rowType))
+                  .endTableScan()
+                  .planNode();
+
+  // Every split owns a row group, which cuDF's pass tests when the host test
+  // is off. The scans below would otherwise cover a single split.
+  for (uint64_t index = 0; index < 3; ++index) {
+    SCOPED_TRACE(fmt::format("split {}", index));
+    std::shared_ptr<Task> task;
+    AssertQueryBuilder(plan)
+        .split(Split(makeSplit(index)))
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            CudfHiveConfig::kHostRowGroupPruningSession,
+            "false")
+        .countResults(task);
+    EXPECT_GT(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        0);
+  }
 
   for (const auto* hostPruning : {"true", "false"}) {
     SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    auto plan =
-        PlanBuilder()
-            .startTableScan()
-            .outputType(rowType)
-            .tableHandle(makeTableHandle(
-                "parquet_table",
-                rowType,
-                SubfieldFiltersBuilder()
-                    .add(
-                        "c0",
-                        std::make_unique<common::BigintRange>(7, 12, false))
-                    .build()))
-            .assignments(
-                facebook::velox::exec::test::HiveConnectorTestBase::
-                    allRegularColumns(rowType))
-            .endTableScan()
-            .planNode();
-    auto task =
-        AssertQueryBuilder(duckDbQueryRunner_)
-            .plan(plan)
-            .splits(
-                {makeCudfHiveConnectorSplit(filePath->getPath(), 0, third),
-                 makeCudfHiveConnectorSplit(filePath->getPath(), third, third),
-                 makeCudfHiveConnectorSplit(
-                     filePath->getPath(), 2 * third, fileSize - 2 * third)})
-            .connectorSessionProperty(
-                kCudfHiveConnectorId,
-                CudfHiveConfig::kHostRowGroupPruningSession,
-                hostPruning)
-            .assertResults("SELECT c0 FROM tmp WHERE c0 BETWEEN 7 AND 12");
+    auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                    .plan(plan)
+                    .splits({makeSplit(0), makeSplit(1), makeSplit(2)})
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kHostRowGroupPruningSession,
+                        hostPruning)
+                    .assertResults(
+                        fmt::format(
+                            "SELECT c0 FROM tmp WHERE c0 BETWEEN {} AND {}",
+                            kLower,
+                            kUpper));
     EXPECT_EQ(getSkippedStridesStat(task), 4);
     EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 2);
     EXPECT_EQ(
