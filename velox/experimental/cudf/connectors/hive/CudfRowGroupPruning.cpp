@@ -370,8 +370,7 @@ struct FloatingPointBounds {
 };
 
 // Returns nullopt when the column is stored as another physical type or a
-// bound is a NaN, which some writers emit and cuDF's pass compares like any
-// other value.
+// bound is a NaN, which some writers emit and cuDF's pass ignores.
 std::optional<FloatingPointBounds> floatingPointBounds(
     const pq::ColumnChunkMetaData& chunk,
     TypeKind kind) {
