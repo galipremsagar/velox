@@ -726,6 +726,22 @@ std::vector<FileColumn> findFileColumns(
     const pq::FileMetaData& file,
     const std::vector<ColumnFilter>& columnFilters,
     bool caseInsensitive) {
+  // With case-insensitive names cuDF's reader matches a column whatever the
+  // case of the table's name or the file's, so the filtered names are
+  // lower-cased as the file's are.
+  std::vector<std::string> lowerCasedFilterNames;
+  if (caseInsensitive) {
+    lowerCasedFilterNames.reserve(columnFilters.size());
+    for (const auto& columnFilter : columnFilters) {
+      lowerCasedFilterNames.push_back(
+          ::facebook::velox::functions::stringImpl::utf8StrToLowerCopy(
+              columnFilter.name));
+    }
+  }
+  const auto filterName = [&](size_t i) -> const std::string& {
+    return caseInsensitive ? lowerCasedFilterNames[i] : columnFilters[i].name;
+  };
+
   std::vector<FileColumn> fileColumns(columnFilters.size());
   std::string lowerCased;
   auto numWithoutColumn = columnFilters.size();
@@ -743,7 +759,7 @@ std::vector<FileColumn> findFileColumns(
     const auto& name =
         fileColumnName(element.name, caseInsensitive, lowerCased);
     for (size_t i = 0; i < columnFilters.size(); ++i) {
-      if (fileColumns[i].schemaIdx < 0 && columnFilters[i].name == name) {
+      if (fileColumns[i].schemaIdx < 0 && filterName(i) == name) {
         fileColumns[i].schemaIdx = childIdx;
         --numWithoutColumn;
       }
@@ -765,7 +781,7 @@ std::vector<FileColumn> findFileColumns(
     for (size_t i = 0; i < columnFilters.size(); ++i) {
       auto& fileColumn = fileColumns[i];
       if (fileColumn.schemaIdx >= 0 && fileColumn.chunkIdx < 0 &&
-          columnFilters[i].name == name) {
+          filterName(i) == name) {
         fileColumn.chunkIdx = static_cast<int>(chunkIdx);
         --numWithoutChunk;
       }

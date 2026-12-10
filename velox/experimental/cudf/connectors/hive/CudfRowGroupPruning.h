@@ -75,9 +75,9 @@ HostRowGroupPruningFilters prepareRowGroupPruningFilters(
 
 /// Tests the prepared subfield filters against the Parquet column-chunk
 /// statistics of 'files' on the host and returns the row groups of
-/// 'rowGroupIndices' that may hold a passing row. File column names are
-/// lower-cased before they are matched when 'caseInsensitiveColumnNames' is
-/// set.
+/// 'rowGroupIndices' that may hold a passing row. The names of the file's
+/// columns and of the filtered columns are lower-cased before they are matched
+/// when 'caseInsensitiveColumnNames' is set.
 ///
 /// The decision is common::testFilter(), the row-group test of the CPU Parquet
 /// reader, over the bounds and null counts cuDF's statistics pass reads, plus

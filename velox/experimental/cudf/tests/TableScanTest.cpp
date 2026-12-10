@@ -1220,6 +1220,64 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
   }
 }
 
+// With file column names read as lower case, cuDF's reader finds the column
+// of a table name whatever its case, and so does the host row-group test: a
+// filter on such a column prunes the same row groups either way.
+TEST_F(TableScanTest, hostRowGroupPruningMixedCaseTableNames) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
+  const auto rowType = ROW("C0", BIGINT());
+  // Three row groups of three ascending values.
+  std::vector<RowVectorPtr> vectors;
+  for (int group = 0; group < 3; ++group) {
+    const int64_t base = 3 * group + 1;
+    vectors.push_back(makeRowVector(
+        {"C0"}, {makeFlatVector<int64_t>({base, base + 1, base + 2})}));
+  }
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), vectors);
+  createDuckDbTable(vectors);
+
+  auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle(
+              "parquet_table",
+              rowType,
+              SubfieldFiltersBuilder()
+                  .add("C0", std::make_unique<common::BigintRange>(4, 6, false))
+                  .build()))
+          .assignments(
+              facebook::velox::exec::test::HiveConnectorTestBase::
+                  allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  for (const auto* hostPruning : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+    auto task =
+        AssertQueryBuilder(duckDbQueryRunner_)
+            .plan(plan)
+            .splits(makeCudfHiveConnectorSplits({filePath}))
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                CudfHiveConfig::kHostRowGroupPruningSession,
+                hostPruning)
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                facebook::velox::connector::hive::HiveConfig::
+                    kFileColumnNamesReadAsLowerCaseSession,
+                "true")
+            .assertResults("SELECT C0 FROM tmp WHERE C0 BETWEEN 4 AND 6");
+    EXPECT_EQ(getSkippedStridesStat(task), 2);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(
+            task, CudfHiveDataSource::kCudfStatsTestedStrides),
+        std::string_view(hostPruning) == "true" ? 0 : 3);
+  }
+}
+
 // Table schemas use lowercase names while the file keeps mixed-case names. The
 // filter-only column must still be read so the pushed-down filter can find it.
 TEST_F(TableScanTest, mixedCaseFileColumnNames) {

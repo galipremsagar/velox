@@ -913,17 +913,23 @@ TEST_F(CudfRowGroupPruningTest, leftToCudf) {
 }
 
 // Mixed-case file names match lower-case table names only when the reader
-// lower-cases file names.
+// lower-cases file names. A table name with upper-case letters matches then
+// as well, because cuDF's reader compares names without their case.
 TEST_F(CudfRowGroupPruningTest, columnNames) {
   const auto files = readFooters(write(
       {makeRowVector({"C0"}, {makeFlatVector<int64_t>({1, 2, 3})}),
        makeRowVector({"C0"}, {makeFlatVector<int64_t>({7, 8, 9})})}));
-  const auto rowType = ROW({"c0"}, {BIGINT()});
-  const auto unmatched = filters("c0", bigintRange(1'000, 1'000));
-  expectKept(files, unmatched, rowType, false);
-  const auto result = prune(files, unmatched, rowType, true);
-  EXPECT_EQ(result.rowGroupIndices.front(), Indices{});
-  EXPECT_TRUE(result.complete);
+  const auto unmatched = [](const std::string& column) {
+    return filters(column, bigintRange(1'000, 1'000));
+  };
+  expectKept(files, unmatched("c0"), ROW("c0", BIGINT()), false);
+  for (const auto* tableName : {"c0", "C0"}) {
+    SCOPED_TRACE(tableName);
+    const auto result =
+        prune(files, unmatched(tableName), ROW(tableName, BIGINT()), true);
+    EXPECT_EQ(result.rowGroupIndices.front(), Indices{});
+    EXPECT_TRUE(result.complete);
+  }
 }
 
 // A filter finds its column by name: the first top-level primitive column of
