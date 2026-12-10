@@ -26,6 +26,8 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
+#include <string_view>
+
 namespace facebook::velox::cudf_velox {
 
 class CudfOrderBy : public CudfOperatorBase {
@@ -37,8 +39,9 @@ class CudfOrderBy : public CudfOperatorBase {
 
   /// Builds the GPU merge appended after a kept UcxExchange operator. Together,
   /// the two operators implement MergeExchange on the GPU: the exchange hands
-  /// on each received page as one vector, and every page is a sorted slice of
-  /// one upstream stream, so the inputs are merged rather than sorted.
+  /// on each received page as one vector, and every page is expected to be a
+  /// sorted slice of one upstream stream, so the inputs are merged rather than
+  /// sorted. If an input turns out not to be sorted, all the rows are sorted.
   CudfOrderBy(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
@@ -47,13 +50,13 @@ class CudfOrderBy : public CudfOperatorBase {
   /// Largest number of sorted inputs that are merged rather than sorted;
   /// above it the rows are sorted, since the merge's cost grows with the input
   /// count while the sort's does not.
-  static constexpr size_t kMaxMergeInputs = 32;
+  static constexpr size_t kMaxMergeInputs{32};
 
   /// Runtime stats of the merge-exchange variant: the number of sorted inputs
   /// that were merged, and the number of times (at most one) the rows were
   /// sorted because an input was not sorted after all.
-  static constexpr const char* kMergedInputs = "mergedInputs";
-  static constexpr const char* kSortFallbacks = "sortFallbacks";
+  static constexpr std::string_view kMergedInputs{"mergedInputs"};
+  static constexpr std::string_view kSortFallbacks{"sortFallbacks"};
 
   bool needsInput() const override {
     return !finished_;
@@ -97,6 +100,10 @@ class CudfOrderBy : public CudfOperatorBase {
       const std::vector<cudf::size_type>& splitPoints,
       cuda::stream_ref stream);
 
+  // Reports that the rows are sorted because an input of the merge exchange
+  // is not sorted.
+  void recordSortFallback();
+
   CudfVectorPtr outputTable_;
   std::vector<CudfVectorPtr> inputs_;
   std::vector<cudf::size_type> sortKeys_;
@@ -107,8 +114,8 @@ class CudfOrderBy : public CudfOperatorBase {
   // See planNodeBoundary().
   const core::PlanNode::Boundary planNodeBoundary_;
 
-  // True when built for a MergeExchangeNode, whose inputs are sorted slices of
-  // the upstream streams; see doNoMoreInput().
+  // True when built for a MergeExchangeNode, whose inputs are expected to be
+  // sorted slices of the upstream streams; see doNoMoreInput().
   const bool inputsAreSorted_;
 };
 

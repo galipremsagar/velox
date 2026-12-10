@@ -32,6 +32,7 @@
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/vector/VectorStream.h"
+#include "velox/vector/tests/utils/VectorAssertions.h"
 
 #include <fmt/format.h>
 
@@ -275,6 +276,16 @@ class OrderByTest : public OperatorTestBase {
     // The output vector itself.
     cudf_velox::CudfVectorPtr output;
     std::unordered_map<std::string, RuntimeMetric> runtimeStats;
+
+    // Returns the sum of runtime stat 'name', or std::nullopt if the operator
+    // did not report it.
+    std::optional<int64_t> stat(std::string_view name) const {
+      const auto it = runtimeStats.find(std::string(name));
+      if (it == runtimeStats.end()) {
+        return std::nullopt;
+      }
+      return it->second.sum;
+    }
   };
 
   // Drives the merge-exchange CudfOrderBy over 'rowType' ordered by 'keys' the
@@ -310,6 +321,20 @@ class OrderByTest : public OperatorTestBase {
     orderBy.close();
     result.run = std::move(run);
     return result;
+  }
+
+  // Asserts that 'rows' holds the result of 'duckDbSql' ordered by the
+  // 'sortingKeys' columns, with the rows of equal keys in any order.
+  void assertOrderedBy(
+      const RowVectorPtr& rows,
+      const RowTypePtr& rowType,
+      const std::string& duckDbSql,
+      const std::vector<uint32_t>& sortingKeys) {
+    facebook::velox::test::VectorAssertions::equalOrderedBy(
+        duckDbQueryRunner_.executeOrdered(duckDbSql, rowType),
+        rowType,
+        {rows},
+        sortingKeys);
   }
 
   // Unsorted rows of upstream stream 'streamId', distinguishable by c2.
@@ -362,8 +387,7 @@ class OrderByTest : public OperatorTestBase {
     auto result = runMergeExchangeOrderBy(rowType, keys, pages);
     EXPECT_NE(result.rows, nullptr);
     if (result.rows != nullptr) {
-      assertResultsOrdered(
-          {result.rows}, rowType, mergeOrderBySql_, duckDbQueryRunner_, {0, 1});
+      assertOrderedBy(result.rows, rowType, mergeOrderBySql_, {0, 1});
     }
     return result;
   }
@@ -379,7 +403,7 @@ class OrderByTest : public OperatorTestBase {
   const std::string mergeOrderBySql_ =
       "SELECT * FROM tmp ORDER BY c0 ASC NULLS LAST, c1 DESC NULLS FIRST";
   const RowTypePtr mergeRowType_ =
-      ROW({"c0", "c1", "c2"}, {BIGINT(), VARCHAR(), DOUBLE()});
+      ROW({{"c0", BIGINT()}, {"c1", VARCHAR()}, {"c2", DOUBLE()}});
 };
 
 TEST_F(OrderByTest, selectiveFilter) {
@@ -465,17 +489,15 @@ TEST_F(OrderByTest, orderByNodeReportsBothPlanNodeBoundaries) {
 }
 
 // A CudfOrderBy built for a MergeExchangeNode shares that node with the
-// exchange in front of it, which reports the node's input, so the sort reports
-// only the node's output.
+// exchange in front of it, which reports the node's input, so the
+// CudfOrderBy reports only the node's output.
 TEST_F(OrderByTest, mergeExchangeNodeReportsOutputPlanNodeBoundary) {
   auto run = makeMergeExchangeOrderBy(rowType_, {"c0"});
   EXPECT_EQ(run.orderBy->planNodeBoundary(), core::PlanNode::Boundary::kOutput);
   run.orderBy->close();
 }
 
-// The pages of a merge exchange are sorted slices of the upstream streams, so
-// the CudfOrderBy behind the exchange merges them, here kMaxMergeInputs of
-// them, the most it merges.
+// Merges kMaxMergeInputs sorted pages, the most it merges.
 TEST_F(OrderByTest, mergeExchangeMergesSortedPages) {
   constexpr size_t kStreams = 4;
   constexpr size_t kPagesPerStream =
@@ -485,10 +507,9 @@ TEST_F(OrderByTest, mergeExchangeMergesSortedPages) {
   auto result =
       testMergeExchange(kStreams, kPagesPerStream, /*rowsPerStream=*/1'000);
   EXPECT_EQ(
-      result.runtimeStats.at(cudf_velox::CudfOrderBy::kMergedInputs).sum,
+      result.stat(cudf_velox::CudfOrderBy::kMergedInputs),
       static_cast<int64_t>(kStreams * kPagesPerStream));
-  EXPECT_FALSE(
-      result.runtimeStats.contains(cudf_velox::CudfOrderBy::kSortFallbacks));
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), std::nullopt);
 }
 
 // One page past kMaxMergeInputs the operator sorts instead, with the same
@@ -501,18 +522,14 @@ TEST_F(OrderByTest, mergeExchangeSortsAboveTheMergeLimit) {
       cudf_velox::CudfOrderBy::kMaxMergeInputs + 1);
   auto result =
       testMergeExchange(kStreams, kPagesPerStream, /*rowsPerStream=*/500);
-  EXPECT_FALSE(
-      result.runtimeStats.contains(cudf_velox::CudfOrderBy::kMergedInputs));
-  EXPECT_FALSE(
-      result.runtimeStats.contains(cudf_velox::CudfOrderBy::kSortFallbacks));
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kMergedInputs), std::nullopt);
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), std::nullopt);
 }
 
-// Nested keys are merged too: with a nested key cudf::is_sorted takes two
-// adjacent rows of a page that tie on every key for a descent; the row index
-// in the check breaks the tie, so such a page does not read as unsorted.
+// Merges pages whose nested keys tie on adjacent rows.
 TEST_F(OrderByTest, mergeExchangeMergesNestedKeys) {
   const std::vector<std::string> keys = {"c0 DESC NULLS LAST"};
-  const auto rowType = ROW({"c0", "c1"}, {ROW({"a"}, {BIGINT()}), DOUBLE()});
+  const auto rowType = ROW({{"c0", ROW("a", BIGINT())}, {"c1", DOUBLE()}});
   std::vector<RowVectorPtr> hostPages;
   for (int s = 0; s < 2; ++s) {
     auto input = makeRowVector(
@@ -534,21 +551,16 @@ TEST_F(OrderByTest, mergeExchangeMergesNestedKeys) {
 
   auto result = runMergeExchangeOrderBy(rowType, keys, pages);
   ASSERT_NE(result.rows, nullptr);
-  assertResultsOrdered(
-      {result.rows},
+  assertOrderedBy(
+      result.rows,
       rowType,
       "SELECT * FROM tmp ORDER BY c0 DESC NULLS LAST",
-      duckDbQueryRunner_,
       {0});
-  EXPECT_EQ(
-      result.runtimeStats.at(cudf_velox::CudfOrderBy::kMergedInputs).sum, 4);
-  EXPECT_FALSE(
-      result.runtimeStats.contains(cudf_velox::CudfOrderBy::kSortFallbacks));
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kMergedInputs), 4);
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), std::nullopt);
 }
 
-// An input that is not sorted (which a merge exchange's producers never send)
-// still gives a sorted result: the operator checks every input before merging
-// and sorts the rows instead.
+// Sorts instead of merging when an input is not sorted.
 TEST_F(OrderByTest, mergeExchangeSortsWhenAnInputIsNotSorted) {
   auto hostPages = sortedPages(makeStreamInput(0, 300), mergeKeys_, 2);
   hostPages.push_back(makeStreamInput(1, 300));
@@ -560,22 +572,15 @@ TEST_F(OrderByTest, mergeExchangeSortsWhenAnInputIsNotSorted) {
 
   auto result = runMergeExchangeOrderBy(mergeRowType_, mergeKeys_, pages);
   ASSERT_NE(result.rows, nullptr);
-  assertResultsOrdered(
-      {result.rows},
-      mergeRowType_,
-      mergeOrderBySql_,
-      duckDbQueryRunner_,
-      {0, 1});
-  EXPECT_EQ(
-      result.runtimeStats.at(cudf_velox::CudfOrderBy::kSortFallbacks).sum, 1);
-  EXPECT_FALSE(
-      result.runtimeStats.contains(cudf_velox::CudfOrderBy::kMergedInputs));
+  assertOrderedBy(result.rows, mergeRowType_, mergeOrderBySql_, {0, 1});
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), 1);
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kMergedInputs), std::nullopt);
 }
 
 // A single sorted page is the result and is handed on without a copy.
 TEST_F(OrderByTest, mergeExchangeHandsOnASinglePage) {
   const std::vector<std::string> keys = {"c0 DESC NULLS LAST"};
-  const auto rowType = ROW({"c0", "c1"}, {INTEGER(), VARCHAR()});
+  const auto rowType = ROW({{"c0", INTEGER()}, {"c1", VARCHAR()}});
   auto input = makeRowVector(
       {"c0", "c1"},
       {makeFlatVector<int32_t>(
@@ -589,16 +594,27 @@ TEST_F(OrderByTest, mergeExchangeHandsOnASinglePage) {
   auto result = runMergeExchangeOrderBy(rowType, keys, {page});
   EXPECT_EQ(result.output, page);
   ASSERT_NE(result.rows, nullptr);
-  assertResultsOrdered(
-      {result.rows},
+  assertOrderedBy(
+      result.rows,
       rowType,
       "SELECT * FROM tmp ORDER BY c0 DESC NULLS LAST",
-      duckDbQueryRunner_,
       {0});
-  EXPECT_FALSE(
-      result.runtimeStats.contains(cudf_velox::CudfOrderBy::kMergedInputs));
-  EXPECT_FALSE(
-      result.runtimeStats.contains(cudf_velox::CudfOrderBy::kSortFallbacks));
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kMergedInputs), std::nullopt);
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), std::nullopt);
+}
+
+// Sorts a single page that is not sorted.
+TEST_F(OrderByTest, mergeExchangeSortsASinglePageThatIsNotSorted) {
+  auto input = makeStreamInput(0, 300);
+  auto page = toDevice(input);
+  createDuckDbTable({input});
+
+  auto result = runMergeExchangeOrderBy(mergeRowType_, mergeKeys_, {page});
+  EXPECT_NE(result.output, page);
+  ASSERT_NE(result.rows, nullptr);
+  assertOrderedBy(result.rows, mergeRowType_, mergeOrderBySql_, {0, 1});
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), 1);
+  EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kMergedInputs), std::nullopt);
 }
 
 TEST_F(OrderByTest, multipleKeys) {

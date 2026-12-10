@@ -104,6 +104,36 @@ void CudfOrderBy::doAddInput(RowVectorPtr input) {
   }
 }
 
+namespace {
+
+// Returns true if the rows of 'keys' are in 'columnOrder' and 'nullOrder'.
+bool isSorted(
+    const cudf::table_view& keys,
+    const std::vector<cudf::order>& columnOrder,
+    const std::vector<cudf::null_order>& nullOrder,
+    cuda::stream_ref stream) {
+  if (!cudf::has_nested_columns(keys)) {
+    return cudf::is_sorted(keys, columnOrder, nullOrder, stream);
+  }
+
+  // TODO: Remove the row index once cudf::is_sorted accepts equal adjacent
+  // rows for nested keys (https://github.com/NVIDIA/cudf/issues/25964).
+  // Strictly increasing, it breaks every tie.
+  cudf::numeric_scalar<cudf::size_type> zero(0, true, stream, tempMrs());
+  const auto rowIndex =
+      cudf::sequence(keys.num_rows(), zero, stream, tempMrs());
+  std::vector<cudf::column_view> columns(keys.begin(), keys.end());
+  columns.push_back(rowIndex->view());
+  auto tieBreakOrder = columnOrder;
+  tieBreakOrder.push_back(cudf::order::ASCENDING);
+  auto tieBreakNullOrder = nullOrder;
+  tieBreakNullOrder.push_back(cudf::null_order::AFTER);
+  return cudf::is_sorted(
+      cudf::table_view{columns}, tieBreakOrder, tieBreakNullOrder, stream);
+}
+
+} // namespace
+
 void CudfOrderBy::doNoMoreInput() {
   Operator::noMoreInput();
 
@@ -112,23 +142,24 @@ void CudfOrderBy::doNoMoreInput() {
   }
 
   if (inputsAreSorted_ && inputs_.size() == 1) {
-    // One sorted input is the result; it keeps its own stream. It is not
-    // checked: unsorted, it would come out unsorted, as from
-    // exec::MergeExchange, not corrupted as from cudf::merge.
-    outputTable_ = std::move(inputs_.front());
-    inputs_.clear();
-    return;
+    auto& input = inputs_.front();
+    if (isSorted(
+            input->getTableView().select(sortKeys_),
+            columnOrder_,
+            nullOrder_,
+            input->stream())) {
+      // A single sorted input is the result.
+      outputTable_ = std::move(input);
+      inputs_.clear();
+      return;
+    }
+    recordSortFallback();
   }
 
-  // Where the inputs meet in the concatenated table, when they are sorted
-  // runs to merge rather than rows to sort. cudf::merge runs k - 1 pairwise
-  // merges of the two smallest tables, so its cost grows with the page count
-  // while the sort's does not: on 16.8 M rows it was still ahead at 64 pages
-  // with two long string keys, and behind with cheap keys from somewhere
-  // between 4 and 64 pages on, depending on the keys (at worst 1.4x the sort
-  // at 16 pages and 1.9x at 64, with five mixed keys). The cap bounds that
-  // loss; the usual one page per upstream task keeps the win.
-  const bool mergeRuns = inputsAreSorted_ && inputs_.size() <= kMaxMergeInputs;
+  // cudf::merge merges k inputs in k - 1 pairwise merges; see kMaxMergeInputs.
+  const bool mergeRuns = inputsAreSorted_ && inputs_.size() > 1 &&
+      inputs_.size() <= kMaxMergeInputs;
+  // Where the inputs meet in the concatenated table.
   std::vector<cudf::size_type> splitPoints;
   int64_t numRows = 0;
   if (mergeRuns) {
@@ -182,10 +213,8 @@ std::unique_ptr<cudf::table> CudfOrderBy::mergeSortedRuns(
     const cudf::table_view& rows,
     const std::vector<cudf::size_type>& splitPoints,
     cuda::stream_ref stream) {
-  // Merge the sort keys with a row index rather than the rows: cudf::merge
-  // materializes every pairwise merge, so this keeps the other columns out of
-  // its copies; the concatenation and the final gather copy them once each,
-  // as the sort did.
+  // Merge only the keys and a row index, then gather the rows once:
+  // cudf::merge copies every column it is given at each pairwise merge.
   cudf::numeric_scalar<cudf::size_type> zero(0, true, stream, tempMrs());
   auto rowIndex = cudf::sequence(rows.num_rows(), zero, stream, tempMrs());
   std::vector<cudf::column_view> keyColumns;
@@ -199,23 +228,12 @@ std::unique_ptr<cudf::table> CudfOrderBy::mergeSortedRuns(
   std::vector<cudf::size_type> keyIndices(sortKeys_.size());
   std::iota(keyIndices.begin(), keyIndices.end(), 0);
 
-  // cudf::merge requires sorted inputs, and duplicates and drops rows rather
-  // than returning them unsorted otherwise; nothing upstream enforces the
-  // node's ordering: exec::MergeExchange trusts it, and the sort this replaces
-  // did not need it. One host sync per input, once per query, keeps the sort's
-  // guarantee for the merged inputs. The row index takes part in the check
-  // because with a nested key cudf::is_sorted compares whole rows strictly and
-  // would take a tie on every key for a descent; being strictly increasing,
-  // the index breaks every tie.
-  auto checkOrder = columnOrder_;
-  checkOrder.push_back(cudf::order::ASCENDING);
-  auto checkNullOrder = nullOrder_;
-  checkNullOrder.push_back(cudf::null_order::AFTER);
+  // cudf::merge drops and duplicates rows of an unsorted input, so check each
+  // input first.
   for (const auto& run : runs) {
-    if (!cudf::is_sorted(run, checkOrder, checkNullOrder, stream)) {
-      LOG(WARNING) << "CudfOrderBy: an input of the merge exchange is not "
-                      "sorted by its keys; sorting the rows instead";
-      stats_.wlock()->addRuntimeStat(kSortFallbacks, RuntimeCounter(1));
+    if (!isSorted(run.select(keyIndices), columnOrder_, nullOrder_, stream)) {
+      recordSortFallback();
+      rowIndex.reset();
       return sortRows(rows, stream);
     }
   }
@@ -225,12 +243,22 @@ std::unique_ptr<cudf::table> CudfOrderBy::mergeSortedRuns(
   stats_.wlock()->addRuntimeStat(
       kMergedInputs, RuntimeCounter(static_cast<int64_t>(runs.size())));
 
+  // Only the merged row index is needed; free the key copies first.
+  auto gatherMap = std::move(merged->release().back());
+  rowIndex.reset();
+
   return cudf::gather(
       rows,
-      merged->view().column(sortKeys_.size()),
+      gatherMap->view(),
       cudf::out_of_bounds_policy::DONT_CHECK,
       stream,
       withTempMr(get_output_mr()));
+}
+
+void CudfOrderBy::recordSortFallback() {
+  LOG(WARNING) << "CudfOrderBy: an input of the merge exchange is not sorted "
+                  "by its keys; sorting the rows instead";
+  stats_.wlock()->addRuntimeStat(kSortFallbacks, RuntimeCounter(1));
 }
 
 RowVectorPtr CudfOrderBy::doGetOutput() {
@@ -248,10 +276,8 @@ void CudfOrderBy::doClose() {
   // clear is real work. After noMoreInput(), inputs_ was std::exchange'd
   // away and this is a no-op.
   //
-  // outputTable_ is allocated by the sort or the merge's gather on the same
-  // stream its kernels run on, or is an input handed on with its own stream;
-  // rmm frees on the allocation stream, so the drop is already ordered behind
-  // the work. No host sync.
+  // outputTable_ is freed on the stream that allocated it, after the work
+  // that wrote it. No host sync.
   inputs_.clear();
   outputTable_.reset();
 }
