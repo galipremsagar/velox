@@ -95,9 +95,9 @@ jobs:
   compile:
     name: Build
     # prevent errors when forks ff their main branch
-    if: ${{ github.repository == 'facebookincubator/velox' }}
+    if: ${{ !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
@@ -141,6 +141,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
           INPUT_REF: ${{ inputs.ref || 'main' }}
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
@@ -150,11 +152,11 @@ jobs:
           source .github/scripts/gh-api-retry.sh
           if [ '${{ github.event_name == 'push' }}' == "true" ]; then
             # get the parent commit of the current one to get the relevant function signatures
-            head_main=$(gh_api -q '.parents.[0].sha' '/repos/facebookincubator/velox/commits/${{ github.sha }}')
+            head_main=$(gh_api -q '.parents.[0].sha' "/repos/$REPO/commits/${{ github.sha }}")
           elif [ '${{ github.event_name == 'pull_request' }}' == "true" ]; then
             # Get the merge base from the api
             head_main=$(gh_api -q '.merge_base_commit.sha' \
-              /repos/facebookincubator/velox/compare/facebookincubator:$BASE_REF...$PR_OWNER:$HEAD_REF \
+              /repos/$REPO/compare/$REPO_OWNER:$BASE_REF...$PR_OWNER:$HEAD_REF \
             )
           else
             head_main=$INPUT_REF
@@ -466,9 +468,9 @@ jobs:
 
   compile-baseline-local-runner:
     name: Build LocalRunnerService
-    if: ${{ github.repository == 'facebookincubator/velox' }}
+    if: ${{ !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
@@ -501,6 +503,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
           INPUT_REF: ${{ inputs.ref || 'main' }}
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
@@ -512,12 +516,12 @@ jobs:
             head_main='${{ github.sha }}'
           elif [ '${{ github.event_name == 'pull_request' }}' == "true" ]; then
             head_main=$(gh_api -q '.merge_base_commit.sha' \
-              /repos/facebookincubator/velox/compare/facebookincubator:$BASE_REF...$PR_OWNER:$HEAD_REF \
+              /repos/$REPO/compare/$REPO_OWNER:$BASE_REF...$PR_OWNER:$HEAD_REF \
             )
           else
             # Resolve to an immutable SHA; a branch name would make the cache
             # key mutable and serve a stale baseline forever.
-            head_main=$(gh_api -q '.sha' "/repos/facebookincubator/velox/commits/$INPUT_REF")
+            head_main=$(gh_api -q '.sha' "/repos/$REPO/commits/$INPUT_REF")
           fi
           echo "Determined SHA: $head_main"
           echo "head_main=$head_main" >> $GITHUB_OUTPUT
@@ -618,7 +622,7 @@ jobs:
     name: Presto Fuzzer
     if: ${{ needs.compile.outputs.presto_bias  != 'true' }}
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     timeout-minutes: 30
     steps:
@@ -700,7 +704,7 @@ jobs:
   presto-fuzzer-with-local-runner-run:
     name: Regression Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: [compile, compile-baseline-local-runner]
     timeout-minutes: 120
     # Soft launch: this job is being monitored for signal quality and must not
@@ -809,7 +813,7 @@ jobs:
     if: ${{ github.event_name != 'push' }}
     needs: compile
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache/
@@ -886,7 +890,7 @@ jobs:
   presto-bias-fuzzer:
     name: Presto Bias Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     if: ${{ needs.compile.outputs.presto_bias  == 'true' }}
     timeout-minutes: 120
@@ -954,7 +958,7 @@ jobs:
     name: Spark Aggregate Fuzzer
     if: ${{ needs.compile.outputs.spark_aggregate_bias  != 'true' }}
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:spark-server
+    container: ghcr.io/velox-foundation/velox-dev:spark-server
     needs: compile
     timeout-minutes: 30
     steps:
@@ -1003,7 +1007,7 @@ jobs:
   spark-bias-aggregate-fuzzer-run:
     name: Spark Bias Aggregate Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:spark-server
+    container: ghcr.io/velox-foundation/velox-dev:spark-server
     needs: compile
     if: ${{ needs.compile.outputs.spark_aggregate_bias  == 'true' }}
     timeout-minutes: 60
@@ -1065,7 +1069,7 @@ jobs:
   spark-bias-fuzzer:
     name: Spark Bias Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     if: ${{ needs.compile.outputs.spark_bias  == 'true' }}
     timeout-minutes: 120
@@ -1124,7 +1128,7 @@ jobs:
     name: Spark Fuzzer
     if: ${{ needs.compile.outputs.spark_bias  != 'true' }}
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     timeout-minutes: 30
     steps:
@@ -1177,7 +1181,7 @@ jobs:
     name: Join Fuzzer
     if: ${{ github.event_name != 'push' }}
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     needs: compile
     timeout-minutes: 30
     env:
@@ -1246,7 +1250,7 @@ jobs:
   exchange-fuzzer-run:
     name: Exchange Fuzzer
     runs-on: ubuntu-latest
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     timeout-minutes: 30
     steps:
@@ -1293,7 +1297,7 @@ jobs:
     name: RowNumber Fuzzer
     if: ${{ github.event_name != 'push' }}
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     needs: compile
     timeout-minutes: 30
     env:
@@ -1363,7 +1367,7 @@ jobs:
     name: TopNRowNumber Fuzzer
     if: ${{ github.event_name != 'push' }}
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     needs: compile
     timeout-minutes: 30
     env:
@@ -1432,7 +1436,7 @@ jobs:
   cache-fuzzer-run:
     name: Cache Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     timeout-minutes: 30
     # Temporarily disable on PRs till flakiness is fixed #12167
@@ -1476,7 +1480,7 @@ jobs:
   table-evolution-fuzzer-run:
     name: Table Evolution Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     timeout-minutes: 30
     steps:
@@ -1518,7 +1522,7 @@ jobs:
   memory-arbitration-fuzzer-run:
     name: Memory Arbitration Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     timeout-minutes: 30
     steps:
@@ -1562,7 +1566,7 @@ jobs:
     if: ${{ github.event_name != 'push' }}
     needs: compile
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache/
@@ -1634,7 +1638,7 @@ jobs:
     if: ${{ github.event_name != 'push' && needs.compile.outputs.presto_bias == 'true' }}
     needs: compile
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache/
@@ -1733,7 +1737,7 @@ jobs:
     if: ${{ github.event_name != 'push' && needs.compile.outputs.presto_aggregate_bias == 'true' }}
     needs: compile
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache/
@@ -1848,7 +1852,7 @@ jobs:
     if: ${{ github.event_name != 'push' }}
     needs: compile
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache/
@@ -1921,7 +1925,7 @@ jobs:
     if: ${{ github.event_name != 'push' }}
     needs: compile
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:presto-java
+    container: ghcr.io/velox-foundation/velox-dev:presto-java
     timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache/
@@ -1994,7 +1998,7 @@ jobs:
   spatial-join-fuzzer-run:
     name: Spatial Join Fuzzer
     runs-on: 4-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9-debug
+    container: ghcr.io/velox-foundation/velox-dev:centos9-debug
     needs: compile
     timeout-minutes: 30
     steps:

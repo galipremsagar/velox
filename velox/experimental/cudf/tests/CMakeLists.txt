@@ -75,7 +75,7 @@ endif()
 velox_add_cudf_test(
   NAME velox_cudf_adapter_operator_test
   SOURCES Main.cpp AdapterOperatorTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_test_lib
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_test_lib velox_custom_types_for_testing
 )
 
 velox_add_cudf_test(
@@ -284,6 +284,12 @@ if(VELOX_ENABLE_S3)
       velox_test_util
   )
 endif()
+
+velox_add_cudf_test(
+  NAME velox_cudf_row_number_test
+  SOURCES Main.cpp RowNumberTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS}
+)
 
 velox_add_cudf_test(
   NAME velox_cudf_step_aware_aggregation_registry_test

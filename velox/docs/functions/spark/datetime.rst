@@ -345,7 +345,9 @@ These functions support TIMESTAMP and DATE input types.
     If ``timestamp1`` is later than ``timestamp2``, the result is positive.
     If ``timestamp1`` and ``timestamp2`` are on the same day of month, or both are the
     last day of month, time of day will be ignored. Otherwise, the difference is calculated
-    based on 31 days per month, and rounded to 8 digits unless ``roundOff`` is false. ::
+    based on 31 days per month, and rounded to 8 digits unless ``roundOff`` is false. The time
+    of day is the time since the start of the day in the session time zone, which differs from
+    the local time on days with daylight saving time transitions. ::
 
         SELECT months_between('1997-02-28 10:30:00', '1996-10-30', true); -- 3.94959677
         SELECT months_between('1997-02-28 10:30:00', '1996-10-30', false); -- 3.9495967741935485
@@ -353,10 +355,11 @@ These functions support TIMESTAMP and DATE input types.
         SELECT months_between('1997-02-28 10:30:00', '1996-03-28 11:00:00', true); -- 11.0
         SELECT months_between('1997-02-21 10:30:00', '1996-03-21 11:00:00', true); -- 11.0
 
-.. spark:function:: next_day(startDate, dayOfWeek) -> date
+.. spark:function:: next_day(startDate, dayOfWeek) -> date (ANSI compliant)
 
     Returns the first date which is later than ``startDate`` and named as ``dayOfWeek``.
-    Returns null if ``dayOfWeek`` is invalid.
+    When ``spark.ansi_enabled`` is true, an invalid ``dayOfWeek`` throws an error;
+    otherwise it returns NULL.
     ``dayOfWeek`` is case insensitive and must be one of the following:
     ``SU``, ``SUN``, ``SUNDAY``, ``MO``, ``MON``, ``MONDAY``, ``TU``, ``TUE``, ``TUESDAY``,
     ``WE``, ``WED``, ``WEDNESDAY``, ``TH``, ``THU``, ``THURSDAY``, ``FR``, ``FRI``, ``FRIDAY``,
@@ -391,7 +394,7 @@ These functions support TIMESTAMP and DATE input types.
 
     Adds an int or bigint interval ``value`` of type ``unit`` to ``timestamp``.
     Subtraction can be performed by using a negative ``value``.
-    Throws exception if ``unit`` is invalid.
+    Throws exception if ``unit`` is invalid or not constant.
     ``unit`` is case insensitive and must be one of the following:
     ``YEAR``, ``QUARTER``, ``MONTH``, ``WEEK``, ``DAY``, ``DAYOFYEAR``, ``HOUR``, ``MINUTE``, ``SECOND``,
     ``MILLISECOND``, ``MICROSECOND``. ::
@@ -420,7 +423,7 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns ``timestamp2`` - ``timestamp1`` expressed in terms of ``unit``, the fraction
     part is truncated.
-    Throws exception if ``unit`` is invalid.
+    Throws exception if ``unit`` is invalid or not constant.
     ``unit`` is case insensitive and must be one of the following:
     ``YEAR``, ``QUARTER``, ``MONTH``, ``WEEK``, ``DAY``, ``HOUR``, ``MINUTE``, ``SECOND``,
     ``MILLISECOND``, ``MICROSECOND``. ::

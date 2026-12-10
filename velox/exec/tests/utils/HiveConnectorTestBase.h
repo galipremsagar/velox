@@ -56,6 +56,13 @@ class HiveConnectorTestBase : public OperatorTestBase {
   std::vector<std::shared_ptr<TempFilePath>> writeToFiles(
       const std::vector<RowVectorPtr>& data);
 
+  /// Writes 'data' to a temporary DWRF file and loads it into DuckDB as table
+  /// 'name', so a scan of the file can be checked against DuckDB. Returns the
+  /// file's handle; keep it alive while reading the file.
+  std::shared_ptr<TempFilePath> writeToFileAndDuckDb(
+      std::string_view name,
+      const RowVectorPtr& data);
+
   void writeToFile(
       const std::string& filePath,
       const std::vector<RowVectorPtr>& vectors,
@@ -116,6 +123,12 @@ class HiveConnectorTestBase : public OperatorTestBase {
       uint64_t length = std::numeric_limits<uint64_t>::max(),
       int64_t splitWeight = 0,
       bool cacheable = true);
+
+  /// Makes a split that covers the whole of 'file'.
+  static std::shared_ptr<connector::hive::HiveConnectorSplit>
+  makeHiveConnectorSplit(const std::shared_ptr<TempFilePath>& file) {
+    return makeHiveConnectorSplit(file->getPath());
+  }
 
   static std::shared_ptr<connector::hive::HiveConnectorSplit>
   makeHiveConnectorSplit(

@@ -36,7 +36,7 @@ jobs:
   build_docs:
     name: Build and Push
     runs-on: 16-core-ubuntu
-    container: ghcr.io/facebookincubator/velox-dev:centos9
+    container: ghcr.io/velox-foundation/velox-dev:centos9
     env:
       CCACHE_DIR: /tmp/ccache
       CCACHE_NOHASHDIR: true # build isolation leads to cache misses
@@ -144,7 +144,7 @@ jobs:
           git config --global user.name "velox"
 
       - name: Push Documentation
-        if: ${{ github.event_name == 'push' && github.repository == 'facebookincubator/velox'}}
+        if: ${{ github.event_name == 'push' && !github.event.repository.fork }}
         run: |
           git checkout gh-pages
           cp -R velox/docs/_build/html/* docs

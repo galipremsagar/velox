@@ -604,6 +604,9 @@ TEST_F(PartitionedEliasFanoEncodingTest, estimateRejectsShortPartitions) {
   EXPECT_TRUE(estimate({32, 32}).has_value());
   EXPECT_TRUE(estimate({60, 4}).has_value());
   EXPECT_FALSE(estimate({59, 4}).has_value());
+  // Short leading runs still meet the average when a longer run follows.
+  EXPECT_TRUE(estimate({4, 60}).has_value());
+  EXPECT_TRUE(estimate({2, 2, 92}).has_value());
 }
 
 TEST_F(PartitionedEliasFanoEncodingTest, selectionWeighsPartitionsBySize) {
@@ -1156,7 +1159,7 @@ TEST_F(PartitionedEliasFanoEncodingTest, sliceRejectsInvalidRange) {
       "Slice ends past the last row.");
 }
 
-TEST_F(PartitionedEliasFanoEncodingTest, sliceOfRebasedSliceIsNotSupported) {
+TEST_F(PartitionedEliasFanoEncodingTest, slicesRebasedSlice) {
   using Encoding = nimble::PartitionedEliasFanoEncoding<uint32_t>;
   // Partitions [3, 5], [1, 2] and [0, 4]. Slicing from the second partition
   // shifts the offset directories with a SliceEncoding value delta.
@@ -1164,9 +1167,8 @@ TEST_F(PartitionedEliasFanoEncodingTest, sliceOfRebasedSliceIsNotSupported) {
       *buffer_, toVector(std::vector<uint32_t>{3, 5, 1, 2, 0, 4}));
   const auto sliced =
       Encoding::slice(encoded, /*offset=*/2, /*length=*/4, *sliceBuffer_);
-  NIMBLE_ASSERT_THROW(
-      Encoding::slice(sliced, /*offset=*/2, /*length=*/2, *sliceBuffer_),
-      "Encoding Slice is not supported.");
+  checkSlice(
+      sliced, std::vector<uint32_t>{1, 2, 0, 4}, /*offset=*/2, /*length=*/2);
 }
 
 TEST_F(PartitionedEliasFanoEncodingTest, estimateTracksEncodedSize) {

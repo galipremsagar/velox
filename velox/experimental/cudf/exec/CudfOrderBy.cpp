@@ -170,7 +170,12 @@ std::unique_ptr<cudf::table> CudfOrderBy::sortRows(
     cuda::stream_ref stream) {
   auto keys = rows.select(sortKeys_);
   return cudf::sort_by_key(
-      rows, keys, columnOrder_, nullOrder_, stream, get_output_mr());
+      rows,
+      keys,
+      columnOrder_,
+      nullOrder_,
+      stream,
+      withTempMr(get_output_mr()));
 }
 
 std::unique_ptr<cudf::table> CudfOrderBy::mergeSortedRuns(
@@ -181,8 +186,8 @@ std::unique_ptr<cudf::table> CudfOrderBy::mergeSortedRuns(
   // materializes every pairwise merge, so this keeps the other columns out of
   // its copies; the concatenation and the final gather copy them once each,
   // as the sort did.
-  cudf::numeric_scalar<cudf::size_type> zero(0, true, stream, get_temp_mr());
-  auto rowIndex = cudf::sequence(rows.num_rows(), zero, stream, get_temp_mr());
+  cudf::numeric_scalar<cudf::size_type> zero(0, true, stream, tempMrs());
+  auto rowIndex = cudf::sequence(rows.num_rows(), zero, stream, tempMrs());
   std::vector<cudf::column_view> keyColumns;
   keyColumns.reserve(sortKeys_.size() + 1);
   for (const auto key : sortKeys_) {
@@ -216,7 +221,7 @@ std::unique_ptr<cudf::table> CudfOrderBy::mergeSortedRuns(
   }
 
   auto merged = cudf::merge(
-      runs, keyIndices, columnOrder_, nullOrder_, stream, get_temp_mr());
+      runs, keyIndices, columnOrder_, nullOrder_, stream, tempMrs());
   stats_.wlock()->addRuntimeStat(
       kMergedInputs, RuntimeCounter(static_cast<int64_t>(runs.size())));
 
@@ -225,7 +230,7 @@ std::unique_ptr<cudf::table> CudfOrderBy::mergeSortedRuns(
       merged->view().column(sortKeys_.size()),
       cudf::out_of_bounds_policy::DONT_CHECK,
       stream,
-      cudf::memory_resources{get_output_mr(), get_temp_mr()});
+      withTempMr(get_output_mr()));
 }
 
 RowVectorPtr CudfOrderBy::doGetOutput() {
