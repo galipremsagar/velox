@@ -27,13 +27,15 @@ namespace {
 
 struct PropertyRange {
   const char* key;
-  uint32_t min;
-  uint32_t max;
+  uint64_t min;
+  uint64_t max;
 };
 
 // A batch's row count is a vector_size_t.
-constexpr uint32_t kMaxBatchRows = std::numeric_limits<vector_size_t>::max();
-constexpr uint32_t kUnlimited = std::numeric_limits<uint32_t>::max();
+constexpr uint64_t kMaxBatchRows = std::numeric_limits<vector_size_t>::max();
+constexpr uint64_t kUnlimited = std::numeric_limits<uint32_t>::max();
+// Buffer sizes are passed around as int64_t.
+constexpr uint64_t kMaxBufferBytes = std::numeric_limits<int64_t>::max();
 
 constexpr std::array kPropertyRanges = {
     PropertyRange{QueryConfig::kMaxOutputBatchRows, 1, kMaxBatchRows},
@@ -51,6 +53,10 @@ constexpr std::array kPropertyRanges = {
     PropertyRange{QueryConfig::kLocalMergeSourceQueueSize, 1, kUnlimited},
     PropertyRange{QueryConfig::kTaskWriterCount, 1, kUnlimited},
     PropertyRange{QueryConfig::kTaskPartitionedWriterCount, 1, kUnlimited},
+    // A buffer of 0 bytes stalls the query.
+    PropertyRange{QueryConfig::kMaxLocalExchangeBufferSize, 1, kMaxBufferBytes},
+    PropertyRange{QueryConfig::kMaxOutputBufferSize, 1, kMaxBufferBytes},
+    PropertyRange{QueryConfig::kMaxExchangeBufferSize, 1, kMaxBufferBytes},
 };
 
 } // namespace
@@ -260,6 +266,9 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kThrowExceptionOnDuplicateMapKeys);
     VELOX_REGISTER_QUERY_CONFIG(kGenerateConstantMapsAsFlatMaps);
 
+    // Python calls.
+    VELOX_REGISTER_QUERY_CONFIG(kPythonCallMaxPendingBatches);
+
     // Index lookup join.
     VELOX_REGISTER_QUERY_CONFIG(kIndexLookupJoinMaxPrefetchBatches);
     VELOX_REGISTER_QUERY_CONFIG(kIndexLookupJoinSplitOutput);
@@ -320,6 +329,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kRpcRateLimiterMinLimit);
     VELOX_REGISTER_QUERY_CONFIG(kRpcRateLimiterDecreaseFactor);
     VELOX_REGISTER_QUERY_CONFIG(kRpcRateLimiterMaxLimit);
+    VELOX_REGISTER_QUERY_CONFIG(kRpcRateLimiterTightenLimit);
     VELOX_REGISTER_QUERY_CONFIG(kRpcRateLimiterHardLimit);
     VELOX_REGISTER_QUERY_CONFIG(kRpcRateLimiterMaxProbeIntervalMs);
 
@@ -365,11 +375,10 @@ void QueryConfig::validateConfig() {
     if (!text.has_value()) {
       continue;
     }
-    const auto value = folly::tryTo<uint32_t>(*text);
+    const auto value = folly::tryTo<uint64_t>(*text);
     VELOX_USER_CHECK(
         value.hasValue(),
-        "Session property must be an integer between 0 and {}: {} = {}",
-        kUnlimited,
+        "Session property must be a non-negative integer: {} = {}",
         key,
         *text);
     VELOX_USER_CHECK_GE(

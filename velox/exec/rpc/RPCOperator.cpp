@@ -255,11 +255,33 @@ void RPCOperator::initializeRateLimiter() {
   // True when neither the session nor the function bounds the limiter.
   bool safetyCeilingOnly{false};
   if (sessionHardLimit < 0) {
+    const bool tightenLimit = queryConfig.rpcRateLimiterTightenLimit();
     if (functionLimit > 0) {
       policy.ceiling = functionLimit;
     }
     if (legacySessionLimit > 0) {
-      policy.ceiling = legacySessionLimit;
+      // max_limit replaces the function's ceiling, or with
+      // rpc.ratelimiter.tighten_limit can only lower it.
+      policy.ceiling = tightenLimit && functionLimit > 0
+          ? std::min(functionLimit, legacySessionLimit)
+          : legacySessionLimit;
+    }
+    // A floor the session sets stays as given: at or above the ceiling it holds
+    // the limiter there, as pipelines that want a fixed window rely on.
+    const bool sessionSetsFloor =
+        queryConfig.get<int64_t>(core::QueryConfig::kRpcRateLimiterMinLimit)
+            .value_or(0) > 0;
+    if (tightenLimit && !sessionSetsFloor) {
+      // An overload multiplies the limit by the decrease factor. A floor above
+      // one such step would hold the limiter at its ceiling, which is the
+      // limiter's default capacity when neither sets one.
+      const auto ceiling = policy.ceiling > 0
+          ? policy.ceiling
+          : RPCRateLimiter::defaultCapacity();
+      policy.floor = std::min(
+          policy.floor,
+          static_cast<double>(ceiling) *
+              RPCRateLimiter::effectiveDecreaseFactor(policy.decreaseFactor));
     }
   } else if (functionLimit > 0 && sessionHardLimit > 0) {
     policy.ceiling = std::min(functionLimit, sessionHardLimit);
@@ -295,6 +317,8 @@ void RPCOperator::initializeRateLimiter() {
   auto sources = liveStatsSources_.wlock();
   sources->limiter = limiter_;
   sources->policyScoped = lookup.policyScoped;
+  sources->functionCeiling = functionLimit;
+  sources->functionFloor = functionFloor;
 }
 
 std::vector<RPCRateLimiter::Token> RPCOperator::tryAcquireAdmission(
@@ -1399,13 +1423,8 @@ bool RPCOperator::startDrain() {
 void RPCOperator::close() {
   recordRuntimeStats();
 
-  // Release resources explicitly. RPCState may be held alive by in-flight RPC
-  // callbacks (via shared_ptr capture), so dropping our reference is not enough
-  // to free the input vectors: those belong to upstream operators' memory pools
-  // and must be released here, on the driver thread, while those pools are
-  // still alive. Otherwise the retained external-memory charge makes the
-  // reservedBytes() == 0 check throw from ~MemoryPoolImpl() and terminate the
-  // worker, or a late callback frees into pools that are already gone.
+  // A running RPC callback may keep RPCState alive. Release retained input
+  // vectors on the driver thread while their upstream memory pools are alive.
   // Stop publishing to stats() first: the write blocks until any in-progress
   // sample has finished reading RPCState, so the reset below cannot free it
   // underneath the collector thread.
@@ -1546,6 +1565,20 @@ void RPCOperator::addLiveProgressStats(
     stats.runtimeStats
         [RPCOperatorStatNames::kRpcRateLimiterServiceHorizonNanos] =
         RuntimeMetric(limiterStats.serviceHorizonNanos);
+    if (limiterStats.floorMilli > 0) {
+      stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterFloorMilli] =
+          RuntimeMetric(limiterStats.floorMilli);
+    }
+    if (sources->functionCeiling > 0) {
+      stats.runtimeStats[RPCOperatorStatNames::kRpcFunctionCeiling] =
+          RuntimeMetric(sources->functionCeiling);
+    }
+    if (sources->functionFloor > 0) {
+      stats.runtimeStats[RPCOperatorStatNames::kRpcFunctionFloorMilli] =
+          RuntimeMetric(
+              static_cast<int64_t>(
+                  std::llround(sources->functionFloor * 1'000)));
+    }
     if (sources->policyScoped) {
       stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterPolicyScoped] =
           RuntimeMetric(1);

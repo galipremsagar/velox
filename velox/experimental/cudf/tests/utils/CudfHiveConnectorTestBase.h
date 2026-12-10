@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 
 #include "velox/common/testutil/TempFilePath.h"
+#include "velox/connectors/Connector.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/exec/Operator.h"
@@ -56,20 +57,30 @@ class CudfHiveConnectorTestBase
       const std::vector<RowVectorPtr>& vectors);
 
   /// Writes 'vector' with Velox's Parquet writer, which stores decimals of up
-  /// to 18 digits as INT32 or INT64.
+  /// to 18 digits as INT32 or INT64, and timestamps in 'timestampPrecision'
+  /// if it is set.
   void writeCompactDecimalParquet(
       const std::shared_ptr<TempFilePath>& filePath,
-      const RowVectorPtr& vector);
+      const RowVectorPtr& vector,
+      std::optional<TimestampPrecision> timestampPrecision = std::nullopt);
 
   /// Writes 'vectors' with Velox's Parquet writer, one row group each.
   void writeCompactDecimalParquet(
       const std::shared_ptr<TempFilePath>& filePath,
-      const std::vector<RowVectorPtr>& vectors);
+      const std::vector<RowVectorPtr>& vectors,
+      std::optional<TimestampPrecision> timestampPrecision = std::nullopt);
 
   std::vector<RowVectorPtr> makeVectors(
       const RowTypePtr& rowType,
       int32_t numVectors,
       int32_t rowsPerVector);
+
+  /// Returns a ConnectorQueryCtx that allocates from this fixture's pool and
+  /// hands a connector 'sessionProperties' as its catalog's session
+  /// properties. 'sessionProperties' must outlive the result.
+  std::unique_ptr<facebook::velox::connector::ConnectorQueryCtx>
+  makeConnectorQueryCtx(
+      const facebook::velox::config::ConfigBase* sessionProperties) const;
 
   using facebook::velox::exec::test::OperatorTestBase::assertQuery;
 

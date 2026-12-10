@@ -45,10 +45,12 @@ velox_add_library(
   SerializedPage.cpp
   Expand.cpp
   FilterProject.cpp
-  FixedPointLoop.cpp
-  FixedPointOperators.cpp
-  FixedPointSplit.cpp
-  FixedPointVerdicts.cpp
+  fixedpoint/FixedPointLoop.cpp
+  fixedpoint/FixedPointSplit.cpp
+  fixedpoint/FixedPointVerdicts.cpp
+  fixedpoint/PersistentState.cpp
+  fixedpoint/StateHashJoin.cpp
+  fixedpoint/StateSource.cpp
   GroupId.cpp
   GroupingSet.cpp
   HashAggregation.cpp
@@ -74,6 +76,7 @@ velox_add_library(
   MixedUnion.cpp
   NestedLoopJoinBuild.cpp
   NestedLoopJoinProbe.cpp
+  Observe.cpp
   SpatialIndex.cpp
   SpatialJoinBuild.cpp
   SpatialJoinProbe.cpp
@@ -90,7 +93,6 @@ velox_add_library(
   ParallelProject.cpp
   PartitionFunction.cpp
   PartitionedOutput.cpp
-  PersistentState.cpp
   PlanNodeStats.cpp
   PrefixSort.cpp
   ProbeOperatorState.cpp
@@ -159,11 +161,14 @@ velox_add_library(
   FileExchangeSink.h
   FileExchangeSource.h
   FilterProject.h
-  FixedPointLoop.h
-  FixedPointOperators.h
-  FixedPointSplit.h
-  FixedPointOptions.h
-  FixedPointVerdicts.h
+  fixedpoint/FixedPointLoop.h
+  fixedpoint/FixedPointOptions.h
+  fixedpoint/FixedPointSplit.h
+  fixedpoint/FixedPointStatNames.h
+  fixedpoint/FixedPointVerdicts.h
+  fixedpoint/PersistentState.h
+  fixedpoint/StateHashJoin.h
+  fixedpoint/StateSource.h
   GroupId.h
   GroupingSet.h
   HashAggregation.h
@@ -198,6 +203,7 @@ velox_add_library(
   MixedUnion.h
   NestedLoopJoinBuild.h
   NestedLoopJoinProbe.h
+  Observe.h
   OneWayStatusFlag.h
   Operator.h
   OperatorStats.h
@@ -217,10 +223,11 @@ velox_add_library(
   PartitionFunction.h
   PartitionedOutput.h
   PartitionedOutputFactory.h
-  PersistentState.h
   PlanNodeStats.h
   PrefixSort.h
   ProbeOperatorState.h
+  PythonCall.h
+  PythonCallStatNames.h
   RoundRobinPartitionFunction.h
   RowContainer.h
   RowNumber.h
@@ -307,6 +314,12 @@ if(VELOX_ENABLE_FAISS)
   velox_link_libraries(velox_exec velox_vector_index)
 endif()
 
+if(VELOX_ENABLE_PYTHON_CALL)
+  velox_sources(velox_exec PRIVATE PythonCall.cpp)
+  velox_compile_definitions(velox_exec PRIVATE VELOX_ENABLE_PYTHON_CALL)
+  velox_link_libraries(velox_exec velox_exec_python)
+endif()
+
 if(VELOX_ENABLE_GEO)
   velox_compile_definitions(velox_exec PRIVATE VELOX_ENABLE_GEO)
   velox_link_libraries(velox_exec velox_common_geospatial_serde)
@@ -317,6 +330,7 @@ velox_add_library(velox_cursor Cursor.cpp HEADERS Cursor.h)
 velox_link_libraries(velox_cursor velox_core velox_exception velox_expression Folly::folly)
 
 if(${VELOX_BUILD_TESTING})
+  add_subdirectory(fixedpoint/tests)
   add_subdirectory(fuzzer)
   add_subdirectory(tests)
 elseif(${VELOX_BUILD_TEST_UTILS})
@@ -328,6 +342,9 @@ if(${VELOX_ENABLE_BENCHMARKS})
 endif()
 
 add_subdirectory(prefixsort)
+if(VELOX_ENABLE_PYTHON_CALL)
+  add_subdirectory(python)
+endif()
 add_subdirectory(rpc)
 add_subdirectory(trace)
 add_subdirectory(window)

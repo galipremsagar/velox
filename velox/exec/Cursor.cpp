@@ -255,7 +255,7 @@ class TaskCursorBase : public TaskCursor {
       const CursorParameters& params,
       const std::shared_ptr<folly::Executor>& executor) {
     static std::atomic<int32_t> cursorId;
-    taskId_ = fmt::format("test_cursor_{}", ++cursorId);
+    taskId_ = fmt::format("{}_{}", params.taskIdPrefix, ++cursorId);
 
     if (params.queryCtx) {
       queryCtx_ = params.queryCtx;
@@ -398,6 +398,7 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
           }
           queue->close();
         },
+        params.onObserved,
         params.fixedPointOptions);
 
     if (beforeTaskStart_) {
@@ -572,6 +573,7 @@ class SingleThreadedTaskCursor : public TaskCursorBase {
         0,
         std::move(spillDiskOpts),
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
 
     VELOX_CHECK(
@@ -920,6 +922,7 @@ class TaskDebuggerSerialCursor : public TaskDebuggerCursorBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
   }
 
@@ -1038,6 +1041,7 @@ class TaskDebuggerParallelCursor : public TaskDebuggerCursorBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
   }
 

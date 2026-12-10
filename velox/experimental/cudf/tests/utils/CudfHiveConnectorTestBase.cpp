@@ -108,6 +108,19 @@ void CudfHiveConnectorTestBase::resetCudfHiveConnector(
       hiveConnector->connectorId(), hiveConnector);
 }
 
+std::unique_ptr<facebook::velox::connector::ConnectorQueryCtx>
+CudfHiveConnectorTestBase::makeConnectorQueryCtx(
+    const facebook::velox::config::ConfigBase* sessionProperties) const {
+  return facebook::velox::connector::ConnectorQueryCtx::Builder()
+      .operatorPool(pool_.get())
+      .connectorPool(pool_.get())
+      .sessionProperties(sessionProperties)
+      .queryId("query.CudfHiveConnectorTestBase")
+      .taskId("task.CudfHiveConnectorTestBase")
+      .planNodeId("0")
+      .build();
+}
+
 std::vector<RowVectorPtr> CudfHiveConnectorTestBase::makeVectors(
     const RowTypePtr& rowType,
     int32_t numVectors,
@@ -221,13 +234,16 @@ void CudfHiveConnectorTestBase::writeToFile(
 
 void CudfHiveConnectorTestBase::writeCompactDecimalParquet(
     const std::shared_ptr<TempFilePath>& filePath,
-    const RowVectorPtr& vector) {
-  writeCompactDecimalParquet(filePath, std::vector<RowVectorPtr>{vector});
+    const RowVectorPtr& vector,
+    std::optional<TimestampPrecision> timestampPrecision) {
+  writeCompactDecimalParquet(
+      filePath, std::vector<RowVectorPtr>{vector}, timestampPrecision);
 }
 
 void CudfHiveConnectorTestBase::writeCompactDecimalParquet(
     const std::shared_ptr<TempFilePath>& filePath,
-    const std::vector<RowVectorPtr>& vectors) {
+    const std::vector<RowVectorPtr>& vectors,
+    std::optional<TimestampPrecision> timestampPrecision) {
   VELOX_CHECK(!vectors.empty());
   auto fs = filesystems::getFileSystem(filePath->getPath(), {});
   auto writeFile = fs->openFileForWrite(
@@ -242,6 +258,7 @@ void CudfHiveConnectorTestBase::writeCompactDecimalParquet(
   options.memoryPool = writerPool.get();
   auto parquetOptions = std::make_shared<parquet::ParquetWriterOptions>();
   parquetOptions->enableStoreDecimalAsInteger = true;
+  parquetOptions->parquetWriteTimestampUnit = timestampPrecision;
   options.formatSpecificOptions = std::move(parquetOptions);
   parquet::Writer writer(
       std::move(sink), options, writerPool, vectors.front()->rowType());
