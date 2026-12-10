@@ -717,6 +717,21 @@ TEST_F(CudfRowGroupPruningTest, nulls) {
   files.front().row_groups[1].num_rows = 0;
   expectDecided(
       files, filters("c0", std::make_unique<common::IsNull>()), rowType, {});
+
+  // Without a null count neither filter can rule a row group out.
+  files = readFooters(noNullsPath);
+  patchStatistics(
+      files, [](pq::Statistics& stats) { stats.null_count.reset(); });
+  expectDecided(
+      files,
+      filters("c0", std::make_unique<common::IsNull>()),
+      rowType,
+      {0, 1, 2});
+  expectDecided(
+      files,
+      filters("c0", std::make_unique<common::IsNotNull>()),
+      rowType,
+      {0, 1, 2});
 }
 
 // Filters on two columns prune the union of what each rules out.

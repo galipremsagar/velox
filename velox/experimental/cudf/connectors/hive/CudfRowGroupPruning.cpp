@@ -637,19 +637,14 @@ std::optional<bool> testRowGroup(
   if (nullCount.has_value() && *nullCount <= totalRows) {
     valueCount = totalRows - *nullCount;
   }
-  std::optional<bool> hasNull;
-  if (nullCount.has_value()) {
-    hasNull = *nullCount > 0;
-  }
 
   const auto* filter = columnFilter.filter;
   const auto kind = filter->kind();
   if (kind == common::FilterKind::kIsNull ||
       kind == common::FilterKind::kIsNotNull) {
-    // Decided by the null count, whatever the column's type.
-    dwio::common::ColumnStatistics nullStats(
-        valueCount, hasNull, std::nullopt, std::nullopt);
-    return common::testFilter(filter, &nullStats, totalRows, columnFilter.type);
+    // Decided by the null count, whatever the column's type. nullsDecide()
+    // leaves only IS NOT NULL open, on a row group that may hold a value.
+    return nullsDecide(*filter, valueCount, totalRows).value_or(true);
   }
   // A chunk with only one of its bounds, which no common writer emits, is
   // left to cuDF's pass, whatever the type: common::testFilter() fills the
