@@ -224,7 +224,12 @@ void CudfIcebergSplitReader::prepareSplitInternal(
            "columns or unavailable split-specific decimal types.";
   }
 
-  if (not noColumnsToRead_) {
+  if (noColumnsToRead_) {
+    // The rows come from the footer: every row group of the split counts as
+    // processed.
+    runtimeStats.processedStrides +=
+        static_cast<int64_t>(splitRowGroupIndices().size());
+  } else {
     createCudfReader(runtimeStats);
   }
 }

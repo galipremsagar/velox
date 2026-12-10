@@ -2486,12 +2486,17 @@ TEST_F(TableScanTest, countStarNoProjectedColumns) {
                           filePath->getPath(), start, length)))
                       .copyResults(pool_.get(), task);
     EXPECT_EQ(result->size(), 1);
-    // A footer-only scan reads no column chunks.
+    const auto numRows =
+        result->childAt(0)->as<SimpleVector<int64_t>>()->valueAt(0);
+    // A footer-only scan reads no column chunks, and counts each of the
+    // split's row groups, of 1,000 rows, as processed.
     if (plan == countStarPlan) {
       EXPECT_LT(
           getTableScanRuntimeStat(task, io::kStorageReadBytes), fileSize / 4);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(task, "processedStrides"), numRows / 1'000);
     }
-    return result->childAt(0)->as<SimpleVector<int64_t>>()->valueAt(0);
+    return numRows;
   };
 
   // A split owns only the row groups that start inside its byte range, so a

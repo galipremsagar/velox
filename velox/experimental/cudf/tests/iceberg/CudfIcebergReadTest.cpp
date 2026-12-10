@@ -2002,15 +2002,29 @@ TEST_F(CudfIcebergReadTest, subSplitAllInjectedProjection) {
                   .endTableScan()
                   .planNode();
 
+  // The rows come from the footer, so no row group is tested against its
+  // statistics and each of the file's two counts as processed, in the split
+  // that holds its first byte.
+  const auto expectFooterStrides = [&](const std::shared_ptr<Task>& task) {
+    const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+    ASSERT_TRUE(stats.hasCustomStat("processedStrides"));
+    EXPECT_EQ(stats.customSum("processedStrides"), 2);
+    EXPECT_FALSE(stats.hasCustomStat("skippedStrides"));
+    EXPECT_FALSE(stats.hasCustomStat(
+        cudf_velox::connector::hive::CudfHiveDataSource::
+            kCudfStatsTestedStrides));
+  };
+
   // Without deletes.
   auto expected = makeRowVector(
       {"country"}, {makeFlatVector<std::string>(10'001, [](vector_size_t) {
         return "US";
       })});
-  AssertQueryBuilder(plan)
-      .splits(makeIcebergSplits(
-          dataFile->getPath(), {}, partitionKeys, /*splitCount=*/2))
-      .assertResults({expected});
+  expectFooterStrides(
+      AssertQueryBuilder(plan)
+          .splits(makeIcebergSplits(
+              dataFile->getPath(), {}, partitionKeys, /*splitCount=*/2))
+          .assertResults({expected}));
 
   // With positional deletes.
   auto deleteFilePath = TempFilePath::create();
@@ -2036,13 +2050,13 @@ TEST_F(CudfIcebergReadTest, subSplitAllInjectedProjection) {
   auto expectedWithDeletes = makeRowVector(
       {"country"},
       {makeFlatVector<std::string>(9'999, [](vector_size_t) { return "US"; })});
-  AssertQueryBuilder(plan)
-      .splits(makeIcebergSplits(
-          dataFile->getPath(),
-          {deleteFile},
-          partitionKeys,
-          /*splitCount=*/2))
-      .assertResults({expectedWithDeletes});
+  expectFooterStrides(AssertQueryBuilder(plan)
+                          .splits(makeIcebergSplits(
+                              dataFile->getPath(),
+                              {deleteFile},
+                              partitionKeys,
+                              /*splitCount=*/2))
+                          .assertResults({expectedWithDeletes}));
 }
 
 /// A remaining filter on an unprojected column (`c1`) adds `c1` to the
