@@ -1010,6 +1010,126 @@ TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
   }
 }
 
+// A comparison on a TIMESTAMP column is left to cuDF's statistics pass, which
+// tests it at the unit the split reads the column at, with the filter's bounds
+// rounded to that unit. The bounds as the footer stores them decide
+// differently in both files here.
+TEST_F(TableScanTest, hostRowGroupPruningLeavesTimestampsToCudf) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  using cudf_velox::connector::hive::CudfHiveDataSource;
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = originalUnit;
+  };
+
+  const auto scan = [&](const std::shared_ptr<TempFilePath>& filePath,
+                        const RowTypePtr& rowType,
+                        const std::string& column,
+                        const common::Filter& filter,
+                        const char* hostPruning,
+                        std::shared_ptr<Task>& task) {
+    auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .outputType(rowType)
+            .tableHandle(makeTableHandle(
+                "parquet_table",
+                rowType,
+                SubfieldFiltersBuilder().add(column, filter.clone()).build()))
+            .assignments(
+                facebook::velox::exec::test::HiveConnectorTestBase::
+                    allRegularColumns(rowType))
+            .endTableScan()
+            .planNode();
+    return AssertQueryBuilder(plan)
+        .splits(makeCudfHiveConnectorSplits({filePath}))
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            CudfHiveConfig::kHostRowGroupPruningSession,
+            hostPruning)
+        .copyResults(pool(), task);
+  };
+
+  // No value of a millisecond file equals 3 s + 1 us, so cuDF's pass rules out
+  // every row group, also the one whose bounds span that value.
+  {
+    config.timestampUnit = cudf::type_id::TIMESTAMP_MILLISECONDS;
+    const auto rowType = ROW("ts", TIMESTAMP());
+    std::vector<RowVectorPtr> vectors;
+    for (const int64_t seconds : {1, 3, 5}) {
+      vectors.push_back(makeRowVector(
+          {"ts"},
+          {makeFlatVector<Timestamp>(
+              {Timestamp(seconds, 0), Timestamp(seconds + 1, 0)})}));
+    }
+    auto filePath = TempFilePath::create();
+    writeToFile(filePath->getPath(), vectors);
+    const auto filter = common::Filter::equal(Timestamp(3, 1'000));
+    for (const auto* hostPruning : {"true", "false"}) {
+      SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+      std::shared_ptr<Task> task;
+      const auto result =
+          scan(filePath, rowType, "ts", *filter, hostPruning, task);
+      EXPECT_EQ(result->size(), 0);
+      EXPECT_EQ(getSkippedStridesStat(task), 3);
+      EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 0);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(
+              task, CudfHiveDataSource::kCudfStatsTestedStrides),
+          3);
+    }
+  }
+
+  // A file with an INT96 column has all its timestamps read as microseconds.
+  // The values of its nanosecond column lie within the microsecond after
+  // 00:00:02, so they are read as 00:00:02 and cuDF's pass keeps their row
+  // group for int64 <= 00:00:02.
+  {
+    // The nanosecond unit is for writing the file only.
+    config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+    const auto input = makeRowVector(
+        {"int96", "int64"},
+        {makeFlatVector<Timestamp>(
+             {Timestamp(1, 0), Timestamp(1, 0), Timestamp(1, 0)}),
+         makeFlatVector<Timestamp>(
+             {Timestamp(2, 100), Timestamp(2, 500), Timestamp(2, 900)})});
+    const auto stream = cudf::get_default_stream();
+    const auto table = with_arrow::toCudfTable(
+        input, pool(), stream, cudf::get_current_device_resource_ref());
+    cudf::io::table_input_metadata metadata(table->view());
+    metadata.column_metadata[0].set_name("int96").set_int96_timestamps(true);
+    metadata.column_metadata[1].set_name("int64");
+    auto filePath = TempFilePath::create();
+    cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(
+            cudf::io::sink_info{filePath->getPath()}, table->view())
+            .metadata(metadata)
+            .build(),
+        stream);
+    config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+    const auto filter = common::Filter::lessThanOrEqual(Timestamp(2, 0));
+    const auto expected = makeRowVector(
+        {"int96", "int64"},
+        {input->childAt(0),
+         makeFlatVector<Timestamp>(
+             {Timestamp(2, 0), Timestamp(2, 0), Timestamp(2, 0)})});
+    for (const auto* hostPruning : {"true", "false"}) {
+      SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+      std::shared_ptr<Task> task;
+      const auto result =
+          scan(filePath, input->rowType(), "int64", *filter, hostPruning, task);
+      assertEqualResults({expected}, {result});
+      EXPECT_EQ(getSkippedStridesStat(task), 0);
+      EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
+      EXPECT_EQ(
+          getTableScanRuntimeStat(
+              task, CudfHiveDataSource::kCudfStatsTestedStrides),
+          1);
+    }
+  }
+}
+
 // Each byte-range split of a file tests its own row groups only, so the
 // strides reported over all splits add up to the file's row groups.
 TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {

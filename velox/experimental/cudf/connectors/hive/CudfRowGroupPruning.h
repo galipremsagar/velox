@@ -83,16 +83,17 @@ HostRowGroupPruningFilters prepareRowGroupPruningFilters(
 /// reader, over the bounds and null counts cuDF's statistics pass reads, plus
 /// a value test for decimals, booleans, IN lists and floating-point ranges,
 /// which that test leaves open or decides more loosely than cuDF's pass. It
-/// covers integer, DATE, REAL, DOUBLE, BOOLEAN, VARCHAR, VARBINARY and INT64
-/// TIMESTAMP columns stored as their Velox kind reads them, decimals stored at
-/// the table's scale, and IS NULL / IS NOT NULL on any column. A filtered
-/// column the file lacks, a repeated or nested column and a row group without
-/// statistics are kept; an empty row group is pruned. A row group the host
-/// cannot decide (a column stored as another physical type, an unsigned
-/// integer, a timestamp without a unit, a decimal at another scale or with a
-/// bound only in the deprecated byte-array fields, a chunk with one bound or
-/// a NaN bound, an IN list inside an OR, a filter without a range test for
-/// the column's type) is kept and clears 'complete'.
+/// covers integer, DATE, REAL, DOUBLE, BOOLEAN, VARCHAR and VARBINARY columns
+/// stored as their Velox kind reads them, decimals stored at the table's
+/// scale, and IS NULL / IS NOT NULL on any column. A filtered column the file
+/// lacks, a repeated or nested column and a row group without statistics are
+/// kept; an empty row group is pruned. A row group the host cannot decide (a
+/// column stored as another physical type, an unsigned integer, a comparison
+/// on a TIMESTAMP column, which cuDF's pass tests at the unit the split reads
+/// the column at, a decimal at another scale or with a bound only in the
+/// deprecated byte-array fields, a chunk with one bound or a NaN bound, an IN
+/// list inside an OR, a filter without a range test for the column's type) is
+/// kept and clears 'complete'.
 HostRowGroupPruning pruneRowGroupsWithStatistics(
     const std::vector<cudf::io::parquet::FileMetaData>& files,
     const std::vector<std::vector<cudf::size_type>>& rowGroupIndices,

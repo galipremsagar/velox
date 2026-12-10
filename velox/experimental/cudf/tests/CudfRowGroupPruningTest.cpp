@@ -264,6 +264,20 @@ TEST_F(CudfRowGroupPruningTest, integerRanges) {
       filters("c0", std::make_unique<common::NegatedBigintRange>(1, 3, false)),
       rowType,
       {1, 2});
+  // An OR of integer ranges keeps the row groups either range reaches.
+  {
+    std::vector<std::unique_ptr<common::BigintRange>> ranges;
+    ranges.push_back(std::make_unique<common::BigintRange>(0, 2, false));
+    ranges.push_back(std::make_unique<common::BigintRange>(8, 80, false));
+    expectPruned(
+        path,
+        filters(
+            "c0",
+            std::make_unique<common::BigintMultiRange>(
+                std::move(ranges), false)),
+        rowType,
+        {0, 2});
+  }
   // Narrower integer types read INT32 chunks.
   expectPruned(
       writeAscendingIntegers<int32_t>(),
@@ -316,6 +330,25 @@ TEST_F(CudfRowGroupPruningTest, stringFilters) {
           "c0",
           std::make_unique<common::BytesValues>(
               std::vector<std::string>{"b", "h"}, false)),
+      rowType,
+      {0, 2});
+  // An OR of ranges keeps the row groups either range reaches, and NOT IN
+  // prunes only a row group that holds one excluded value alone.
+  expectPruned(
+      path,
+      filters("c0", anyOf(bytesRange("a", "b"), bytesRange("h", "i"))),
+      rowType,
+      {0, 2});
+  const auto constantPath = write(
+      {makeRowVector({"c0"}, {makeFlatVector<std::string>({"a", "a", "a"})}),
+       makeRowVector({"c0"}, {makeFlatVector<std::string>({"e", "e", "e"})}),
+       makeRowVector({"c0"}, {makeFlatVector<std::string>({"i", "i", "i"})})});
+  expectPruned(
+      constantPath,
+      filters(
+          "c0",
+          std::make_unique<common::NegatedBytesValues>(
+              std::vector<std::string>{"e", "x"}, false)),
       rowType,
       {0, 2});
   // VARBINARY compares bytes like VARCHAR.
@@ -528,25 +561,6 @@ TEST_F(CudfRowGroupPruningTest, booleanValues) {
       filters("c0", std::make_unique<common::BoolValue>(false, false)),
       rowType,
       {0, 1});
-}
-
-// cuDF's AST builder has no timestamp range, so only the host is checked.
-TEST_F(CudfRowGroupPruningTest, timestampRange) {
-  const auto files = readFooters(writeAscending([&](int64_t first) {
-    return makeFlatVector<Timestamp>(
-        {Timestamp(first, 0),
-         Timestamp(first + 1, 0),
-         Timestamp(first + 2, 0)});
-  }));
-  const auto result = prune(
-      files,
-      filters(
-          "c0",
-          std::make_unique<common::TimestampRange>(
-              Timestamp(4, 0), Timestamp(6, 0), false)),
-      ROW({"c0"}, {TIMESTAMP()}));
-  EXPECT_EQ(result.rowGroupIndices.front(), Indices{1});
-  EXPECT_TRUE(result.complete);
 }
 
 // Decimals stored as INT64 (short) and FIXED_LEN_BYTE_ARRAY (long) by cuDF's
@@ -807,17 +821,27 @@ TEST_F(CudfRowGroupPruningTest, leftToCudf) {
               bytesRange("x", "z"))),
       ROW({"c0"}, {VARCHAR()}));
 
-  // An INT64 column without a timestamp unit, and an INT96 timestamp.
-  files = readFooters(path);
-  const auto timestampFilter = filters(
-      "c0",
-      std::make_unique<common::TimestampRange>(
-          Timestamp(1'000, 0), Timestamp(1'000, 0), false));
-  expectLeftToCudf(files, timestampFilter, ROW({"c0"}, {TIMESTAMP()}));
-  for (auto& rowGroup : files.front().row_groups) {
-    rowGroup.columns.front().meta_data.type = pq::Type::INT96;
-  }
-  expectLeftToCudf(files, timestampFilter, ROW({"c0"}, {TIMESTAMP()}));
+  // A comparison on a TIMESTAMP column, which cuDF's pass tests at the unit
+  // the split reads the column at. IS NULL needs no unit and is decided.
+  const auto timestampType = ROW("c0", TIMESTAMP());
+  const auto timestampPath = writeAscending([&](int64_t first) {
+    return makeFlatVector<Timestamp>(
+        {Timestamp(first, 0),
+         Timestamp(first + 1, 0),
+         Timestamp(first + 2, 0)});
+  });
+  expectLeftToCudf(
+      readFooters(timestampPath),
+      filters(
+          "c0",
+          std::make_unique<common::TimestampRange>(
+              Timestamp(4, 0), Timestamp(6, 0), false)),
+      timestampType);
+  expectPruned(
+      timestampPath,
+      filters("c0", std::make_unique<common::IsNull>()),
+      timestampType,
+      {});
 
   // Decimals: a long decimal the file stores at another scale, and one with
   // only the deprecated bounds.

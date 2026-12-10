@@ -22,7 +22,6 @@
 #include "velox/type/DecimalArithmetic.h"
 #include "velox/type/HugeInt.h"
 #include "velox/type/Subfield.h"
-#include "velox/type/Timestamp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -40,9 +39,8 @@ using StatBytes = std::optional<std::vector<uint8_t>>;
 
 // The deprecated min/max fields order values as the signed physical type, so
 // they stand in for a missing min_value/max_value only where that is the value
-// order: signed integers, floating points, booleans and timestamps. Strings
-// and byte-array decimals never use them; old writers filled them in unsigned
-// byte order.
+// order: signed integers, floating points and booleans. Strings and byte-array
+// decimals never use them; old writers filled them in unsigned byte order.
 const StatBytes& minBytes(const pq::Statistics& stats, bool allowDeprecated) {
   return stats.min_value.has_value() || !allowDeprecated ? stats.min_value
                                                          : stats.min;
@@ -146,37 +144,6 @@ bool isDecimalAtScale(const pq::SchemaElement& element, int32_t scale) {
   return decimal && element.decimal_scale == scale;
 }
 
-// Converts an INT64 statistic by the column's timestamp unit; nullopt when the
-// column declares none.
-std::optional<Timestamp> toTimestamp(
-    std::optional<int64_t> value,
-    const pq::SchemaElement& element) {
-  if (!value.has_value()) {
-    return std::nullopt;
-  }
-  if (element.logical_type.has_value() &&
-      element.logical_type->type == pq::LogicalType::TIMESTAMP &&
-      element.logical_type->timestamp_type.has_value()) {
-    switch (element.logical_type->timestamp_type->unit.type) {
-      case pq::TimeUnit::MILLIS:
-        return Timestamp::fromMillis(*value);
-      case pq::TimeUnit::MICROS:
-        return Timestamp::fromMicros(*value);
-      case pq::TimeUnit::NANOS:
-        return Timestamp::fromNanos(*value);
-      default:
-        return std::nullopt;
-    }
-  }
-  if (element.converted_type == pq::ConvertedType::TIMESTAMP_MILLIS) {
-    return Timestamp::fromMillis(*value);
-  }
-  if (element.converted_type == pq::ConvertedType::TIMESTAMP_MICROS) {
-    return Timestamp::fromMicros(*value);
-  }
-  return std::nullopt;
-}
-
 // Builds the column statistics common::testFilter() tests for this chunk, as
 // the CPU Parquet reader builds them (buildColumnStatisticsFromThrift in
 // velox/dwio/parquet/reader/Metadata.cpp), except that they report
@@ -222,22 +189,6 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildStatistics(
           toString(minBytes(stats, false)),
           toString(maxBytes(stats, false)),
           std::nullopt);
-    case TypeKind::TIMESTAMP: {
-      if (chunk.type != pq::Type::INT64) {
-        return nullptr;
-      }
-      // An INT64 column without a timestamp unit cannot be read as one.
-      if (!toTimestamp(int64_t{0}, element).has_value()) {
-        return nullptr;
-      }
-      return std::make_unique<dwio::common::TimestampColumnStatistics>(
-          valueCount,
-          hasNull,
-          std::nullopt,
-          std::nullopt,
-          toTimestamp(loadInteger(minBytes(stats, true)), element),
-          toTimestamp(loadInteger(maxBytes(stats, true)), element));
-    }
     default:
       return nullptr;
   }
@@ -351,27 +302,26 @@ std::optional<bool> anyValueInRange(
   return it != sorted.end() && (!max.has_value() || *it <= *max);
 }
 
-// Filters on BIGINT columns, which a short decimal column carries too, all
-// implement testInt64Range().
+// The filters cuDF's AST converts on a BIGINT column, which a short decimal
+// column carries too, whose testInt64Range() decides a row group. Any other
+// kind is left to cuDF's pass.
 bool hasInt64RangeTest(common::FilterKind kind) {
   switch (kind) {
-    case common::FilterKind::kAlwaysFalse:
     case common::FilterKind::kBigintRange:
     case common::FilterKind::kBigintValuesUsingHashTable:
     case common::FilterKind::kNegatedBigintRange:
-    case common::FilterKind::kNegatedBigintValuesUsingHashTable:
-    case common::FilterKind::kNegatedBigintValuesUsingBitmask:
     case common::FilterKind::kBigintMultiRange:
-    case common::FilterKind::kBigintValuesUsingBloomFilter:
       return true;
     default:
       return false;
   }
 }
 
-// Whether 'kind' implements the range test common::testFilter() calls for a
-// column of 'typeKind'. Another filter, such as an OR of ranges on an integer
-// column, throws there, while cuDF's AST takes it.
+// Whether the range test common::testFilter() calls decides 'kind' on a
+// column of 'typeKind'. Lists filters cuDF's AST converts; any other kind is
+// left to cuDF's pass. So are an OR of ranges on an integer column, which has
+// no range test, and a comparison on a TIMESTAMP column, which cuDF's pass
+// tests at the unit the split reads the column at.
 bool hasRangeTest(common::FilterKind kind, TypeKind typeKind) {
   switch (typeKind) {
     case TypeKind::TINYINT:
@@ -381,25 +331,18 @@ bool hasRangeTest(common::FilterKind kind, TypeKind typeKind) {
       return hasInt64RangeTest(kind);
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY:
-      return kind == common::FilterKind::kAlwaysFalse ||
-          kind == common::FilterKind::kBytesRange ||
-          kind == common::FilterKind::kNegatedBytesRange ||
+      return kind == common::FilterKind::kBytesRange ||
           kind == common::FilterKind::kNegatedBytesValues ||
-          kind == common::FilterKind::kMultiRange;
-    case TypeKind::TIMESTAMP:
-      return kind == common::FilterKind::kAlwaysFalse ||
-          kind == common::FilterKind::kTimestampRange ||
           kind == common::FilterKind::kMultiRange;
     default:
       return false;
   }
 }
 
-// Of the filters a long decimal column carries, only the range implements
-// testInt128Range().
+// Of the filters cuDF's AST converts on a long decimal column, only the range
+// implements testInt128Range(); an IN list is tested value by value.
 bool hasInt128RangeTest(common::FilterKind kind) {
-  return kind == common::FilterKind::kAlwaysFalse ||
-      kind == common::FilterKind::kHugeintRange;
+  return kind == common::FilterKind::kHugeintRange;
 }
 
 using ColumnFilter = HostRowGroupPruningFilters::Column;
