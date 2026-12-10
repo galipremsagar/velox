@@ -24,10 +24,12 @@
 
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/merge.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <numeric>
 
@@ -132,6 +134,18 @@ bool isSorted(
       cudf::table_view{columns}, tieBreakOrder, tieBreakNullOrder, stream);
 }
 
+// Returns true if 'column' is, or holds at any depth, a list of structs.
+bool hasListOfStructs(const cudf::column_view& column) {
+  if (column.type().id() == cudf::type_id::LIST &&
+      column.num_children() > cudf::lists_column_view::child_column_index &&
+      column.child(cudf::lists_column_view::child_column_index).type().id() ==
+          cudf::type_id::STRUCT) {
+    return true;
+  }
+  return std::any_of(
+      column.child_begin(), column.child_end(), hasListOfStructs);
+}
+
 } // namespace
 
 void CudfOrderBy::doNoMoreInput() {
@@ -157,8 +171,16 @@ void CudfOrderBy::doNoMoreInput() {
   }
 
   // cudf::merge merges k inputs in k - 1 pairwise merges; see kMaxMergeInputs.
-  const bool mergeRuns = inputsAreSorted_ && inputs_.size() > 1 &&
+  bool mergeRuns = inputsAreSorted_ && inputs_.size() > 1 &&
       inputs_.size() <= kMaxMergeInputs;
+  if (mergeRuns) {
+    // TODO: Merge these keys too once cuDF compares sliced lists of structs
+    // correctly (https://github.com/NVIDIA/cudf/issues/25965 and
+    // https://github.com/NVIDIA/cudf/issues/25966). The runs to merge are
+    // slices of the concatenated table.
+    const auto keys = inputs_.front()->getTableView().select(sortKeys_);
+    mergeRuns = std::ranges::none_of(keys, hasListOfStructs);
+  }
   // Where the inputs meet in the concatenated table.
   std::vector<cudf::size_type> splitPoints;
   int64_t numRows = 0;

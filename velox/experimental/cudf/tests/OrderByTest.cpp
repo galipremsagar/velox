@@ -560,6 +560,83 @@ TEST_F(OrderByTest, mergeExchangeMergesNestedKeys) {
   EXPECT_EQ(result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), std::nullopt);
 }
 
+// Sorts pages whose key is or holds an array of rows.
+TEST_F(OrderByTest, mergeExchangeSortsArrayOfRowKeys) {
+  const std::vector<std::string> keys = {"c0 ASC NULLS FIRST"};
+  const auto arrayType = ARRAY(ROW("x", BIGINT()));
+  // Returns the arrays of {x} rows that start at 'offsets' in 'values' and are
+  // null at 'nulls'.
+  const auto makeArrays = [&](const std::vector<vector_size_t>& offsets,
+                              const std::vector<int64_t>& values,
+                              const std::vector<vector_size_t>& nulls) {
+    return makeArrayVector(
+        offsets,
+        makeRowVector({"x"}, {makeFlatVector<int64_t>(values)}),
+        nulls);
+  };
+
+  for (const bool inRow : {false, true}) {
+    SCOPED_TRACE(fmt::format("inRow: {}", inRow));
+    const auto rowType = ROW(
+        {{"c0", inRow ? TypePtr(ROW("a", arrayType)) : TypePtr(arrayType)},
+         {"c1", BIGINT()}});
+    const auto makePage = [&](const ArrayVectorPtr& arrays,
+                              const std::vector<int64_t>& c1) {
+      return makeRowVector(
+          {"c0", "c1"},
+          {inRow ? VectorPtr(makeRowVector({"a"}, {arrays}))
+                 : VectorPtr(arrays),
+           makeFlatVector<int64_t>(c1)});
+    };
+    // Two sorted pages: [null, null, [{1}]] and [null, [{5}], [{7}]].
+    auto result = runMergeExchangeOrderBy(
+        rowType,
+        keys,
+        {toDevice(makePage(makeArrays({0, 0, 0}, {1}, {0, 1}), {0, 0, 1})),
+         toDevice(makePage(makeArrays({0, 0, 1}, {5, 7}, {0}), {0, 5, 7}))});
+    ASSERT_NE(result.rows, nullptr);
+    facebook::velox::test::assertEqualVectors(
+        makePage(
+            makeArrays({0, 0, 0, 0, 1, 2}, {1, 5, 7}, {0, 1, 2}),
+            {0, 0, 0, 1, 5, 7}),
+        result.rows);
+    EXPECT_EQ(
+        result.stat(cudf_velox::CudfOrderBy::kMergedInputs), std::nullopt);
+    EXPECT_EQ(
+        result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), std::nullopt);
+  }
+
+  // A null row inside an array: the pages [[]] and [[null]].
+  {
+    const auto rowType = ROW({{"c0", arrayType}, {"c1", BIGINT()}});
+    const auto nullRow =
+        makeRowVector({"x"}, {makeFlatVector<int64_t>({0})}, [](auto /*row*/) {
+          return true;
+        });
+    const auto makePage = [&](const ArrayVectorPtr& arrays,
+                              const std::vector<int64_t>& c1) {
+      return makeRowVector({"c0", "c1"}, {arrays, makeFlatVector<int64_t>(c1)});
+    };
+    auto result = runMergeExchangeOrderBy(
+        rowType,
+        keys,
+        {toDevice(makePage(
+             makeArrayVector(
+                 {0},
+                 makeRowVector(
+                     {"x"}, {makeFlatVector<int64_t>(std::vector<int64_t>{})})),
+             {0})),
+         toDevice(makePage(makeArrayVector({0}, nullRow), {1}))});
+    ASSERT_NE(result.rows, nullptr);
+    facebook::velox::test::assertEqualVectors(
+        makePage(makeArrayVector({0, 0}, nullRow), {0, 1}), result.rows);
+    EXPECT_EQ(
+        result.stat(cudf_velox::CudfOrderBy::kMergedInputs), std::nullopt);
+    EXPECT_EQ(
+        result.stat(cudf_velox::CudfOrderBy::kSortFallbacks), std::nullopt);
+  }
+}
+
 // Sorts instead of merging when an input is not sorted.
 TEST_F(OrderByTest, mergeExchangeSortsWhenAnInputIsNotSorted) {
   auto hostPages = sortedPages(makeStreamInput(0, 300), mergeKeys_, 2);
