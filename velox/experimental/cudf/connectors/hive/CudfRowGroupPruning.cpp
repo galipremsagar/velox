@@ -705,41 +705,74 @@ struct FileColumn {
   int chunkIdx{-1};
 };
 
-std::string fileColumnName(const std::string& name, bool caseInsensitive) {
-  return caseInsensitive
-      ? ::facebook::velox::functions::stringImpl::utf8StrToLowerCopy(name)
-      : name;
+// Returns the name a file column is matched by: 'name', or its lower-cased
+// copy, written to 'lowerCased', when names are case-insensitive.
+const std::string& fileColumnName(
+    const std::string& name,
+    bool caseInsensitive,
+    std::string& lowerCased) {
+  if (!caseInsensitive) {
+    return name;
+  }
+  ::facebook::velox::functions::stringImpl::lower<false>(lowerCased, name);
+  return lowerCased;
 }
 
-FileColumn findFileColumn(
+// Returns where the column of each of 'columnFilters' sits in 'file', in one
+// pass over the schema and one over the chunks of the first row group. Each
+// file name is compared with the filtered names, which are few next to the
+// columns of a wide file, and a pass ends once every filter has its column. Of
+// several columns or chunks of one name, the first is taken.
+std::vector<FileColumn> findFileColumns(
     const pq::FileMetaData& file,
-    const std::string& name,
+    const std::vector<ColumnFilter>& columnFilters,
     bool caseInsensitive) {
-  FileColumn column;
+  std::vector<FileColumn> fileColumns(columnFilters.size());
+  std::string lowerCased;
+  auto numWithoutColumn = columnFilters.size();
   for (const auto childIdx : file.schema.front().children_idx) {
+    if (numWithoutColumn == 0) {
+      break;
+    }
     const auto& element = file.schema[childIdx];
     // A repeated leaf is a one-level list, whose null count counts its empty
     // lists; neither reader prunes on it.
-    if (element.num_children == 0 &&
-        element.repetition_type != pq::FieldRepetitionType::REPEATED &&
-        fileColumnName(element.name, caseInsensitive) == name) {
-      column.schemaIdx = childIdx;
-      break;
+    if (element.num_children != 0 ||
+        element.repetition_type == pq::FieldRepetitionType::REPEATED) {
+      continue;
+    }
+    const auto& name =
+        fileColumnName(element.name, caseInsensitive, lowerCased);
+    for (size_t i = 0; i < columnFilters.size(); ++i) {
+      if (fileColumns[i].schemaIdx < 0 && columnFilters[i].name == name) {
+        fileColumns[i].schemaIdx = childIdx;
+        --numWithoutColumn;
+      }
     }
   }
-  if (column.schemaIdx < 0 || file.row_groups.empty()) {
-    return column;
+  if (file.row_groups.empty()) {
+    return fileColumns;
   }
   // Chunks come in the same order in every row group.
-  const auto& columns = file.row_groups.front().columns;
-  const auto it = std::ranges::find_if(columns, [&](const auto& chunk) {
-    const auto& path = chunk.meta_data.path_in_schema;
-    return path.size() == 1 && fileColumnName(path[0], caseInsensitive) == name;
-  });
-  if (it != columns.end()) {
-    column.chunkIdx = static_cast<int>(it - columns.begin());
+  const auto& chunks = file.row_groups.front().columns;
+  auto numWithoutChunk = columnFilters.size() - numWithoutColumn;
+  for (size_t chunkIdx = 0; chunkIdx < chunks.size() && numWithoutChunk > 0;
+       ++chunkIdx) {
+    const auto& path = chunks[chunkIdx].meta_data.path_in_schema;
+    if (path.size() != 1) {
+      continue;
+    }
+    const auto& name = fileColumnName(path[0], caseInsensitive, lowerCased);
+    for (size_t i = 0; i < columnFilters.size(); ++i) {
+      auto& fileColumn = fileColumns[i];
+      if (fileColumn.schemaIdx >= 0 && fileColumn.chunkIdx < 0 &&
+          columnFilters[i].name == name) {
+        fileColumn.chunkIdx = static_cast<int>(chunkIdx);
+        --numWithoutChunk;
+      }
+    }
   }
-  return column;
+  return fileColumns;
 }
 
 } // namespace
@@ -795,14 +828,11 @@ HostRowGroupPruning pruneRowGroupsWithStatistics(
     return result;
   }
 
-  std::vector<FileColumn> fileColumns(columnFilters.size());
   for (size_t src = 0; src < files.size(); ++src) {
     const auto& file = files[src];
     VELOX_CHECK(!file.schema.empty(), "Parquet footer schema is empty");
-    for (size_t i = 0; i < columnFilters.size(); ++i) {
-      fileColumns[i] = findFileColumn(
-          file, columnFilters[i].name, caseInsensitiveColumnNames);
-    }
+    const auto fileColumns =
+        findFileColumns(file, columnFilters, caseInsensitiveColumnNames);
 
     std::vector<cudf::size_type> kept;
     kept.reserve(rowGroupIndices[src].size());

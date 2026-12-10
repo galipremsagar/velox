@@ -926,6 +926,118 @@ TEST_F(CudfRowGroupPruningTest, columnNames) {
   EXPECT_TRUE(result.complete);
 }
 
+// A filter finds its column by name: the first top-level primitive column of
+// that name and the first chunk whose path is that name, wherever the chunk
+// sits in the row group.
+TEST_F(CudfRowGroupPruningTest, columnLookup) {
+  // c0 ascends over the two row groups and c1 descends, so the same filter
+  // keeps a different row group on each column.
+  const auto rowType = ROW({"c0", "c1"}, BIGINT());
+  const auto path = write(
+      {makeRowVector(
+           rowType->names(),
+           {makeFlatVector<int64_t>({1, 2, 3}),
+            makeFlatVector<int64_t>({7, 8, 9})}),
+       makeRowVector(
+           rowType->names(),
+           {makeFlatVector<int64_t>({7, 8, 9}),
+            makeFlatVector<int64_t>({1, 2, 3})})});
+  const auto low = [](const std::string& column) {
+    return filters(column, bigintRange(1, 3));
+  };
+  const auto unmatched = filters("c0", bigintRange(1'000, 1'000));
+  expectDecided(readFooters(path), low("c0"), rowType, {0});
+  expectDecided(readFooters(path), low("c1"), rowType, {1});
+
+  // Chunks in another order than the schema are matched by their path.
+  {
+    auto files = readFooters(path);
+    for (auto& rowGroup : files.front().row_groups) {
+      std::swap(rowGroup.columns[0], rowGroup.columns[1]);
+    }
+    expectDecided(files, low("c0"), rowType, {0});
+    expectDecided(files, low("c1"), rowType, {1});
+  }
+
+  // Of two columns of one name, the first one and its chunk are tested: an
+  // unsigned first column is left to cuDF although the second is signed.
+  {
+    auto files = readFooters(path);
+    ASSERT_EQ(files.front().schema[2].name, "c1");
+    files.front().schema[2].name = "c0";
+    for (auto& rowGroup : files.front().row_groups) {
+      rowGroup.columns[1].meta_data.path_in_schema = {"c0"};
+    }
+    expectDecided(files, low("c0"), rowType, {0});
+    files.front().schema[1].converted_type = pq::ConvertedType::UINT_64;
+    expectLeftToCudf(files, low("c0"), rowType);
+  }
+
+  // Names that differ only by case: the exact one when names are
+  // case-sensitive, the first one when file names are lower-cased.
+  {
+    auto files = readFooters(path);
+    ASSERT_EQ(files.front().schema[1].name, "c0");
+    files.front().schema[1].name = "C1";
+    for (auto& rowGroup : files.front().row_groups) {
+      rowGroup.columns[0].meta_data.path_in_schema = {"C1"};
+    }
+    expectDecided(files, low("c1"), rowType, {1});
+    const auto result = prune(files, low("c1"), rowType, true);
+    EXPECT_EQ(result.rowGroupIndices.front(), Indices{0});
+    EXPECT_TRUE(result.complete);
+  }
+
+  // Each of several filters finds its own column among lower-cased names.
+  {
+    auto files = readFooters(path);
+    files.front().schema[1].name = "C0";
+    files.front().schema[2].name = "C1";
+    for (auto& rowGroup : files.front().row_groups) {
+      rowGroup.columns[0].meta_data.path_in_schema = {"C0"};
+      rowGroup.columns[1].meta_data.path_in_schema = {"C1"};
+    }
+    const auto result = prune(
+        files,
+        SubfieldFiltersBuilder()
+            .add("c0", bigintRange(1, 3))
+            .add("c1", bigintRange(7, 9))
+            .build(),
+        rowType,
+        true);
+    EXPECT_EQ(result.rowGroupIndices.front(), Indices{0});
+    EXPECT_TRUE(result.complete);
+  }
+
+  // A column without a chunk is not tested, and the next column's chunk is
+  // then the first of its row group.
+  {
+    auto files = readFooters(path);
+    for (auto& rowGroup : files.front().row_groups) {
+      rowGroup.columns.erase(rowGroup.columns.begin());
+    }
+    expectKept(files, unmatched, rowType);
+    expectDecided(files, low("c1"), rowType, {1});
+  }
+
+  // A chunk of a nested column, whose path has several parts, is not the
+  // chunk of a top-level column.
+  {
+    auto files = readFooters(path);
+    for (auto& rowGroup : files.front().row_groups) {
+      rowGroup.columns[0].meta_data.path_in_schema = {"s", "c0"};
+    }
+    expectKept(files, unmatched, rowType);
+  }
+
+  // A file without row groups has nothing to look up.
+  {
+    auto files = readFooters(path);
+    files.front().row_groups.clear();
+    expectKept(files, unmatched, rowType);
+  }
+}
+
 // Several files, each with a subset of its row groups.
 TEST_F(CudfRowGroupPruningTest, severalSources) {
   Footers files;
