@@ -699,17 +699,22 @@ TEST_F(UcxOutputQueueManagerTest, mockProducersWaitOverCapacity) {
 
   // A consumer that drains the queue lets the producers finish.
   int64_t fetchedChunks = 0;
-  std::thread consumer([&]() { dataFetcher(taskId, 0, fetchedChunks, false); });
+  auto drained = std::async(std::launch::async, [&]() {
+    dataFetcher(taskId, 0, fetchedChunks, false);
+  });
   auto joined = std::async(std::launch::async, [&]() { mock.joinThreads(); });
-  if (joined.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
-    ADD_FAILURE() << "The producers did not finish while the queue was drained";
-    // Stopped producers do not call noMoreData(), so the consumer gets its end
-    // marker from removeTask().
+  const auto drainDeadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  if (joined.wait_until(drainDeadline) != std::future_status::ready ||
+      drained.wait_until(drainDeadline) != std::future_status::ready) {
+    ADD_FAILURE() << "The producers or the consumer did not finish";
+    // Producers that return early do not call noMoreData(), so the consumer
+    // gets its end marker from removeTask().
     mock.requestStop();
     joined.wait();
     queueManager_->removeTask(taskId);
   }
-  consumer.join();
+  drained.wait();
   EXPECT_EQ(fetchedChunks, numDrivers * numChunks);
   queueManager_->removeTask(taskId);
 }
