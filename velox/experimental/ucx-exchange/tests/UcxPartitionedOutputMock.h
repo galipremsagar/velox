@@ -29,9 +29,10 @@ namespace facebook::velox::ucx_exchange {
 /// The operators run in separate threads, one thread per driver.
 ///
 /// A test that sends more than maxOutputBufferSize needs a consumer draining
-/// the queue while the operators run. A publisher waiting for capacity needs
-/// the consumer to drain the queue even after requestStop(). Keep the task
-/// running and registered with the queue manager until joinThreads() returns.
+/// the queue while the operators run. requestStop() also ends a publisher's
+/// wait for capacity, so a stopped mock can be joined without a consumer. Keep
+/// the task running and registered with the queue manager until joinThreads()
+/// returns.
 class UcxPartitionedOutputMock {
  public:
   UcxPartitionedOutputMock(

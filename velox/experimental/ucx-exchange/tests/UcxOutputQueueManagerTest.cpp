@@ -701,12 +701,75 @@ TEST_F(UcxOutputQueueManagerTest, mockProducersWaitOverCapacity) {
   int64_t fetchedChunks = 0;
   std::thread consumer([&]() { dataFetcher(taskId, 0, fetchedChunks, false); });
   auto joined = std::async(std::launch::async, [&]() { mock.joinThreads(); });
-  EXPECT_EQ(
-      joined.wait_for(std::chrono::seconds(60)), std::future_status::ready)
-      << "The producers did not finish while the queue was drained";
-  joined.wait();
+  if (joined.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+    ADD_FAILURE() << "The producers did not finish while the queue was drained";
+    // Stopped producers do not call noMoreData(), so the consumer gets its end
+    // marker from removeTask().
+    mock.requestStop();
+    joined.wait();
+    queueManager_->removeTask(taskId);
+  }
   consumer.join();
   EXPECT_EQ(fetchedChunks, numDrivers * numChunks);
+  queueManager_->removeTask(taskId);
+}
+
+// requestStop() ends the producers' wait for capacity, so a test can stop and
+// join the mock while nothing drains the queue.
+TEST_F(UcxOutputQueueManagerTest, mockProducersStopOverCapacity) {
+  const std::string taskId = "mockStopOverCapacity";
+  const int numDrivers = 4;
+  const int numPartitions = 1;
+  const int numChunks = 100;
+  const vector_size_t numRowsPerChunk = 10'000;
+  // A capacity of one chunk makes every producer wait after its first chunk.
+  const int64_t capacity = makePackedColumns(numRowsPerChunk)->gpu_data->size();
+  initializeTask(
+      taskId,
+      numPartitions,
+      numDrivers,
+      true,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      capacity);
+
+  UcxPartitionedOutputMock mock(
+      taskId, numDrivers, numPartitions, numChunks, numRowsPerChunk);
+  mock.run();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (queueManager_->stats(taskId)->totalPagesSent < numDrivers) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      ADD_FAILURE() << "The producers did not enqueue their first chunks";
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  // Without a consumer the producers stay in the wait until they are stopped.
+  auto joined = std::async(std::launch::async, [&]() { mock.joinThreads(); });
+  EXPECT_EQ(
+      joined.wait_for(std::chrono::milliseconds(100)),
+      std::future_status::timeout)
+      << "The producers did not wait for capacity";
+  mock.requestStop();
+  if (joined.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    ADD_FAILURE() << "requestStop() did not end the producers' wait";
+    // Draining the queue ends the wait. The producers then see the stop request
+    // before their next chunk, and the consumer gets its end marker from
+    // removeTask().
+    int64_t fetchedChunks = 0;
+    std::thread consumer(
+        [&]() { dataFetcher(taskId, 0, fetchedChunks, false); });
+    joined.wait();
+    queueManager_->removeTask(taskId);
+    consumer.join();
+    return;
+  }
+
+  // The stopped producers enqueued nothing more and did not end the output.
+  const auto stats = queueManager_->stats(taskId);
+  EXPECT_EQ(stats->totalPagesSent, numDrivers);
+  EXPECT_FALSE(stats->noMoreData);
   queueManager_->removeTask(taskId);
 }
 
