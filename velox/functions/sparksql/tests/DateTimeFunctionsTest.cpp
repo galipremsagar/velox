@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#include <folly/ScopeGuard.h>
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -463,14 +463,21 @@ TEST_F(DateTimeFunctionsTest, unixTimestampAnsiErrors) {
   EXPECT_EQ(0, toUnixTimestampFmt("1970-01-01", "yyyy-MM-dd"));
 
   // Parse failure throws under ANSI, both function names.
-  VELOX_ASSERT_USER_THROW(
-      unixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      toUnixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      unixTimestampFmt("malformed input", "yyyy-MM-dd"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      toUnixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
       toUnixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
       "Invalid date format");
 
   // Invalid format pattern throws, both function names.
@@ -963,6 +970,46 @@ TEST_F(DateTimeFunctionsTest, nextDay) {
   EXPECT_EQ(nextDay("2015-07-23", ""), std::nullopt);
 }
 
+TEST_F(DateTimeFunctionsTest, nextDayAnsi) {
+  enableAnsiMode();
+  const auto startDates =
+      makeNullableFlatVector<int32_t>({parseDate("2015-07-23")}, DATE());
+  const auto nextDay = [&](const std::string& dayOfWeek) {
+    return evaluateOnce<int32_t>(
+        fmt::format("next_day(c0, '{}')", dayOfWeek),
+        makeRowVector({startDates}));
+  };
+  const auto nextDayNonConstant = [&](const std::string& dayOfWeek) {
+    return evaluateOnce<int32_t>(
+        "next_day(c0, c1)",
+        makeRowVector(
+            {startDates, makeNullableFlatVector<std::string>({dayOfWeek})}));
+  };
+
+  // A valid day of week is not affected.
+  EXPECT_EQ(nextDay("Mon"), parseDate("2015-07-27"));
+  EXPECT_EQ(nextDayNonConstant("Mon"), parseDate("2015-07-27"));
+
+  // An invalid day of week throws, with a constant or non-constant argument.
+  constexpr auto kIllegalDayOfWeek = spark_error_code::kIllegalDayOfWeek;
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay("xx"), kIllegalDayOfWeek, "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDayNonConstant("xx"),
+      kIllegalDayOfWeek,
+      "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay(""), kIllegalDayOfWeek, "Illegal input for day of week: ");
+
+  // A NULL start date returns NULL without an error.
+  EXPECT_EQ(
+      evaluateOnce<int32_t>(
+          "next_day(c0, 'xx')",
+          makeRowVector(
+              {makeNullableFlatVector<int32_t>({std::nullopt}, DATE())})),
+      std::nullopt);
+}
+
 TEST_F(DateTimeFunctionsTest, getTimestamp) {
   const auto getTimestamp = [&](const std::optional<StringView>& dateString,
                                 const std::string& format) {
@@ -1279,19 +1326,28 @@ TEST_F(DateTimeFunctionsTest, makeYMInterval) {
     EXPECT_EQ(INTERVAL_YEAR_MONTH()->valueToString(result.value()), "0-0");
   }
 
-  VELOX_ASSERT_THROW(
+  constexpr auto kOverflow =
+      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion;
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956970, 8),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956970, 8)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(-178956970, -9),
+      kOverflow,
       "Integer overflow in make_ym_interval(-178956970, -9)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956971, 0),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956971, 0)");
-  VELOX_ASSERT_THROW(
-      fromYear(178956971), "Integer overflow in make_ym_interval(178956971)");
-  VELOX_ASSERT_THROW(
-      fromYear(-178956971), "Integer overflow in make_ym_interval(-178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(-178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(-178956971)");
 }
 
 TEST_F(DateTimeFunctionsTest, yearOfWeek) {
@@ -1998,6 +2054,23 @@ TEST_F(DateTimeFunctionsTest, timestampdiff) {
           "year",
           parseTimestamp("2020-02-29 10:00:00.500"),
           parseTimestamp("2018-02-28 10:00:00.500")));
+
+  // One more whole second than fits, less a sub-second part that brings the
+  // difference to exactly INT64_MAX microseconds.
+  EXPECT_EQ(
+      INT64_MAX,
+      timestampDiff(
+          "microsecond",
+          Timestamp(-1, 999'999'000),
+          Timestamp(9'223'372'036'854, 775'806'000)));
+  // One microsecond more does not fit in 64 bits: an error, not a wrapped
+  // value.
+  VELOX_ASSERT_USER_THROW(
+      timestampDiff(
+          "microsecond",
+          Timestamp(-1, 999'999'000),
+          Timestamp(9'223'372'036'854, 775'807'000)),
+      "Timestamp difference overflows in microseconds");
 }
 
 TEST_F(DateTimeFunctionsTest, timestampadd) {
@@ -2139,6 +2212,41 @@ TEST_F(DateTimeFunctionsTest, timestampadd) {
   EXPECT_EQ(
       parseTimestamp("1968-02-28 12:00:00"),
       timestampadd("year", -1, parseTimestamp("1969-02-28 12:00:00")));
+
+  // A result outside the Timestamp range is an error, not a wrapped value.
+  VELOX_ASSERT_USER_THROW(
+      timestampadd("second", 1, Timestamp::max()),
+      "Timestamp is out of range after arithmetic");
+
+  // A result far outside the supported range throws, also in a time zone with
+  // DST rules.
+  setQueryTimeZone("America/Los_Angeles");
+  VELOX_ASSERT_USER_THROW(
+      timestampadd(
+          "year",
+          std::numeric_limits<int32_t>::max(),
+          parseTimestamp("1800-01-01 00:00:00")),
+      "Timestamp is out of range after arithmetic");
+  VELOX_ASSERT_USER_THROW(
+      timestampadd(
+          "year",
+          std::numeric_limits<int32_t>::min(),
+          parseTimestamp("1800-01-01 00:00:00")),
+      "Year is out of range after arithmetic");
+}
+
+TEST_F(DateTimeFunctionsTest, nonConstantUnit) {
+  const auto data = makeRowVector({
+      makeFlatVector<std::string>({"day"}),
+      makeFlatVector<int32_t>({1}),
+      makeFlatVector<Timestamp>({Timestamp(0, 0)}),
+  });
+  VELOX_ASSERT_USER_THROW(
+      evaluate("timestampadd(c0, c1, c2)", data),
+      "Argument must be constant: timestampadd, position 1");
+  VELOX_ASSERT_USER_THROW(
+      evaluate("timestampdiff(c0, c2, c2)", data),
+      "Argument must be constant: timestampdiff, position 1");
 }
 
 TEST_F(DateTimeFunctionsTest, timestampAddTimestampUtc) {
@@ -2165,9 +2273,6 @@ TEST_F(DateTimeFunctionsTest, timestampAddTimestampUtc) {
       Timestamp(1551434400, 500'999'999), timestampAddUtc("day", 1, base));
 
   // TIMESTAMP UTC must not be affected by session timezone.
-  SCOPE_EXIT {
-    setQueryTimeZone("");
-  };
   setQueryTimeZone("America/Los_Angeles");
 
   EXPECT_EQ(
@@ -2232,6 +2337,47 @@ TEST_F(DateTimeFunctionsTest, monthsBetween) {
           parseTimestamp("1997-02-21 10:30:00"),
           parseTimestamp("1996-03-21 11:00:00"),
           true));
+
+  // The time of day is the time since the start of the day in the session time
+  // zone, which differs from the local time on days with daylight saving time
+  // transitions. 1972-04-30 19:00:00 UTC is 12:00:00 in Los Angeles, 11 hours
+  // after the start of the day.
+  setQueryTimeZone("America/Los_Angeles");
+  EXPECT_EQ(
+      1.950268817204301,
+      monthsBetween(
+          parseTimestamp("1972-04-30 19:00:00"),
+          parseTimestamp("1972-03-01 08:00:00"),
+          false));
+  EXPECT_EQ(
+      1.95026882,
+      monthsBetween(
+          parseTimestamp("1972-04-30 19:00:00"),
+          parseTimestamp("1972-03-01 08:00:00"),
+          true));
+  EXPECT_EQ(
+      1.049731182795699,
+      monthsBetween(
+          parseTimestamp("1972-06-01 07:00:00"),
+          parseTimestamp("1972-04-30 19:00:00"),
+          false));
+  // 1972-10-29 20:00:00 UTC is 12:00:00 in Los Angeles, 13 hours after the
+  // start of the day.
+  EXPECT_EQ(
+      1.9206989247311828,
+      monthsBetween(
+          parseTimestamp("1972-10-29 20:00:00"),
+          parseTimestamp("1972-09-01 07:00:00"),
+          false));
+  // 2018-11-04 in Sao Paulo starts at 01:00:00, so 2018-11-04 14:00:00 UTC,
+  // which is 12:00:00 there, is 11 hours after the start of the day.
+  setQueryTimeZone("America/Sao_Paulo");
+  EXPECT_EQ(
+      1.1115591397849462,
+      monthsBetween(
+          parseTimestamp("2018-11-04 14:00:00"),
+          parseTimestamp("2018-10-01 03:00:00"),
+          false));
 }
 TEST_F(DateTimeFunctionsTest, dateFormat) {
   const auto dateFormat = [&](std::optional<Timestamp> timestamp,

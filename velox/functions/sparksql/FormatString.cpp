@@ -591,11 +591,11 @@ class FormatStringExpr final : public exec::SpecialForm {
     return true;
   }
 
+ private:
   bool evaluatesArgumentsOnNonIncreasingSelection() const override {
     return true;
   }
 
- private:
   void computePropagatesNulls() override {
     propagatesNulls_ = false;
   }
@@ -626,6 +626,19 @@ exec::ExprPtr FormatStringCallToSpecialForm::constructSpecialForm(
 
   return std::make_shared<FormatStringExpr>(
       type, std::move(arguments), trackCpuUsage);
+}
+
+exec::SpecialFormSignatures FormatStringCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              exec::FunctionSignatureBuilder()
+                  .argumentType("varchar")
+                  .variableArity("any")
+                  .returnType("varchar")
+                  .build(),
+          },
+  };
 }
 
 } // namespace facebook::velox::functions::sparksql

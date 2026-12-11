@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include <gflags/gflags.h>
 #include <nvrtc.h>
+#include <atomic>
 #include <chrono>
 #include "velox/experimental/wave/common/Cuda.h"
 #include "velox/experimental/wave/common/CudaUtil.cuh"
@@ -221,7 +222,21 @@ void makeNTS(std::string& string) {
 void initializeWaveHeaders(
     const std::map<std::string, std::string>& headers,
     const std::string& except) {
-  for (auto& pair : headers) {
+  auto resolvedHeaders = headers;
+  const auto& jitSafeHeaders = jitify::detail::get_jitsafe_headers_map();
+  for (const auto& [name, text] : headers) {
+    const auto header = jitSafeHeaders.find(name);
+    if (header == jitSafeHeaders.end()) {
+      continue;
+    }
+    // Compare the built-ins: Jitify rewrites captured header contents.
+    for (const auto& [alias, source] : jitSafeHeaders) {
+      if (source == header->second) {
+        resolvedHeaders.emplace(alias, text);
+      }
+    }
+  }
+  for (auto& pair : resolvedHeaders) {
     if (pair.first == except) {
       continue;
     }
@@ -331,9 +346,18 @@ void ensureInit() {
 
 } // namespace
 
+namespace {
+std::atomic<int64_t> numModuleLaunches{0};
+} // namespace
+
 // static
 void CompiledModule::initialize() {
   ensureInit();
+}
+
+// static
+int64_t CompiledModule::numLaunches() {
+  return numModuleLaunches.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -531,8 +555,12 @@ std::shared_ptr<CompiledModule> CompiledModule::fromCubin(
 void CompiledModuleImpl::allowLargeDynamicShared(
     int32_t kernelIdx,
     int32_t shared) {
-  constexpr int32_t kDefaultMaxDynamicShared = 48 * 1024;
-  if (shared <= kDefaultMaxDynamicShared) {
+  // The default limit is on static and dynamic shared memory together.
+  constexpr int32_t kDefaultMaxShared = 48 * 1024;
+  int staticShared = 0;
+  CU_CHECK(cuFuncGetAttribute(
+      &staticShared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernels_[kernelIdx]));
+  if (staticShared + shared <= kDefaultMaxShared) {
     return;
   }
   CU_CHECK(cuFuncSetAttribute(
@@ -549,6 +577,7 @@ void CompiledModuleImpl::launch(
     Stream* stream,
     void** args) {
   allowLargeDynamicShared(kernelIdx, shared);
+  numModuleLaunches.fetch_add(1, std::memory_order_relaxed);
   auto result = cuLaunchKernel(
       kernels_[kernelIdx],
       numBlocks,
@@ -572,6 +601,7 @@ void CompiledModuleImpl::launchCooperative(
     Stream* stream,
     void** args) {
   allowLargeDynamicShared(kernelIdx, shared);
+  numModuleLaunches.fetch_add(1, std::memory_order_relaxed);
   auto result = cuLaunchCooperativeKernel(
       kernels_[kernelIdx],
       numBlocks,

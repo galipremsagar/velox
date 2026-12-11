@@ -40,7 +40,8 @@ your registered ``AsyncRPCFunction`` by name and drives it.
 
 The dividing line is deliberate: **a decision belongs to the layer that holds the
 knowledge it needs.** The operator knows how many rows are in flight and how the
-backend is responding, so it owns concurrency and timeouts. Only the function
+backend is responding, so it owns concurrency and timeout safety bounds. A
+function may enforce an earlier deadline for its batch work. Only the function
 knows which backend it resolved and what that backend's API can do, so it owns
 the request format, the dispatch path, and any request-size limits. The operator
 never asks which backend is behind a function.
@@ -61,13 +62,13 @@ never asks which backend is behind a function.
      - ``velox/expression/rpc/``
      - The client and the request format; which dispatch path serves the
        requested mode on the backend it resolved; per-request size bounds;
-       request retries and retry backoff; interpreting responses into the
-       result vector; result type; admission key; classifying a response as
-       overloaded.
+       request retries and retry backoff; optional batch deadlines; interpreting
+       responses into the result vector; result type; admission key;
+       classifying a response as overloaded.
    * - Execution (operator)
      - ``velox/exec/rpc/``
      - Adaptive concurrency / flow control (AIMD — additive-increase /
-       multiplicative-decrease); per-backend admission; per-unit timeout; row-id
+       multiplicative-decrease); per-backend admission; timeout safety bounds; row-id
        assignment; passthrough of the non-RPC columns.
 
 .. _AsyncRPCFunction:
@@ -118,6 +119,18 @@ An async RPC function subclasses
        select a process-wide admission bucket. Empty keys share the default
        ``""`` bucket. Override this method when requests share a
        backend-specific capacity pool.
+   * - ``requestTimeout()``
+     - Operator timeout for ``PER_ROW`` calls and ordinary ``BATCH`` flushes.
+       A batch deadline owner receives a one-second watchdog grace period.
+       The final timeout is capped at seven days before duration conversion.
+   * - ``ownsBatchTimeout()``
+     - Optional, defaults to ``false``. Return ``true`` only when every
+       ``flushBatch`` future completes or fails by an owned deadline strictly
+       shorter than ``requestTimeout()``, and also completes or fails on
+       ``close()``. The operator retains its safety watchdog.
+   * - ``close()``
+     - Release undispatched state and stop local work. Repeated calls are safe.
+       A batch deadline owner must settle every outstanding flush future.
    * - ``dispatchPerRow(rows, args)``
      - Per-row dispatch. Send one RPC per active row and return one future per
        row, keyed by the original row index. Null-input rows should return an
@@ -129,7 +142,9 @@ An async RPC function subclasses
        null and non-null); ``flushBatch`` dispatches at most ``maxRows`` of the
        accumulated rows, oldest first, and stamps each response's ``rowId``
        with its index within the flushed batch; ``pendingBatchSize`` reports how
-       many rows are waiting. Required only if the function batches.
+       many rows are waiting. A function that throws synchronously must first
+       consume the selected rows. ``RpcFatalBatchError`` aborts the query even
+       under a tolerant row-error policy. Required only if the function batches.
    * - ``maxRowsPerFlush(desired)``
      - Optional. Return fewer than ``desired`` when the backend caps a single
        request — by serialized bytes, tokens, or a protocol maximum. Which of
@@ -317,10 +332,16 @@ stable bounds, and ``rpc.ratelimiter.hard_limit`` selects whose bounds win.
 Minus one, the default, keeps the session's precedence: a positive
 ``rpc.ratelimiter.min_limit`` (default 50) replaces ``configuredAdaptiveFloor()``
 and a positive ``rpc.ratelimiter.max_limit`` (default 200) replaces
-``configuredCeiling()``. Zero or more lets the function's bounds win, since
-session properties apply to every function in the query while a function
-declares bounds for its own backend, and ``max_limit`` no longer applies. A
-positive value caps ``configuredCeiling()``, the smaller winning, and is the
+``configuredCeiling()``. With ``rpc.ratelimiter.tighten_limit`` set to true,
+``max_limit`` can only lower ``configuredCeiling()`` instead of replacing it:
+the smaller of the two applies. Unless the session sets ``min_limit``, the floor
+is then at most the ceiling times ``rpc.ratelimiter.decrease_factor``, so the
+first overload can still lower the limit of a function that declares a ceiling
+below the default floor. A floor the session sets stays as given.
+``hard_limit`` of zero or more lets the function's bounds win, since session
+properties apply to every function in the query while a function declares
+bounds for its own backend, and ``max_limit`` no longer applies. A positive
+value caps ``configuredCeiling()``, the smaller winning, and is the
 ceiling when the function declares none. Zero adds no session ceiling: with no
 function ceiling, the window starts at 200 and may grow to the 1,000,000 safety
 ceiling. To use the function's bounds and keep a cap, set ``hard_limit`` to the
@@ -330,6 +351,15 @@ first query to reach an admission key seals its shared limiter with its policy.
 A later query whose resolved policy differs runs under a limiter for that
 policy, so the limiters for one key can together admit the sum of their
 ceilings. Each limiter lives until the worker restarts.
+
+``CAPACITY_PROBING`` cuts and regrows differently only for rejections the
+function names as a lack of serving capacity; its faster startup and larger
+driver windows apply to every query that opts in. To name such rejections,
+return a ``CapacityRetry``
+whose ``cause`` is ``CapacityRetryCause::kCapacity`` when the backend is out of
+serving capacity, or ``kQuota`` for a rate quota such as requests or tokens per
+minute. The default, ``kUnknown``, is answered as a quota is, which is how
+``WINDOW_AIMD`` answers every rejection.
 
 With ``rpc.ratelimiter.hard_limit=0`` and no function ceiling,
 ``rpcRateLimiterHardLimit`` is 1,000,000 while the current and lifetime
@@ -343,6 +373,9 @@ within ``rpc.ratelimiter.max_probe_interval_ms`` (60 seconds by default) while
 rejections return quickly. A probe that hangs until it times out holds the only
 paced slot, so timeouts space probes at least one timeout apart. The floor is
 also a minimum load of one probe per interval per worker; zero removes it.
+Under ``CAPACITY_PROBING`` a capacity rejection can cut the window below one
+call whatever ``rpc.ratelimiter.min_limit`` is, so this floor is what still
+admits one call per interval while the backend rejects everything.
 Healthy completions never shrink the window: after the first paced success it
 doubles every service horizon back to 1, then additive growth resumes, clamped
 at the hard limit. A non-overload failure stops that growth until the next
@@ -356,6 +389,15 @@ divide: pacing time over attached time is the share of attached time spent
 pacing, and the window integral over attached seconds is the average committed
 window in thousandths of a unit; recovery growth counts once the limiter commits
 it to the window. Prestissimo publishes them as ``RPC.<planNodeId>.<name>``.
+
+To see whether a query's session limits changed its function's bounds, compare
+``rpcFunctionCeiling`` with ``rpcRateLimiterHardLimit``, and
+``rpcFunctionFloorMilli`` with ``rpcRateLimiterFloorMilli``. The function's
+stats appear only when it declares that bound. ``rpcRateLimiterFloorMilli`` is
+the floor the limiter enforces, raised to the probe floor, and appears only
+when the limiter adapts and that floor is below its ceiling. Floors are in
+thousandths of an admission unit. Every driver reports the same values, so
+compare the maximum per plan node; the sum grows with the number of drivers.
 
 ``evaluateCongestion()`` returns one of five verdicts. Canonical typed overload
 backs off shared admission at completion time before its lease is released; the
@@ -427,8 +469,8 @@ Retries and error handling
 --------------------------
 
 Retry policy belongs to the function or transport; implementations may apply
-bounded retry backoff. The ``RPCOperator`` independently enforces a per-unit
-timeout and runs the flow control above. Terminal rate-limit and timeout
+bounded retry backoff. The ``RPCOperator`` runs the flow control above.
+Terminal rate-limit and timeout
 failures may become ``kOverloaded``; other backend and transport failures
 normally become ``kNonOverloadError``. Framework failures are handled below. A
 canonical typed overload or a function-specific ``kOverloaded`` verdict causes
@@ -437,8 +479,35 @@ cluster-level flow control. The overloaded attempts a transport reports are
 only counted, in the ``rpcOverloadedAttempts`` and ``rpcSuccessesAfterOverload``
 runtime stats; they do not feed flow control.
 
+``PER_ROW`` calls and ordinary ``BATCH`` flushes use the operator's
+``requestTimeout()``. A function with ``ownsBatchTimeout()`` must enforce a
+strictly shorter deadline for every flush future and settle those futures on
+``close()``. The operator allows a one-second grace period before its safety
+watchdog fires. The final watchdog timeout is capped at seven days so conversion
+to the timekeeper's finer duration stays in range. Watchdog expiry produces
+position-tagged ``kTimeout`` rows with ``RPC batch owner watchdog expired``.
+These are local outcomes and leave shared backend capacity unchanged.
+Timeout
+ownership changes the timeout bound; the configured row-error policy still
+applies to ordinary failed rows.
+
 Classified row failures reach ``buildOutput()``, where the function applies its
 configured policy by emitting null or error output, or by failing the query.
+
+``RpcFatalBatchError`` from a synchronous ``flushBatch`` exception or a failed
+flush future aborts the query even when row errors are tolerated. The function
+must consume the selected rows before throwing synchronously. The operator
+preserves the original RPC kind for per-kind counters. Framework-category
+kinds, ``kUnset`` and ``kInternalError``, fail as internal errors; other fatal
+kinds fail as user errors. This fatal contract applies only to ``BATCH`` flushes;
+``PER_ROW`` failures continue through the ordinary row-error policy.
+
+The two-argument ``RpcFatalBatchError(kind, message)`` constructor records a
+local failure, such as credential preparation or a local timeout. Pass an
+explicit third ``backendOutcome`` argument of ``true`` only when the failure
+represents an actual backend outcome. Shared admission backs off fatal overloads
+only for backend outcomes. Local fatal failures keep their classification for
+metrics and leave shared backend capacity unchanged.
 
 A framework failure is different: a wrong response count, a duplicate or
 out-of-range batch position, or a response carrying ``kUnset`` or

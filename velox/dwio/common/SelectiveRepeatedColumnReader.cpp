@@ -75,14 +75,12 @@ void prepareResult(
   // makeOffsetsAndSizes.  Child vectors are handled in child column readers.
 }
 
-// Returns true for the integer key types supported by createBigintValues() and
-// makeCopyRanges().
-bool isIntegralType(const TypePtr& type) {
-  return type->isTinyint() || type->isSmallint() || type->isInteger() ||
-      type->isBigint();
-}
-
 } // namespace
+
+void SelectiveRepeatedColumnReader::resetReadState() {
+  SelectiveColumnReader::resetReadState();
+  childTargetReadOffset_ = 0;
+}
 
 void SelectiveRepeatedColumnReader::ensureAllLengthsBuffer(vector_size_t size) {
   if (!allLengthsHolder_ ||
@@ -600,7 +598,8 @@ SelectiveMapAsStructColumnReader::SelectiveMapAsStructColumnReader(
 
   // Filter the key sub-reader to the projected keys so the element reader skips
   // decoding unprojected values (otherwise the whole map is decoded per row).
-  if (isIntegralType(requestedType_->childAt(0)) && !projectedKeys.empty()) {
+  // createBigintValues() and makeCopyRanges() take keys of any integral kind.
+  if (requestedType_->childAt(0)->isIntegralKind() && !projectedKeys.empty()) {
     mapScanSpec_.childByName(ScanSpec::kMapKeysFieldName)
         ->setFilter(
             velox::common::createBigintValues(
@@ -629,7 +628,7 @@ void SelectiveMapAsStructColumnReader::getValues(
     // children with copyRanges() rather than recreating them per batch, so it
     // must ensure they exist. Create any missing child here (directly at the
     // final size); resize the rest, which prepareForReuse() shrank to 0.
-    if (FOLLY_UNLIKELY(!child)) {
+    if (!child) [[unlikely]] {
       child =
           BaseVector::create(resultRow->type()->childAt(i), rows.size(), pool_);
     } else {

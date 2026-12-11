@@ -392,6 +392,8 @@ struct ArrayVectorBase : BaseVector {
 
   void transferOrCopyTo(velox::memory::MemoryPool* pool) override;
 
+  void prepareForReuse() override;
+
   /// Check if there is any overlapping [offset, size] ranges.
   bool hasOverlappingRanges() const {
     std::vector<vector_size_t> indices;
@@ -442,6 +444,8 @@ struct ArrayVectorBase : BaseVector {
         offsets_->capacity(), BaseVector::length_ * sizeof(vector_size_t));
     VELOX_CHECK_GE(
         sizes_->capacity(), BaseVector::length_ * sizeof(vector_size_t));
+    VELOX_DCHECK_BUFFER_ALIGNED(offsets_, vector_size_t);
+    VELOX_DCHECK_BUFFER_ALIGNED(sizes_, vector_size_t);
   }
 
   void copyRangesImpl(

@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "folly/Likely.h"
+#include "folly/ScopeGuard.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 
@@ -65,6 +66,7 @@ inline uint32_t getTypeStorageWidth(const Type& type) {
       return 1;
     case Kind::Array:
     case Kind::ArrayWithOffsets:
+    case Kind::SlidingWindowArray:
     case Kind::Map:
     case Kind::SlidingWindowMap:
       return 4;
@@ -86,6 +88,13 @@ inline ScalarKind getScalarKindForType(const Type& type) {
     return ScalarKind::UInt32;
   }
   return ScalarKind::Undefined;
+}
+
+// True for the null stream of a Row, FlatMap or HybridFlatMap, which the
+// writer omits when no row is null.
+inline bool isComplexNullStream(Kind kind) {
+  return kind == Kind::Row || kind == Kind::FlatMap ||
+      kind == Kind::HybridFlatMap;
 }
 
 // Empty scattered reads still need to mark every output row as absent.
@@ -117,6 +126,7 @@ BatchedStreamDecoder::BatchedStreamDecoder(
     const Type& type,
     bool isInMapStream,
     size_t bufferPoolCapacity,
+    bool rebindEncodings,
     velox::memory::MemoryPool* pool)
     : typeKind_{type.kind()},
       pool_{pool},
@@ -126,7 +136,8 @@ BatchedStreamDecoder::BatchedStreamDecoder(
       bufferPool_{
           bufferPoolCapacity > 0
               ? std::make_unique<velox::BufferPool>(bufferPoolCapacity)
-              : nullptr} {
+              : nullptr},
+      rebindEncodings_{rebindEncodings} {
   NIMBLE_CHECK(
       !isInMapStream_ || typeStorageWidth_ == sizeof(bool),
       "FlatMap in-map stream should be bool");
@@ -185,14 +196,10 @@ void BatchedStreamDecoder::skip(uint32_t count) {
     return;
   }
 
-  // For non-in-map streams, an empty `streamSegments_` is only valid
-  // for complex-type null streams that the writer omitted (all-non-null).
-  // Nothing decoded → nothing to advance; just bump the cursor.
-  if (FOLLY_UNLIKELY(!isInMapStream() && streamSegments_.empty())) {
-    NIMBLE_CHECK(
-        typeKind_ == Kind::Row || typeKind_ == Kind::FlatMap ||
-            typeKind_ == Kind::HybridFlatMap,
-        "Empty streamSegments_ only valid for complex-type null streams");
+  // An empty `streamSegments_` means the writer omitted the stream (see
+  // readOmittedStream()). Nothing decoded → nothing to advance; just bump the
+  // cursor.
+  if (!isInMapStream() && streamSegments_.empty()) [[unlikely]] {
     currentRow_ += count;
     return;
   }
@@ -212,10 +219,10 @@ void BatchedStreamDecoder::reset() {
 void BatchedStreamDecoder::clear() {
   streamSegments_.clear();
   presentInMapSegments_.clear();
-  // Reset streamData_ (and hence its encoding_) BEFORE dropping
+  // Release streamData_ (and hence its encoding_) BEFORE dropping
   // encodingStringBuffers_ — the encoding may hold string_views into buffers
-  // stored there, and those views must not outlive the buffers.
-  streamData_.reset();
+  // stored there, and those views must not be read after the buffers go.
+  releaseStreamData();
   encodingStringBuffers_.clear();
   streamSegmentIndex_ = 0;
   presentSegmentIndex_ = 0;
@@ -243,12 +250,28 @@ uint32_t BatchedStreamDecoder::remainingRows() {
 }
 
 serde::StreamData& BatchedStreamDecoder::ensureStreamData() {
-  if (streamData_.has_value()) {
+  if (streamDataBound_) {
     return *streamData_;
   }
 
   NIMBLE_CHECK_LT(streamSegmentIndex_, streamSegments_.size());
   const auto& segment = streamSegments_[streamSegmentIndex_];
+  if (streamData_.has_value() && streamDataRebindable_ &&
+      !segment.legacyHeaderless) {
+    // A rebind that throws can leave the encodings bound to parts of two
+    // segments. Dropping them makes the next call rebuild them.
+    SCOPE_FAIL {
+      streamDataRebindable_ = false;
+      streamData_.reset();
+    };
+    streamData_->reset(
+        segment.data,
+        Encoding::Options{
+            .useVarintRowCount = segment.streamEncodingUsesVarintRowCount},
+        /*rebindEncoding=*/true);
+    streamDataBound_ = true;
+    return *streamData_;
+  }
   streamData_.emplace(
       segment.data,
       scalarKind_,
@@ -260,11 +283,20 @@ serde::StreamData& BatchedStreamDecoder::ensureStreamData() {
               segment.streamEncodingUsesVarintRowCount,
           .bufferPool = bufferPool_.get(),
           .decompressionBuffer = &decompressionBuffer_});
+  streamDataBound_ = true;
+  streamDataRebindable_ = !segment.legacyHeaderless;
   return *streamData_;
 }
 
+void BatchedStreamDecoder::releaseStreamData() {
+  streamDataBound_ = false;
+  if (!rebindEncodings_) {
+    streamData_.reset();
+  }
+}
+
 void BatchedStreamDecoder::advanceSegment() {
-  streamData_.reset();
+  releaseStreamData();
   // TODO: Release vector capacity if deep encodings bloat reserved memory.
   encodingStringBuffers_.clear();
   ++streamSegmentIndex_;
@@ -430,19 +462,8 @@ uint32_t BatchedStreamDecoder::denseRead(
     void* output,
     const std::function<void*()>& getOutputNulls,
     std::vector<velox::BufferPtr>& stringBuffers) {
-  const auto width = typeStorageWidth_;
-  if (FOLLY_UNLIKELY(streamSegments_.empty())) {
-    NIMBLE_CHECK(
-        typeKind_ == Kind::Row || typeKind_ == Kind::FlatMap ||
-            typeKind_ == Kind::HybridFlatMap,
-        "streamSegments_ is empty for unexpected stream type={}",
-        typeKind_);
-    NIMBLE_CHECK_EQ(
-        width, sizeof(bool), "Complex-type null stream should be bool");
-    // All-non-null complex-type null streams are omitted on the wire and
-    // reconstructed as all-true here (no null rows).
-    std::fill_n(static_cast<bool*>(output), count, true);
-    return count;
+  if (streamSegments_.empty()) [[unlikely]] {
+    return readOmittedStream(count, getOutputNulls, output);
   }
 
   uint32_t rowsRead{0};
@@ -469,7 +490,7 @@ uint32_t BatchedStreamDecoder::denseRead(
     const bool segmentAllNonNull =
         result.nonNullOutputRows == result.numOutputRows;
     const bool needsNullHandling = !segmentAllNonNull || nullsInitialized;
-    if (FOLLY_UNLIKELY(needsNullHandling)) {
+    if (needsNullHandling) [[unlikely]] {
       NIMBLE_CHECK_NOT_NULL(
           getOutputNulls, "nullable segment requires output nulls callback");
       if (!segmentAllNonNull && !nullsInitialized) {
@@ -491,7 +512,7 @@ uint32_t BatchedStreamDecoder::denseRead(
     }
     rowsRead += result.numOutputRows;
     nonNullCount += result.nonNullOutputRows;
-    if (FOLLY_LIKELY(result.segmentExhausted)) {
+    if (result.segmentExhausted) [[likely]] {
       attachEncodingBuffers(stringBuffers);
       advanceSegment();
     }
@@ -505,10 +526,35 @@ uint32_t BatchedStreamDecoder::denseRead(
       isInMapStream_,
       streamSegments_.size(),
       streamSegmentIndex_);
-  if (streamData_.has_value()) {
+  if (streamDataBound_) {
     attachEncodingBuffers(stringBuffers);
   }
   return nonNullCount;
+}
+
+uint32_t BatchedStreamDecoder::readOmittedStream(
+    uint32_t count,
+    const std::function<void*()>& getOutputNulls,
+    void* output) {
+  if (isComplexNullStream(typeKind_)) {
+    NIMBLE_CHECK_EQ(
+        typeStorageWidth_,
+        sizeof(bool),
+        "Complex-type null stream should be bool");
+    // All-non-null complex-type null streams are omitted on the wire and
+    // reconstructed as all-true here (no null rows).
+    std::fill_n(static_cast<bool*>(output), count, true);
+    return count;
+  }
+  NIMBLE_CHECK_NOT_NULL(
+      getOutputNulls,
+      "An omitted value stream reads as all null and needs output nulls");
+  velox::bits::fillBits(
+      static_cast<uint64_t*>(getOutputNulls()),
+      0,
+      static_cast<int32_t>(count),
+      velox::bits::kNull);
+  return 0;
 }
 
 uint32_t BatchedStreamDecoder::inMapRead(
@@ -556,7 +602,7 @@ uint32_t BatchedStreamDecoder::inMapRead(
         "FlatMap in-map stream must not contain nulls");
     rowsRead += result.numOutputRows;
     nonNullCount += result.numOutputRows;
-    if (FOLLY_LIKELY(result.segmentExhausted)) {
+    if (result.segmentExhausted) [[likely]] {
       attachEncodingBuffers(stringBuffers);
       advanceSegment();
     }
@@ -568,7 +614,7 @@ uint32_t BatchedStreamDecoder::inMapRead(
       "Incomplete in-map read: segments={} streamSegmentIndex={}",
       streamSegments_.size(),
       streamSegmentIndex_);
-  if (streamData_.has_value()) {
+  if (streamDataBound_) {
     attachEncodingBuffers(stringBuffers);
   }
   return nonNullCount;
@@ -585,6 +631,12 @@ uint32_t BatchedStreamDecoder::scatteredRead(
       "scatterOutputBitmap not used for FlatMap null streams");
 
   const auto outputSize = scatterOutputBitmap->size();
+  // A value stream omitted because every value is null leaves every output
+  // row null: those with the key and those without it.
+  if (streamSegments_.empty() && !isComplexNullStream(typeKind_)) [[unlikely]] {
+    return readOmittedStream(outputSize, getOutputNulls, output);
+  }
+
   // Fast path: if bitmap is dense (all bits set), read directly to output.
   // This avoids temp buffer allocation and scatter overhead.
   if (count == outputSize) {
@@ -635,7 +687,7 @@ uint32_t BatchedStreamDecoder::scatteredRead(
     rowsRead += result.numOutputRows;
     nonNullCount += result.nonNullOutputRows;
     offset = endOffset;
-    if (FOLLY_LIKELY(result.segmentExhausted)) {
+    if (result.segmentExhausted) [[likely]] {
       attachEncodingBuffers(stringBuffers);
       advanceSegment();
     }
@@ -648,7 +700,7 @@ uint32_t BatchedStreamDecoder::scatteredRead(
       toString(typeKind_),
       streamSegments_.size(),
       streamSegmentIndex_);
-  if (streamData_.has_value()) {
+  if (streamDataBound_) {
     attachEncodingBuffers(stringBuffers);
   }
   return nonNullCount;

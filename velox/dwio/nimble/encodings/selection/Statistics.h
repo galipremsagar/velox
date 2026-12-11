@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -23,6 +24,8 @@
 #include <utility>
 #include <vector>
 #include "velox/dwio/nimble/common/Constants.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/StatsUtil.h"
 #include "velox/dwio/nimble/common/Types.h"
 
 #include "absl/container/flat_hash_map.h" // @manual=fbsource//third-party/abseil-cpp:container__flat_hash_map
@@ -110,6 +113,20 @@ class UniqueValueCounts {
     return mostFrequent_;
   }
 
+  /// Returns the smallest and the largest value other than mostFrequent(), or
+  /// std::nullopt when there is no other value. Also finds mostFrequent() when
+  /// it is not cached yet, in the same pass over the unique values.
+  std::optional<MinMax<T>> uncommonRange() const noexcept {
+    static_assert(nimble::isNumericType<T>());
+    if (uniqueCounts_.size() < 2) {
+      return std::nullopt;
+    }
+    if (!uncommonRange_.has_value()) {
+      populateUncommonRange();
+    }
+    return uncommonRange_;
+  }
+
   uint64_t uniqueStringBytes() const noexcept {
     static_assert(nimble::isStringType<T>());
     if (!uniqueStringBytes_.has_value()) {
@@ -141,8 +158,55 @@ class UniqueValueCounts {
       : uniqueCounts_{std::move(uniqueCounts)} {}
 
  private:
+  // Finds the range of the values other than the most frequent one, and the
+  // most frequent value itself, in one pass. Tracks the two smallest and the
+  // two largest values, since the most frequent value is known only at the end.
+  void populateUncommonRange() const noexcept {
+    NIMBLE_CHECK(
+        !uncommonRange_.has_value(), "The uncommon range is already computed");
+    NIMBLE_CHECK_GE(uniqueCounts_.size(), 2);
+    auto mostFrequentEntry = uniqueCounts_.cbegin();
+    T smallest = mostFrequentEntry->first;
+    T secondSmallest = mostFrequentEntry->first;
+    T largest = mostFrequentEntry->first;
+    T secondLargest = mostFrequentEntry->first;
+    for (auto it = std::next(mostFrequentEntry); it != uniqueCounts_.cend();
+         ++it) {
+      const T value = it->first;
+      if (it->second > mostFrequentEntry->second ||
+          (it->second == mostFrequentEntry->second &&
+           value < mostFrequentEntry->first)) {
+        mostFrequentEntry = it;
+      }
+      if (value < smallest) {
+        secondSmallest = smallest;
+        smallest = value;
+      } else if (secondSmallest == smallest || value < secondSmallest) {
+        secondSmallest = value;
+      }
+      if (value > largest) {
+        secondLargest = largest;
+        largest = value;
+      } else if (secondLargest == largest || value > secondLargest) {
+        secondLargest = value;
+      }
+    }
+    const auto& [mostFrequentValue, mostFrequentCount] = *mostFrequentEntry;
+    if (!mostFrequent_.has_value()) {
+      mostFrequent_.emplace(mostFrequentValue, mostFrequentCount);
+    }
+    uncommonRange_.emplace(
+        MinMax<T>{
+            .min = mostFrequentValue == smallest ? secondSmallest : smallest,
+            .max = mostFrequentValue == largest ? secondLargest : largest,
+        });
+  }
+
   MapType uniqueCounts_;
   mutable std::optional<std::pair<T, uint64_t>> mostFrequent_;
+  // Caches uncommonRange(). Unset until the first call with at least two
+  // unique values.
+  mutable std::optional<MinMax<T>> uncommonRange_;
   mutable std::optional<uint64_t> uniqueStringBytes_;
 };
 
@@ -245,6 +309,48 @@ class Statistics {
     }
   }
 
+  /// Numbers of adjacent pairs of values that descend and that ascend.
+  struct AdjacentOrder {
+    uint64_t numDescending{0};
+    uint64_t numAscending{0};
+  };
+
+  /// Returns how many adjacent pairs of the unsigned physical input values
+  /// descend and how many ascend when interpreted as LogicalType. Equal pairs
+  /// count as neither. LogicalType must be explicit because signed values use
+  /// unsigned physical storage.
+  template <typename LogicalType>
+  AdjacentOrder adjacentOrder() const noexcept {
+    static_assert(std::is_unsigned_v<InputType>);
+    static_assert(nimble::isIntegralType<LogicalType>());
+    static_assert(nimble::isIntegralType<InputType>());
+    static_assert(sizeof(LogicalType) == sizeof(InputType));
+    if constexpr (std::is_unsigned_v<LogicalType>) {
+      if (!physicalAdjacentOrder_.has_value()) {
+        populateAdjacentOrder</*kSignedOrder=*/false>();
+      }
+      return physicalAdjacentOrder_.value();
+    }
+    if (!signedAdjacentOrder_.has_value()) {
+      populateAdjacentOrder</*kSignedOrder=*/true>();
+    }
+    return signedAdjacentOrder_.value();
+  }
+
+  /// Returns the step when the values form an arithmetic progression, i.e.
+  /// value i equals value 0 + i * step in the wraparound arithmetic of the
+  /// input type, such as row ids 0, 1, 2, ... with step 1. A single value and
+  /// a constant stream have step 0. Returns std::nullopt for any other stream
+  /// and for an empty one. The check stops at the first value off the
+  /// progression, so most other streams are settled within a few values.
+  std::optional<T> sequenceStep() const noexcept {
+    static_assert(nimble::isIntegralType<InputType>());
+    if (!sequenceStep_.has_value()) {
+      populateSequenceStep();
+    }
+    return sequenceStep_.value();
+  }
+
   const std::vector<uint64_t>& bucketCounts() const noexcept {
     static_assert(nimble::isIntegralType<T>());
     if (!bucketCounts_.has_value()) {
@@ -320,6 +426,15 @@ class Statistics {
 
   // Checks signed logical order over unsigned physical input values.
   void populateSignedOrderNonDecreasing() const noexcept;
+
+  // Counts the descending and ascending pairs, comparing unsigned input as the
+  // signed values it stores if 'kSignedOrder'.
+  template <bool kSignedOrder>
+  void populateAdjacentOrder() const noexcept;
+
+  // Compares each difference of adjacent values with the first one and stops
+  // at the first mismatch.
+  void populateSequenceStep() const noexcept;
   void populateStringLength() const;
 
   mutable std::optional<uint64_t> consecutiveRepeatCount_;
@@ -336,6 +451,15 @@ class Statistics {
 
   // Caches signed logical order for unsigned physical input.
   mutable std::optional<bool> signedOrderNonDecreasing_;
+
+  // Caches adjacentOrder() in the physical input order.
+  mutable std::optional<AdjacentOrder> physicalAdjacentOrder_;
+
+  // Caches adjacentOrder() in signed logical order for unsigned physical input.
+  mutable std::optional<AdjacentOrder> signedAdjacentOrder_;
+
+  // Caches sequenceStep(): unset until computed, then the step or nullopt.
+  mutable std::optional<std::optional<T>> sequenceStep_;
   mutable std::optional<std::vector<uint64_t>> bucketCounts_;
   mutable std::optional<std::vector<BlockStats>> minMaxBlocks_;
   mutable uint16_t minMaxBlockSize_{0};

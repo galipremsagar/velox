@@ -105,7 +105,7 @@ class E2EFilterTest : public E2EFilterTestBase,
     auto reader = std::make_unique<ParquetReader>(
         std::make_unique<dwio::common::BufferedInput>(
             std::make_shared<InMemoryReadFile>(std::string(sinkData_)),
-            readerOpts.memoryPool()),
+            FileIoContext{.pool = &readerOpts.memoryPool()}),
         readerOpts);
     const auto expected = static_cast<thrift::Encoding>(encoding);
     for (const auto fileEncoding :
@@ -125,7 +125,7 @@ class E2EFilterTest : public E2EFilterTestBase,
     auto reader = std::make_unique<ParquetReader>(
         std::make_unique<dwio::common::BufferedInput>(
             std::make_shared<InMemoryReadFile>(std::string(sinkData_)),
-            readerOpts.memoryPool()),
+            FileIoContext{.pool = &readerOpts.memoryPool()}),
         readerOpts);
     auto column = std::static_pointer_cast<const ParquetTypeWithId>(
         reader->typeWithId()->childAt(columnIndex));
@@ -445,41 +445,57 @@ TEST_F(E2EFilterTest, shortDecimalDictionary) {
 TEST_F(E2EFilterTest, shortDecimalDirect) {
   options_.enableDictionary = false;
   options_.dataPageSize = 4 * 1024;
+  // The writer stores short decimals as INT32 or INT64 by default.
+  // DELTA_BYTE_ARRAY needs them as FIXED_LEN_BYTE_ARRAY.
+  options_.enableStoreDecimalAsInteger = false;
 
-  // decimal(8, 5) maps to 4 bytes FLBA in Parquet.
-  // decimal(10, 5) maps to 5 bytes FLBA in Parquet.
-  // decimal(17, 5) maps to 8 bytes FLBA in Parquet.
-  for (const auto& type : {
-           "shortdecimal_val:decimal(8, 5)",
-           "shortdecimal_val:decimal(10, 5)",
-           "shortdecimal_val:decimal(17, 5)",
+  for (const auto encoding : {
+           parquet::arrow::Encoding::kPlain,
+           parquet::arrow::Encoding::kDeltaByteArray,
        }) {
+    SCOPED_TRACE(fmt::format("Encoding: {}", static_cast<int>(encoding)));
+    options_.encoding = encoding;
+
+    // decimal(8, 5) maps to 4 bytes FLBA in Parquet.
+    // decimal(10, 5) maps to 5 bytes FLBA in Parquet.
+    // decimal(17, 5) maps to 8 bytes FLBA in Parquet.
+    for (const auto& type : {
+             "shortdecimal_val:decimal(8, 5)",
+             "shortdecimal_val:decimal(10, 5)",
+             "shortdecimal_val:decimal(17, 5)",
+         }) {
+      testWithTypes(
+          type,
+          [&]() {
+            makeIntDistribution<int64_t>(
+                "shortdecimal_val",
+                10, // min
+                100, // max
+                22, // repeats
+                19, // rareFrequency
+                -40'000'000, // rareMin
+                40'000'000, // rareMax
+                true);
+          },
+          false,
+          {"shortdecimal_val"},
+          20);
+      EXPECT_TRUE(columnChunkUsesEncoding(encoding));
+    }
+
     testWithTypes(
-        type,
+        "shortdecimal_val:decimal(17, 5)",
         [&]() {
-          makeIntDistribution<int64_t>(
+          useSuppliedValues<int64_t>(
               "shortdecimal_val",
-              10, // min
-              100, // max
-              22, // repeats
-              19, // rareFrequency
-              -999, // rareMin
-              30000, // rareMax
-              true);
+              0,
+              {-479, 99'999'999'999'999'999, -99'999'999'999'999'999});
         },
         false,
         {"shortdecimal_val"},
         20);
+    EXPECT_TRUE(columnChunkUsesEncoding(encoding));
   }
-
-  testWithTypes(
-      "shortdecimal_val:decimal(10, 5)",
-      [&]() {
-        useSuppliedValues<int64_t>("shortdecimal_val", 0, {-479, 40000000});
-      },
-      false,
-      {"shortdecimal_val"},
-      20);
 }
 
 TEST_F(E2EFilterTest, shortDecimalStoredAsInt64Direct) {
@@ -547,41 +563,50 @@ TEST_F(E2EFilterTest, longDecimalDirect) {
   options_.enableDictionary = false;
   options_.dataPageSize = 4 * 1024;
 
-  // decimal(30, 10) maps to 13 bytes FLBA in Parquet.
-  // decimal(37, 15) maps to 16 bytes FLBA in Parquet.
-  for (const auto& type : {
-           "longdecimal_val:decimal(30, 10)",
-           "longdecimal_val:decimal(37, 15)",
+  for (const auto encoding : {
+           parquet::arrow::Encoding::kPlain,
+           parquet::arrow::Encoding::kDeltaByteArray,
        }) {
+    SCOPED_TRACE(fmt::format("Encoding: {}", static_cast<int>(encoding)));
+    options_.encoding = encoding;
+
+    // decimal(30, 10) maps to 13 bytes FLBA in Parquet.
+    // decimal(37, 15) maps to 16 bytes FLBA in Parquet.
+    for (const auto& type : {
+             "longdecimal_val:decimal(30, 10)",
+             "longdecimal_val:decimal(37, 15)",
+         }) {
+      testWithTypes(
+          type,
+          [&]() {
+            makeIntDistribution<int128_t>(
+                "longdecimal_val",
+                10, // min
+                100, // max
+                22, // repeats
+                19, // rareFrequency
+                -999, // rareMin
+                30'000, // rareMax
+                true);
+          },
+          true,
+          {"longdecimal_val"},
+          20);
+      EXPECT_TRUE(columnChunkUsesEncoding(encoding));
+    }
+
+    const auto large = HugeInt::build(1'546'093'991, 4'054'979'645);
     testWithTypes(
-        type,
+        "longdecimal_val:decimal(30, 10)",
         [&]() {
-          makeIntDistribution<int128_t>(
-              "longdecimal_val",
-              10, // min
-              100, // max
-              22, // repeats
-              19, // rareFrequency
-              -999, // rareMin
-              30000, // rareMax
-              true);
+          useSuppliedValues<int128_t>(
+              "longdecimal_val", 0, {-479, large, -large});
         },
-        true,
+        false,
         {"longdecimal_val"},
         20);
+    EXPECT_TRUE(columnChunkUsesEncoding(encoding));
   }
-
-  testWithTypes(
-      "longdecimal_val:decimal(30, 10)",
-      [&]() {
-        useSuppliedValues<int128_t>(
-            "longdecimal_val",
-            0,
-            {-479, HugeInt::build(1546093991, 4054979645)});
-      },
-      false,
-      {"longdecimal_val"},
-      20);
 }
 
 TEST_F(E2EFilterTest, stringDirect) {
@@ -905,7 +930,8 @@ TEST_F(E2EFilterTest, combineRowGroup) {
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(sinkData_), readerOpts.memoryPool());
+      std::make_shared<InMemoryReadFile>(sinkData_),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
   auto reader = makeReader(readerOpts, std::move(input));
   auto parquetReader = dynamic_cast<ParquetReader&>(*reader.get());
   EXPECT_EQ(parquetReader.fileMetaData().numRowGroups(), 1);
@@ -951,15 +977,14 @@ TEST_F(E2EFilterTest, parquetMRVersionStringStatsRowGroupFiltering) {
     auto writer = std::make_unique<parquet::Writer>(
         std::move(sink), commonOptions_, rowType);
     // Row group 1: contains the value we will filter for ("360手机助手").
-    writer->write(makeRowVector(
-        {"s"},
-        {makeFlatVector<std::string>(
-            {k360, kSanXing, kVivo, k360, kSanXing})}));
+    writer->write(makeNamedRowVector(
+        "s",
+        makeFlatVector<std::string>({k360, kSanXing, kVivo, k360, kSanXing})));
     // Row group 2: does not contain "360手机助手".
-    writer->write(makeRowVector(
-        {"s"},
-        {makeFlatVector<std::string>(
-            {kSanXing, kVivo, kSanXing, kVivo, kSanXing})}));
+    writer->write(makeNamedRowVector(
+        "s",
+        makeFlatVector<std::string>(
+            {kSanXing, kVivo, kSanXing, kVivo, kSanXing})));
     writer->close();
 
     dwio::common::ReaderOptions readerOptions(leafPool_.get());
@@ -968,7 +993,7 @@ TEST_F(E2EFilterTest, parquetMRVersionStringStatsRowGroupFiltering) {
     auto input = std::make_unique<BufferedInput>(
         std::make_shared<InMemoryReadFile>(
             std::string(sinkPtr->data(), sinkPtr->size())),
-        readerOptions.memoryPool());
+        FileIoContext{.pool = &readerOptions.memoryPool()});
     auto reader = makeReader(readerOptions, std::move(input));
     auto& parquetReader = dynamic_cast<ParquetReader&>(*reader);
     EXPECT_EQ(parquetReader.fileMetaData().numRowGroups(), 2);

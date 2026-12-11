@@ -26,7 +26,9 @@
 #include "velox/exec/fuzzer/FuzzerUtil.h"
 #include "velox/exec/fuzzer/JoinMaker.h"
 #include "velox/exec/fuzzer/ReferenceQueryRunner.h"
+#include "velox/exec/fuzzer/ScopedOOMInjector.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 DEFINE_int32(steps, 10, "Number of plans to generate and test.");
@@ -98,8 +100,10 @@ class JoinFuzzer {
 
   void seed(size_t seed) {
     currentSeed_ = seed;
-    vectorFuzzer_.reSeed(seed);
     rng_.seed(currentSeed_);
+    // Use different seeds so join type and null-aware selection are
+    // independent.
+    vectorFuzzer_.reSeed(rng_());
   }
 
   void reSeed() {
@@ -367,7 +371,7 @@ RowVectorPtr JoinFuzzer::execute(
             << (plan.executionStrategy == core::ExecutionStrategy::kGrouped
                     ? fmt::format(
                           "({})",
-                          plan.mixedGroupedExecution ? "mixed" : "unmixed")
+                          plan.mixedGroupedExecution ? "mixed" : "uniform")
                     : "")
             << " strategy["
             << (plan.executionStrategy == core::ExecutionStrategy::kGrouped
@@ -436,7 +440,7 @@ RowVectorPtr JoinFuzzer::execute(
   // Wait for the task to be destroyed before start next query execution to
   // avoid the potential interference of the background activities across query
   // executions.
-  test::waitForAllTasksToBeDeleted();
+  test::TaskMonitor::waitForAllTasksDeleted();
   return result;
 }
 
@@ -774,14 +778,17 @@ void JoinFuzzer::verify(core::JoinType joinType) {
 
   if (joinMaker.supportsTableScan()) {
     const int32_t numGroups = randInt(1, probeSource->batches().size());
+    // Null-aware joins need the full build side, including keys in other
+    // groups.
+    const int32_t numUniformModeGroups = nullAware ? 1 : numGroups;
 
     // Use ungrouped execution.
     altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
         std::nullopt, false, JoinMaker::JoinOrder::NATURAL));
 
-    // Use unmixed mode grouped execution.
+    // Use uniform mode grouped execution.
     altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
-        numGroups, false, JoinMaker::JoinOrder::NATURAL));
+        numUniformModeGroups, false, JoinMaker::JoinOrder::NATURAL));
 
     // Use mixed mode grouped execution.
     if (!needRightSideJoin(joinType)) {
@@ -796,9 +803,9 @@ void JoinFuzzer::verify(core::JoinType joinType) {
       altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
           std::nullopt, false, JoinMaker::JoinOrder::FLIPPED));
 
-      // Use unmixed mode grouped execution.
+      // Use uniform mode grouped execution.
       altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
-          numGroups, false, JoinMaker::JoinOrder::FLIPPED));
+          numUniformModeGroups, false, JoinMaker::JoinOrder::FLIPPED));
 
       // Use mixed mode grouped execution.
       if (!needRightSideJoin(flipJoinType(joinType))) {

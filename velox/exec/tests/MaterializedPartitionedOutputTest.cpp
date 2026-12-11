@@ -31,6 +31,7 @@
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/vector/VectorStream.h"
 
 using namespace facebook::velox;
@@ -145,9 +146,9 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
         Consumer{});
     task->start(numDrivers);
     if (expectFailure) {
-      EXPECT_TRUE(waitForTaskFailure(task.get(), 10'000'000));
+      EXPECT_TRUE(TaskMonitor::waitForFailure(*task, 10'000'000));
     } else {
-      EXPECT_TRUE(waitForTaskCompletion(task.get(), 10'000'000));
+      EXPECT_TRUE(TaskMonitor::waitForCompletion(*task, 10'000'000));
     }
     return {std::move(task), std::move(sink)};
   }
@@ -160,16 +161,14 @@ class MaterializedPartitionedOutputTest : public OperatorTestBase {
     const std::vector<std::string> keys = numPartitions == 1
         ? std::vector<std::string>{}
         : std::vector<std::string>{"c0"};
-    auto plan = PlanBuilder()
-                    .values(data, true)
-                    .partitionedOutput(
-                        keys,
-                        numPartitions,
-                        replicateNullsAndAny,
-                        {},
-                        "CompactRow",
-                        std::string(kTransport))
-                    .planNode();
+    auto plan =
+        PlanBuilder()
+            .setShuffleOptions(
+                {.transportKind = std::string(kTransport),
+                 .serdeKind = "CompactRow"})
+            .values(data, true)
+            .partitionedOutput(keys, numPartitions, replicateNullsAndAny)
+            .planNode();
     return runPlan(std::move(plan), numPartitions, numDrivers);
   }
 
@@ -219,12 +218,13 @@ TEST_F(MaterializedPartitionedOutputTest, outputBufferDescription) {
       },
       64L << 20);
   auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
-  auto plan =
-      PlanBuilder()
-          .values({data})
-          .partitionedOutput(
-              {"c0"}, 4, false, {}, "CompactRow", std::string(kTransport))
-          .planNode();
+  auto plan = PlanBuilder()
+                  .setShuffleOptions(
+                      {.transportKind = std::string(kTransport),
+                       .serdeKind = "CompactRow"})
+                  .values({data})
+                  .partitionedOutput({"c0"}, 4, false)
+                  .planNode();
   auto task = Task::create(
       "materialized-output-description-test",
       core::PlanFragment{std::move(plan)},
@@ -391,8 +391,8 @@ TEST_F(MaterializedPartitionedOutputTest, zeroColumnOutput) {
       std::make_shared<HashPartitionFunctionSpec>(
           sourceType, std::vector<column_index_t>{0}),
       ROW({}, {}),
-      "CompactRow",
-      std::string(kTransport),
+      core::ShuffleOptions{
+          .transportKind = std::string(kTransport), .serdeKind = "CompactRow"},
       std::move(source));
 
   auto result = runPlan(std::move(plan), 4);
@@ -454,9 +454,11 @@ TEST_F(MaterializedPartitionedOutputTest, propagatesSinkFinishFailure) {
       makeFlatVector<std::string>({"a", "b", "c"}),
   });
   auto plan = PlanBuilder()
+                  .setShuffleOptions(
+                      {.transportKind = std::string(kTransport),
+                       .serdeKind = "CompactRow"})
                   .values({data})
-                  .partitionedOutput(
-                      {"c0"}, 4, {}, "CompactRow", std::string(kTransport))
+                  .partitionedOutput({"c0"}, 4)
                   .planNode();
 
   auto result = runPlan(

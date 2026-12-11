@@ -27,6 +27,7 @@
 #include "velox/exec/PartitionFunction.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/exec/trace/TraceUtil.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/tool/trace/PartitionedOutputReplayer.h"
@@ -90,13 +91,13 @@ class PartitionedOutputReplayerTest
       uint32_t numPartitions,
       std::string& capturedPlanNodeId) {
     VELOX_CHECK(capturedPlanNodeId.empty());
-    auto plan =
-        PlanBuilder()
-            .values(inputs, false)
-            .partitionedOutput(
-                partitionKeys, numPartitions, false, outputLayout, GetParam())
-            .capturePlanNodeId(capturedPlanNodeId)
-            .planNode();
+    auto plan = PlanBuilder()
+                    .setShuffleOptions({.serdeKind = GetParam()})
+                    .values(inputs, false)
+                    .partitionedOutput(
+                        partitionKeys, numPartitions, false, outputLayout)
+                    .capturePlanNodeId(capturedPlanNodeId)
+                    .planNode();
     auto task = Task::create(
         taskId,
         core::PlanFragment{plan},
@@ -276,7 +277,7 @@ TEST_P(PartitionedOutputReplayerTest, basic) {
     originalPartitionedResults.clear();
 
     // Wait for the producer tasks to all finish.
-    exec::test::waitForAllTasksToBeDeleted(5'000'000);
+    exec::test::TaskMonitor::waitForAllTasksDeleted(5'000'000);
 
     const auto opTraceDir = exec::trace::getOpTraceDirectory(
         taskTraceDir,

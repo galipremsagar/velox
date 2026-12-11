@@ -83,6 +83,12 @@ adapters | dep-graph)
     if [[ ${USE_CLANG:-false} != "true" ]]; then
       VELOX_ENABLE_CUDF=ON
       CMAKE_FLAGS+=(-DVELOX_ENABLE_WAVE=ON -DVELOX_ENABLE_CUDF=ON)
+      # Wave's Nimble reader, its fuzzer and its decode benchmark need
+      # Nimble's libraries. Nimble's own tests do not compile with this
+      # image's GCC 14 and GTest 1.11; the bundled-deps job builds and runs
+      # them. The image's OpenZL package references zstd and LZ4 targets
+      # that it does not define, so OpenZL is bundled.
+      CMAKE_FLAGS+=(-DVELOX_ENABLE_NIMBLE=ON -DNIMBLE_BUILD_TESTING=OFF -Dopenzl_SOURCE=BUNDLED)
     fi
   fi
   ;;
@@ -98,6 +104,7 @@ ubuntu-debug | ubuntu-bundled-deps)
     -DVELOX_ENABLE_PARQUET=ON
     -DVELOX_MONO_LIBRARY=ON
     -DVELOX_ENABLE_FAISS=ON
+    -DVELOX_ENABLE_PYTHON_CALL=ON
   )
   if [[ $BUILD_PROFILE == "ubuntu-debug" ]]; then
     # libnuma is baked into the velox-dev:ubuntu-22.04 image. ubuntu-bundled-deps

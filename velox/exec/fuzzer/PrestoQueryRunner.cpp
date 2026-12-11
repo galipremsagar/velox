@@ -50,11 +50,19 @@
 #include "velox/functions/prestosql/types/UuidType.h"
 #include "velox/functions/prestosql/types/parser/TypeParser.h"
 #include "velox/serializers/PrestoSerializer.h"
+#include "velox/vector/tests/utils/VectorAssertions.h"
 
 using namespace facebook::velox;
 
 namespace facebook::velox::exec::test {
 namespace {
+
+// Presto fails when Type.equalTo compares nested nulls, including in the
+// streaming aggregation used for a correlated IN subquery.
+bool isNestedNullComparisonError(const VeloxRuntimeError& error) {
+  return error.message().find("comparison not supported for") !=
+      std::string::npos;
+}
 
 static size_t
 writeFunction(char* data, size_t size, size_t nmemb, void* userdata) {
@@ -385,7 +393,8 @@ PrestoQueryRunner::execute(const core::PlanNodePtr& plan) {
       result = executeAndReturnVector(plan);
   if (result.first) {
     return std::make_pair(
-        exec::test::materialize(*result.first), result.second);
+        velox::test::VectorAssertions::toMultiset(*result.first),
+        result.second);
   }
   return std::make_pair(std::nullopt, result.second);
 }
@@ -456,13 +465,25 @@ PrestoQueryRunner::executeAndReturnVector(const core::PlanNodePtr& plan) {
         writeToFile(filePath, input, writerPool.get());
       }
 
-      // Run the query. If successful, delete the table.
-      auto result = execute(*sql);
+      // Skip reference comparison when Presto cannot compare nested nulls.
+      std::optional<std::vector<velox::RowVectorPtr>> result;
+      try {
+        result = execute(*sql);
+      } catch (const VeloxRuntimeError& e) {
+        if (!isNestedNullComparisonError(e)) {
+          throw;
+        }
+        LOG(WARNING) << "Skipping reference comparison: " << e.message();
+      }
       for (const auto& [tableName, _] : inputMap) {
         cleanUp(tableName);
       }
 
-      return std::make_pair(result, ReferenceQueryErrorCode::kSuccess);
+      if (!result.has_value()) {
+        return {
+            std::nullopt, ReferenceQueryErrorCode::kReferenceQueryUnsupported};
+      }
+      return {std::move(result), ReferenceQueryErrorCode::kSuccess};
     } catch (const VeloxRuntimeError& e) {
       // Throw if connection to Presto server is unsuccessful.
       if (e.message().find("Couldn't connect to server") != std::string::npos) {

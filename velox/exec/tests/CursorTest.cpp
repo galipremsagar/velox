@@ -19,6 +19,7 @@
 #include <folly/OperationCancelled.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/synchronization/Baton.h>
+#include <gmock/gmock.h>
 #include <barrier>
 #include <thread>
 
@@ -169,6 +170,15 @@ TEST_F(CursorTest, producerCountInitialization) {
   EXPECT_EQ(drainAsync(*cursor), 0);
 }
 
+TEST_F(CursorTest, taskIdPrefix) {
+  auto params = makeParams(/*serialExecution=*/false);
+  params.taskIdPrefix = "my_task";
+
+  auto cursor = TaskCursor::create(params);
+  EXPECT_THAT(cursor->task()->taskId(), testing::StartsWith("my_task_"));
+  EXPECT_EQ(drainSync(*cursor), 30);
+}
+
 TEST_F(CursorTest, setErrorConcurrentWithMoveNext) {
   constexpr std::string_view kErrorMessage{"injected cursor error"};
 
@@ -205,12 +215,17 @@ TEST_F(CursorTest, setErrorConcurrentWithMoveNext) {
 
 // After the task is cancelled, the parallel cursor surfaces cooperative
 // cancellation (folly::OperationCancelled) from moveNext() rather than
-// returning data. requestCancel().wait() makes the terminal state deterministic
-// before we pull.
+// returning data.
 TEST_F(CursorTest, cancelSurfacesErrorParallel) {
-  auto cursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
+  auto params = makeParams(/*serialExecution=*/false);
+  // Blocks the producer on its first batch, so the task is still running when
+  // requestCancel() arrives. A task that finished first ignores the cancel, and
+  // moveNext() returns its output.
+  params.bufferedBytes = 1;
+  auto cursor = TaskCursor::create(params);
   cursor->start();
   cursor->task()->requestCancel().wait();
+  ASSERT_EQ(cursor->task()->state(), TaskState::kCanceled);
 
   ContinueFuture future = ContinueFuture::makeEmpty();
   EXPECT_THROW(cursor->moveNext(&future), folly::OperationCancelled);

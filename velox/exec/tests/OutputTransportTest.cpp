@@ -28,6 +28,7 @@
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 
 using namespace facebook::velox;
 
@@ -120,8 +121,9 @@ class OutputTransportTest : public HiveConnectorTestBase {
     return Task::create(
         taskId,
         PlanBuilder()
+            .setShuffleOptions({.transportKind = transportType})
             .tableScan(ROW("c0", BIGINT()))
-            .partitionedOutputBroadcast({}, "Presto", transportType)
+            .partitionedOutputBroadcast()
             .planFragment(),
         0,
         queryCtx,
@@ -156,7 +158,7 @@ TEST_F(OutputTransportTest, usesDefaultAfterRegistryClear) {
   EXPECT_TRUE(task->updateOutputBuffers(10, true /*noMoreBuffers*/));
 
   task->requestCancel();
-  waitForTaskCompletion(task.get());
+  TaskMonitor::waitForCompletion(*task);
 }
 
 TEST_F(OutputTransportTest, errorsOnUnregisteredTransport) {
@@ -164,9 +166,10 @@ TEST_F(OutputTransportTest, errorsOnUnregisteredTransport) {
   // resolution fails fast rather than silently running over another transport.
   const std::string transportType{"ucx-unregistered"};
   auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportType})
                   .tableScan(ROW({"c0"}, {BIGINT()}))
                   .project({"c0 % 10"})
-                  .partitionedOutputBroadcast({}, "Presto", transportType)
+                  .partitionedOutputBroadcast()
                   .planFragment();
 
   auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
@@ -209,9 +212,10 @@ TEST_F(OutputTransportTest, selectsOperatorByTransportKind) {
           }));
 
   auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportType})
                   .tableScan(ROW({"c0"}, {BIGINT()}))
                   .project({"c0 % 10"})
-                  .partitionedOutputBroadcast({}, "Presto", transportType)
+                  .partitionedOutputBroadcast()
                   .planFragment();
 
   auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
@@ -229,7 +233,7 @@ TEST_F(OutputTransportTest, selectsOperatorByTransportKind) {
   EXPECT_TRUE(task->updateOutputBuffers(10, true /*noMoreBuffers*/));
 
   task->requestCancel();
-  waitForTaskCompletion(task.get());
+  TaskMonitor::waitForCompletion(*task);
   OutputTransportRegistry::unregisterAll();
 }
 

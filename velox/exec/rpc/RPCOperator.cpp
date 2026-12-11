@@ -20,9 +20,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 
 #include "velox/common/time/CpuWallTimer.h"
 #include "velox/common/time/Timer.h"
+#include "velox/exec/rpc/RPCOperatorStatNames.h"
 #include "velox/expression/rpc/AsyncRPCFunctionRegistry.h"
 
 #define RPC_OP_LOG(severity) LOG(severity) << "[RPC_OP] "
@@ -35,6 +37,31 @@ constexpr int64_t kLegacyFixedLimit{200};
 constexpr int64_t kDefaultAdaptiveHardLimit{1'000'000};
 // Limiter floor when neither the function nor the session declares one.
 constexpr double kDefaultAdaptiveFloor{50.0};
+// Allows the function's own timeout to finish before the safety timeout.
+constexpr std::chrono::milliseconds kOwnedBatchTimeoutGrace{
+    std::chrono::seconds(1)};
+// Keeps conversion to Folly's finer duration and the clock deadline in range.
+constexpr std::chrono::milliseconds kMaxRpcTimeout{std::chrono::hours(24 * 7)};
+
+// Reserves grace inside a deadline that the timekeeper can represent.
+std::chrono::milliseconds boundedRpcTimeout(
+    std::chrono::milliseconds timeout,
+    std::chrono::milliseconds grace) {
+  return std::clamp(
+             timeout,
+             std::chrono::milliseconds::zero(),
+             kMaxRpcTimeout - grace) +
+      grace;
+}
+
+// Distinguishes a missed owner deadline from a timeout reported by the backend.
+class OwnedBatchWatchdogTimeout : public RpcClassifiedError {
+ public:
+  OwnedBatchWatchdogTimeout()
+      : RpcClassifiedError(
+            velox::rpc::RPCErrorKind::kTimeout,
+            "RPC batch owner watchdog expired") {}
+};
 
 // Bounds a per-row future by 'timeout' and stamps 'rowId' on its response.
 folly::SemiFuture<RPCResponse> wrapRowFuture(
@@ -42,7 +69,7 @@ folly::SemiFuture<RPCResponse> wrapRowFuture(
     int64_t rowId,
     std::chrono::milliseconds timeout) {
   return std::move(future)
-      .within(timeout)
+      .within(boundedRpcTimeout(timeout, std::chrono::milliseconds::zero()))
       .deferValue([rowId](RPCResponse resp) {
         resp.rowId = rowId;
         return resp;
@@ -62,7 +89,7 @@ RPCOperator::RPCOperator(
           rpcNode->outputType(),
           operatorId,
           rpcNode->id(),
-          "RPC"),
+          std::string(rpcNode->name())),
       rpcNode_(std::move(rpcNode)),
       state_(
           std::make_shared<RPCState>(operatorCtx_->pool()->shared_from_this())),
@@ -81,6 +108,9 @@ RPCOperator::RPCOperator(
 }
 
 RPCOperator::~RPCOperator() {
+  if (function_) {
+    function_->close();
+  }
   if (state_ == nullptr) {
     return;
   }
@@ -157,11 +187,17 @@ void RPCOperator::initialize() {
   auto* driverCtx = operatorCtx_->driverCtx();
   VELOX_CHECK_NOT_NULL(driverCtx);
   const auto& queryConfig = driverCtx->queryConfig();
+  requestedFlowControlPolicy_ =
+      parseRPCFlowControlPolicy(queryConfig.rpcFlowControlPolicy());
+  function_->setMemoryPool(operatorCtx_->pool()->shared_from_this());
   function_->initialize(
       queryConfig, inputTypes, constantInputs, rpcNode_->streamingMode());
   capacityRetryEnabled_ =
       rpcNode_->streamingMode() == RPCStreamingMode::kPerRow &&
       function_->mayReturnCapacityRetries();
+  capacityProbingEnabled_ =
+      requestedFlowControlPolicy_ == RPCFlowControlPolicy::kCapacityProbing &&
+      queryConfig.rpcRateLimiterAdaptiveEnabled() && capacityRetryEnabled_;
   state_->setCapacityRetryEnabled(capacityRetryEnabled_);
   *liveStatsSources_.wlock() =
       LiveStatsSources{.state = state_, .function = function_};
@@ -226,6 +262,9 @@ void RPCOperator::initializeRateLimiter() {
   const bool functionBoundsFirst = sessionHardLimit >= 0;
   RPCRateLimiter::Config policy;
   policy.adaptive = queryConfig.rpcRateLimiterAdaptiveEnabled();
+  policy.flowControlPolicy = capacityProbingEnabled_
+      ? RPCFlowControlPolicy::kCapacityProbing
+      : RPCFlowControlPolicy::kWindowAimd;
   const auto functionFloor = function_->configuredAdaptiveFloor();
   if (functionBoundsFirst && functionFloor > 0) {
     policy.floor = functionFloor;
@@ -239,12 +278,36 @@ void RPCOperator::initializeRateLimiter() {
   policy.decreaseFactor = queryConfig.rpcRateLimiterDecreaseFactor();
   policy.maxProbeInterval = std::chrono::milliseconds{maxProbeIntervalMs};
   const auto functionLimit = function_->configuredCeiling();
+  // True when neither the session nor the function bounds the limiter.
+  bool safetyCeilingOnly{false};
   if (sessionHardLimit < 0) {
+    const bool tightenLimit = queryConfig.rpcRateLimiterTightenLimit();
     if (functionLimit > 0) {
       policy.ceiling = functionLimit;
     }
     if (legacySessionLimit > 0) {
-      policy.ceiling = legacySessionLimit;
+      // max_limit replaces the function's ceiling, or with
+      // rpc.ratelimiter.tighten_limit can only lower it.
+      policy.ceiling = tightenLimit && functionLimit > 0
+          ? std::min(functionLimit, legacySessionLimit)
+          : legacySessionLimit;
+    }
+    // A floor the session sets stays as given: at or above the ceiling it holds
+    // the limiter there, as pipelines that want a fixed window rely on.
+    const bool sessionSetsFloor =
+        queryConfig.get<int64_t>(core::QueryConfig::kRpcRateLimiterMinLimit)
+            .value_or(0) > 0;
+    if (tightenLimit && !sessionSetsFloor) {
+      // An overload multiplies the limit by the decrease factor. A floor above
+      // one such step would hold the limiter at its ceiling, which is the
+      // limiter's default capacity when neither sets one.
+      const auto ceiling = policy.ceiling > 0
+          ? policy.ceiling
+          : RPCRateLimiter::defaultCapacity();
+      policy.floor = std::min(
+          policy.floor,
+          static_cast<double>(ceiling) *
+              RPCRateLimiter::effectiveDecreaseFactor(policy.decreaseFactor));
     }
   } else if (functionLimit > 0 && sessionHardLimit > 0) {
     policy.ceiling = std::min(functionLimit, sessionHardLimit);
@@ -255,6 +318,23 @@ void RPCOperator::initializeRateLimiter() {
   } else {
     policy.ceiling =
         policy.adaptive ? kDefaultAdaptiveHardLimit : kLegacyFixedLimit;
+    safetyCeilingOnly = true;
+  }
+
+  // A driver window ceiling the session sets holds under either policy.
+  if (capacityProbingEnabled_ && queryConfig.rpcCongestionMaxWindow() <= 0) {
+    // The shared limiter learns the backend's capacity, so a driver window
+    // must not hold the worker below the limiter's ceiling. A ceiling the
+    // function declares is its backend's sizing, so the window does not rise
+    // past it even when a session limit takes precedence for the limiter. The
+    // safety ceiling sizes nothing, so under it the window stays finite.
+    int64_t driverCeiling{policy.ceiling};
+    if (functionLimit > 0) {
+      driverCeiling = std::min(policy.ceiling, functionLimit);
+    } else if (safetyCeilingOnly) {
+      driverCeiling = RPCRateLimiter::kInitialAdaptiveLimit;
+    }
+    state_->raisePerRowMaxWindow(driverCeiling);
   }
 
   const auto lookup =
@@ -263,6 +343,8 @@ void RPCOperator::initializeRateLimiter() {
   auto sources = liveStatsSources_.wlock();
   sources->limiter = limiter_;
   sources->policyScoped = lookup.policyScoped;
+  sources->functionCeiling = functionLimit;
+  sources->functionFloor = functionFloor;
 }
 
 std::vector<RPCRateLimiter::Token> RPCOperator::tryAcquireAdmission(
@@ -412,7 +494,13 @@ void RPCOperator::addInput(RowVectorPtr input) {
 
 void RPCOperator::dispatchDueRetries() {
   const auto feedback = state_->takeRetryFeedback();
-  if (feedback.overloaded) {
+  // WINDOW_AIMD halves the driver window on every overloaded retry. Under
+  // CAPACITY_PROBING the shared limiter already backed off from a capacity
+  // rejection, and it can always cut further or pace; any other rejection
+  // backs off as under WINDOW_AIMD.
+  const bool limiterBackedOff = capacityProbingEnabled_ &&
+      feedback.sharedOverloadHandled && !feedback.nonCapacityOverload;
+  if (feedback.overloaded && !limiterBackedOff) {
     recordCongestion(
         AsyncRPCFunction::CongestionSignal::kOverloaded,
         /*roundTripTimesNs=*/{},
@@ -453,7 +541,8 @@ void RPCOperator::dispatchDueRetries() {
         state_->addRetriedRow(
             state_,
             retry,
-            wrapRowFuture(std::move(future), retry.rowId, kBatchRpcTimeout),
+            wrapRowFuture(
+                std::move(future), retry.rowId, function_->requestTimeout()),
             limiter_->makeLease(std::move(reserved[i])));
       }
     }
@@ -512,7 +601,7 @@ void RPCOperator::dispatchRowsUnderAdmission() {
           state_,
           rowId,
           RPCState::RowLocation{pendingBatchIndex_, originalRowIndex},
-          wrapRowFuture(std::move(future), rowId, kBatchRpcTimeout),
+          wrapRowFuture(std::move(future), rowId, function_->requestTimeout()),
           std::move(admissionLease));
     }
     pendingCursor_ += numRowsInChunk;
@@ -529,10 +618,10 @@ void RPCOperator::dispatchRowsUnderAdmission() {
 
 namespace {
 
-// Turns a whole-batch failure into one errored response per row, so the per-row
-// error policy (meta_ai_on_error) applies downstream instead of the query
-// hard-failing. Responses carry batch-position rowIds, so the scatter stamps
-// global ids identically to the success path.
+// Turns an ordinary batch failure into one errored response per row, so the
+// per-row error policy (meta_ai_on_error) applies downstream instead of the
+// query hard-failing. Responses carry batch-position rowIds, so the scatter
+// stamps global ids identically to the success path.
 std::vector<RPCResponse> degradeBatchFailureToRowErrors(
     const std::vector<int64_t>& rowIds,
     const folly::exception_wrapper& error) {
@@ -542,6 +631,8 @@ std::vector<RPCResponse> degradeBatchFailureToRowErrors(
                     << " rows will carry a per-row error: " << error.what();
   const auto kind = errorKindFor(error);
   const auto message = error.what().toStdString();
+  const bool backendOutcome =
+      !error.is_compatible_with<OwnedBatchWatchdogTimeout>();
   std::vector<RPCResponse> errored(rowIds.size());
   for (size_t i = 0; i < rowIds.size(); ++i) {
     // Batch-position rowId, so the scatter stamps global ids the same way it
@@ -551,6 +642,9 @@ std::vector<RPCResponse> degradeBatchFailureToRowErrors(
     // while backend failures still follow the function's row-error policy.
     errored.at(i).setError(
         kind, std::string("[RPC_BATCH] batch error: ") + message);
+    if (!backendOutcome) {
+      errored.at(i).setCompletionOutcome(kind, false);
+    }
   }
   return errored;
 }
@@ -592,7 +686,7 @@ void checkNoFrameworkFailures(
     const std::string& functionName,
     const std::vector<RPCResponse>& responses) {
   for (const auto& response : responses) {
-    const auto kind = response.errorKind();
+    const auto kind = response.completionErrorKind();
     if (velox::rpc::errorCategory(kind) !=
         velox::rpc::RPCErrorCategory::kFramework) {
       continue;
@@ -607,7 +701,8 @@ void checkNoFrameworkFailures(
         "RPC function failed internally: function '{}', row {}, error: {}",
         functionName,
         response.rowId,
-        response.error().message);
+        response.hasError() ? response.error().message
+                            : "encoded lifecycle failure");
   }
 }
 
@@ -703,6 +798,9 @@ void RPCOperator::resolveLocalOnlyInput(
 }
 
 bool RPCOperator::flushBatchRequests(int32_t maxRows) {
+  if (state_->hasFatalBatchFailure()) {
+    return false;
+  }
   if (function_->pendingBatchSize() == 0) {
     VELOX_CHECK(
         batchRowLocations_.empty(),
@@ -789,22 +887,42 @@ bool RPCOperator::flushBatchRequests(int32_t maxRows) {
       batchRowLocations_.begin(), batchRowLocations_.begin() + flushCount);
   batchRowIds_.erase(batchRowIds_.begin(), batchRowIds_.begin() + flushCount);
 
-  auto future = function_->flushBatch(flushCount);
+  auto future = [&]() {
+    try {
+      return function_->flushBatch(flushCount);
+    } catch (const RpcFatalBatchError&) {
+      return folly::makeSemiFuture<std::vector<RPCResponse>>(
+          folly::exception_wrapper{std::current_exception()});
+    }
+  }();
 
   const auto admissionUnits = static_cast<int64_t>(reserved.size());
   auto admissionLease = limiter_->makeLease(std::move(reserved));
 
-  // deferError runs before deferValue, so a failed batch becomes one
-  // position-tagged error per row and passes through the same scatter checks as
-  // a successful batch. RPCState owns the admission lease separately: its
+  // Ordinary batch failures become position-tagged row errors and pass through
+  // the same scatter checks as successful batches. Fatal failures keep their
+  // typed cause for query failure and shared-limiter feedback.
+  // RPCState owns the admission lease separately: its
   // completion callback applies canonical typed-overload backoff before
   // releasing admission, while these continuations only normalize and scatter
   // responses.
   auto rowIdsPtr = std::make_shared<std::vector<int64_t>>(std::move(rowIds));
+  const bool ownsTimeout = function_->ownsBatchTimeout();
+  const auto timeout = boundedRpcTimeout(
+      function_->requestTimeout(),
+      ownsTimeout ? kOwnedBatchTimeoutGrace
+                  : std::chrono::milliseconds::zero());
+  if (ownsTimeout) {
+    future = std::move(future).within(timeout, OwnedBatchWatchdogTimeout{});
+  } else {
+    future = std::move(future).within(timeout);
+  }
   auto wrapped =
       std::move(future)
-          .within(kBatchRpcTimeout)
           .deferError([rowIdsPtr](const folly::exception_wrapper& error) {
+            if (error.is_compatible_with<RpcFatalBatchError>()) {
+              error.throw_exception();
+            }
             return degradeBatchFailureToRowErrors(*rowIdsPtr, error);
           })
           .deferValue([rowIdsPtr](std::vector<RPCResponse> responses) {
@@ -984,18 +1102,23 @@ RowVectorPtr RPCOperator::outputPerRow() {
   locations.reserve(claimedRows_.size());
   roundTripTimesNs.reserve(claimedRows_.size());
   for (auto& row : claimedRows_) {
-    const bool hasError = row.response.hasError();
+    const auto kind = row.response.completionErrorKind();
+    const bool hasError = kind != velox::rpc::RPCErrorKind::kNone;
     if (hasError) {
       numErrors_++;
-      recordErrorKind(row.response.errorKind());
+      recordErrorKind(kind);
     }
     // Only successful rows feed the gradient. Errored rows (e.g. null_input,
     // client-side rejections) complete without a real round trip, so their
     // artificially small RTT would pull down the per-window minimum and skew
     // the gradient/baseline.
-    if (!hasError) {
+    if (!hasError && row.response.isBackendOutcome()) {
       roundTripTimesNs.push_back(row.rttNs);
-      if (row.admissionEpoch.has_value()) {
+      // Under CAPACITY_PROBING a row the transport retried through overloads
+      // shows the backend refusing calls, so it earns the limiter no growth.
+      const bool earnsGrowth =
+          !capacityProbingEnabled_ || row.response.numOverloadedAttempts == 0;
+      if (row.admissionEpoch.has_value() && earnsGrowth) {
         const auto overloadEpoch = row.admissionEpoch.value();
         const auto it = std::find_if(
             successUnitsByEpoch.begin(),
@@ -1047,6 +1170,23 @@ RowVectorPtr RPCOperator::outputBatch() {
     return finishIfDrained();
   }
 
+  if (claimedBatch_->fatalError) {
+    auto error = std::move(claimedBatch_->fatalError);
+    const auto kind = errorKindFor(error);
+    // Counts every affected row consistently with ordinary batch failures.
+    for (size_t i = 0; i < claimedBatch_->rowLocations.size(); ++i) {
+      ++numErrors_;
+      recordErrorKind(kind);
+    }
+    claimedBatch_.reset();
+    const auto failureMessage = error.what().toStdString();
+    if (velox::rpc::errorCategory(kind) ==
+        velox::rpc::RPCErrorCategory::kFramework) {
+      VELOX_FAIL("RPC batch failed: {}", failureMessage);
+    }
+    VELOX_USER_FAIL("RPC batch failed: {}", failureMessage);
+  }
+
   // Fail loudly on batch errors instead of silently dropping rows.
   if (claimedBatch_->error.has_value()) {
     auto error = claimedBatch_->error.value();
@@ -1057,24 +1197,29 @@ RowVectorPtr RPCOperator::outputBatch() {
   checkNoFrameworkFailures(function_->name(), claimedBatch_->responses);
 
   const auto numRows = static_cast<int64_t>(claimedBatch_->responses.size());
-  int64_t numFailedRows{0};
+  bool backendSucceeded{false};
+  bool hasBackendOutcome{false};
   for (const auto& response : claimedBatch_->responses) {
-    if (response.hasError()) {
+    hasBackendOutcome |= response.isBackendOutcome();
+    const auto kind = response.completionErrorKind();
+    if (kind != velox::rpc::RPCErrorKind::kNone) {
       numErrors_++;
-      ++numFailedRows;
-      recordErrorKind(response.errorKind());
+      recordErrorKind(kind);
+    } else if (response.isBackendOutcome()) {
+      backendSucceeded = true;
     }
   }
 
   // One measured round trip is recorded for the completed flush. Shared-cap
   // recovery is credited by the exact backend units reserved: one for a
-  // native batch, or one per emitted RPC for a fan-out batch. A flush in which
-  // no row succeeded earns no credit, as errored PER_ROW rows earn none:
-  // crediting it would restart a paced recovery that its failure ends.
+  // native batch, or one per emitted RPC for a fan-out batch. Only current,
+  // error-free backend outcomes earn credit. An empty credit set sends no
+  // success notification; explicit congestion feedback controls backoff.
+  // Completion releases admission leases independently of this feedback.
   const std::vector<int64_t> roundTripTimesNs{claimedBatch_->rttNs};
-  if (claimedBatch_->admissionUnits > 0) {
+  if (claimedBatch_->admissionUnits > 0 && hasBackendOutcome) {
     std::vector<std::pair<uint64_t, int64_t>> successUnitsByEpoch;
-    if (claimedBatch_->admissionEpoch.has_value() && numFailedRows < numRows) {
+    if (claimedBatch_->admissionEpoch.has_value() && backendSucceeded) {
       successUnitsByEpoch.emplace_back(
           claimedBatch_->admissionEpoch.value(), claimedBatch_->admissionUnits);
     }
@@ -1351,17 +1496,15 @@ bool RPCOperator::startDrain() {
 void RPCOperator::close() {
   recordRuntimeStats();
 
-  // Release resources explicitly. RPCState may be held alive by in-flight RPC
-  // callbacks (via shared_ptr capture), so dropping our reference is not enough
-  // to free the input vectors: those belong to upstream operators' memory pools
-  // and must be released here, on the driver thread, while those pools are
-  // still alive. Otherwise the retained external-memory charge makes the
-  // reservedBytes() == 0 check throw from ~MemoryPoolImpl() and terminate the
-  // worker, or a late callback frees into pools that are already gone.
+  // A running RPC callback may keep RPCState alive. Release retained input
+  // vectors on the driver thread while their upstream memory pools are alive.
   // Stop publishing to stats() first: the write blocks until any in-progress
   // sample has finished reading RPCState, so the reset below cannot free it
   // underneath the collector thread.
   *liveStatsSources_.wlock() = LiveStatsSources{};
+  if (function_) {
+    function_->close();
+  }
   claimedRows_.clear();
   claimedBatch_.reset();
   if (state_ != nullptr) {
@@ -1449,10 +1592,12 @@ void RPCOperator::addLiveProgressStats(
   if (sources->state == nullptr) {
     return;
   }
-  stats.runtimeStats[kRpcRequestsDispatched] =
+  stats.runtimeStats[RPCOperatorStatNames::kRpcRequestsDispatched] =
       RuntimeMetric(numRequestsDispatched_.load(std::memory_order_relaxed));
+  stats.runtimeStats[RPCOperatorStatNames::kRpcFlowControlRequestedPolicy] =
+      RuntimeMetric(static_cast<int64_t>(requestedFlowControlPolicy_));
   const auto snapshot = sources->state->operatorSnapshot();
-  stats.runtimeStats[kRpcCompletionsSignaled] =
+  stats.runtimeStats[RPCOperatorStatNames::kRpcCompletionsSignaled] =
       RuntimeMetric(snapshot.numCompletionsSignaled);
   // The transport's retry ladder, which the two counters above cannot see: a
   // retried request is dispatched once and completes once, however many
@@ -1460,7 +1605,7 @@ void RPCOperator::addLiveProgressStats(
   // watching for liveness can tell a transport working through a backoff
   // schedule from a backend that has stopped answering.
   if (sources->function != nullptr) {
-    stats.runtimeStats[kRpcRetriesAttempted] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcRetriesAttempted] =
         RuntimeMetric(sources->function->numRetriesAttempted());
   }
   // The backend's admission capacity trajectory: the capacity this operator
@@ -1476,42 +1621,65 @@ void RPCOperator::addLiveProgressStats(
   // report in that case, and no stats worth reporting either.
   if (sources->limiter != nullptr) {
     const auto limiterStats = sources->limiter->stats();
-    stats.runtimeStats[kRpcRateLimiterCap] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcFlowControlEffectivePolicy] =
+        RuntimeMetric(static_cast<int64_t>(limiterStats.flowControlPolicy));
+    stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterCap] =
         RuntimeMetric(limiterStats.capacity);
-    stats.runtimeStats[kRpcRateLimiterHardLimit] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterHardLimit] =
         RuntimeMetric(limiterStats.hardLimit);
-    stats.runtimeStats[kRpcRateLimiterPeakPending] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterPeakPending] =
         RuntimeMetric(limiterStats.peakPending);
-    stats.runtimeStats[kRpcRateLimiterMinCap] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterMinCap] =
         RuntimeMetric(limiterStats.lowWaterCapacity);
-    stats.runtimeStats[kRpcRateLimiterLimitMilli] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterLimitMilli] =
         RuntimeMetric(limiterStats.limitMilli);
-    stats.runtimeStats[kRpcRateLimiterMinLimitMilli] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterMinLimitMilli] =
         RuntimeMetric(limiterStats.lowWaterLimitMilli);
-    stats.runtimeStats[kRpcRateLimiterServiceHorizonNanos] =
+    stats.runtimeStats
+        [RPCOperatorStatNames::kRpcRateLimiterServiceHorizonNanos] =
         RuntimeMetric(limiterStats.serviceHorizonNanos);
+    if (limiterStats.floorMilli > 0) {
+      stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterFloorMilli] =
+          RuntimeMetric(limiterStats.floorMilli);
+    }
+    if (sources->functionCeiling > 0) {
+      stats.runtimeStats[RPCOperatorStatNames::kRpcFunctionCeiling] =
+          RuntimeMetric(sources->functionCeiling);
+    }
+    if (sources->functionFloor > 0) {
+      stats.runtimeStats[RPCOperatorStatNames::kRpcFunctionFloorMilli] =
+          RuntimeMetric(
+              static_cast<int64_t>(
+                  std::llround(sources->functionFloor * 1'000)));
+    }
     if (sources->policyScoped) {
-      stats.runtimeStats[kRpcRateLimiterPolicyScoped] = RuntimeMetric(1);
+      stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterPolicyScoped] =
+          RuntimeMetric(1);
     }
     if (sources->limiterBaseline.has_value()) {
       const auto& baseline = sources->limiterBaseline.value();
-      stats.runtimeStats[kRpcRateLimiterAttachedNanos] = RuntimeMetric(
-          limiterStats.clockNanos - baseline.clockNanos,
-          RuntimeCounter::Unit::kNanos);
-      stats.runtimeStats[kRpcRateLimiterPacingNanos] = RuntimeMetric(
-          limiterStats.pacingNanos - baseline.pacingNanos,
-          RuntimeCounter::Unit::kNanos);
-      stats.runtimeStats[kRpcRateLimiterLimitMilliUnitSeconds] = RuntimeMetric(
-          static_cast<int64_t>(std::llround(
-              1'000 *
-              (limiterStats.windowUnitSeconds - baseline.windowUnitSeconds))));
+      stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterAttachedNanos] =
+          RuntimeMetric(
+              limiterStats.clockNanos - baseline.clockNanos,
+              RuntimeCounter::Unit::kNanos);
+      stats.runtimeStats[RPCOperatorStatNames::kRpcRateLimiterPacingNanos] =
+          RuntimeMetric(
+              limiterStats.pacingNanos - baseline.pacingNanos,
+              RuntimeCounter::Unit::kNanos);
+      stats.runtimeStats
+          [RPCOperatorStatNames::kRpcRateLimiterLimitMilliUnitSeconds] =
+          RuntimeMetric(
+              static_cast<int64_t>(std::llround(
+                  1'000 *
+                  (limiterStats.windowUnitSeconds -
+                   baseline.windowUnitSeconds))));
     }
-    stats.runtimeStats[kRpcStaleSuccessUnits] =
+    stats.runtimeStats[RPCOperatorStatNames::kRpcStaleSuccessUnits] =
         RuntimeMetric(numStaleSuccessUnits_.load(std::memory_order_relaxed));
   }
-  stats.runtimeStats[kRpcOverloadedAttempts] =
+  stats.runtimeStats[RPCOperatorStatNames::kRpcOverloadedAttempts] =
       RuntimeMetric(snapshot.numOverloadedAttempts);
-  stats.runtimeStats[kRpcSuccessesAfterOverload] =
+  stats.runtimeStats[RPCOperatorStatNames::kRpcSuccessesAfterOverload] =
       RuntimeMetric(snapshot.numSuccessesAfterOverload);
   if (!includeGauges) {
     return;
@@ -1520,7 +1688,8 @@ void RPCOperator::addLiveProgressStats(
   // task totals permanently, so publishing this at close() would leave a
   // positive in-flight reading in the finished task's stats long after the
   // RPCs completed. Live samples only.
-  stats.runtimeStats[kRpcInFlight] = RuntimeMetric(snapshot.inFlight);
+  stats.runtimeStats[RPCOperatorStatNames::kRpcInFlight] =
+      RuntimeMetric(snapshot.inFlight);
 }
 
 exec::OperatorStats RPCOperator::stats(bool clear) {
@@ -1533,18 +1702,20 @@ void RPCOperator::recordRuntimeStats() {
   auto lockedStats = stats_.wlock();
   addLiveProgressStats(*lockedStats, /*includeGauges=*/false);
   lockedStats->addRuntimeStat(
-      kRpcResponsesReceived, RuntimeCounter(numResponsesReceived_));
-  lockedStats->addRuntimeStat(kRpcErrorCount, RuntimeCounter(numErrors_));
+      RPCOperatorStatNames::kRpcResponsesReceived,
+      RuntimeCounter(numResponsesReceived_));
+  lockedStats->addRuntimeStat(
+      RPCOperatorStatNames::kRpcErrorCount, RuntimeCounter(numErrors_));
   if (totalBlockWaitNanos_ > 0) {
     lockedStats->addRuntimeStat(
-        kRpcWaitWallNanos,
+        RPCOperatorStatNames::kRpcWaitWallNanos,
         RuntimeCounter(
             static_cast<int64_t>(totalBlockWaitNanos_),
             RuntimeCounter::Unit::kNanos));
   }
   if (totalBackpressureWaitNanos_ > 0) {
     lockedStats->addRuntimeStat(
-        kRpcBackpressureWaitNanos,
+        RPCOperatorStatNames::kRpcBackpressureWaitNanos,
         RuntimeCounter(
             static_cast<int64_t>(totalBackpressureWaitNanos_),
             RuntimeCounter::Unit::kNanos));
@@ -1560,69 +1731,89 @@ void RPCOperator::recordRuntimeStats() {
   if (state_) {
     auto snapshot = state_->operatorSnapshot();
     lockedStats->addRuntimeStat(
-        kRpcCongestionWindowFinal, RuntimeCounter(snapshot.windowLimit));
+        RPCOperatorStatNames::kRpcCongestionWindowFinal,
+        RuntimeCounter(snapshot.windowLimit));
     lockedStats->addRuntimeStat(
-        kRpcPeakInFlight, RuntimeCounter(snapshot.peakInFlight));
+        RPCOperatorStatNames::kRpcPeakInFlight,
+        RuntimeCounter(snapshot.peakInFlight));
     if (snapshot.numShrinks > 0) {
       lockedStats->addRuntimeStat(
-          kRpcCongestionShrinks, RuntimeCounter(snapshot.numShrinks));
+          RPCOperatorStatNames::kRpcCongestionShrinks,
+          RuntimeCounter(snapshot.numShrinks));
     }
     if (snapshot.numOverloadShrinks > 0) {
       lockedStats->addRuntimeStat(
-          kRpcCongestionOverloadShrinks,
+          RPCOperatorStatNames::kRpcCongestionOverloadShrinks,
           RuntimeCounter(snapshot.numOverloadShrinks));
     }
     if (snapshot.numCapacityRetries > 0) {
       lockedStats->addRuntimeStat(
-          kRpcCapacityRetries, RuntimeCounter(snapshot.numCapacityRetries));
+          RPCOperatorStatNames::kRpcCapacityRetries,
+          RuntimeCounter(snapshot.numCapacityRetries));
+    }
+    if (snapshot.numQuotaRejections > 0) {
+      lockedStats->addRuntimeStat(
+          RPCOperatorStatNames::kRpcQuotaRejections,
+          RuntimeCounter(snapshot.numQuotaRejections));
+    }
+    if (snapshot.numCapacityRejections > 0) {
+      lockedStats->addRuntimeStat(
+          RPCOperatorStatNames::kRpcCapacityRejections,
+          RuntimeCounter(snapshot.numCapacityRejections));
     }
     if (snapshot.numCapacityRetryFloorRetries > 0) {
       lockedStats->addRuntimeStat(
-          kRpcCapacityRetryFloorRetries,
+          RPCOperatorStatNames::kRpcCapacityRetryFloorRetries,
           RuntimeCounter(snapshot.numCapacityRetryFloorRetries));
     }
     if (snapshot.baselineRttNs > 0) {
       lockedStats->addRuntimeStat(
-          kRpcBaselineRttNanos,
+          RPCOperatorStatNames::kRpcBaselineRttNanos,
           RuntimeCounter(snapshot.baselineRttNs, RuntimeCounter::Unit::kNanos));
     }
 
     if (snapshot.numRttSamples > 0) {
       lockedStats->addRuntimeStat(
-          kRpcRttMinWallNanos,
+          RPCOperatorStatNames::kRpcRttMinWallNanos,
           RuntimeCounter(snapshot.rttMinNs, RuntimeCounter::Unit::kNanos));
       lockedStats->addRuntimeStat(
-          kRpcRttMaxWallNanos,
+          RPCOperatorStatNames::kRpcRttMaxWallNanos,
           RuntimeCounter(snapshot.rttMaxNs, RuntimeCounter::Unit::kNanos));
       lockedStats->addRuntimeStat(
-          kRpcRttCount, RuntimeCounter(snapshot.numRttSamples));
+          RPCOperatorStatNames::kRpcRttCount,
+          RuntimeCounter(snapshot.numRttSamples));
     }
 
     lockedStats->addRuntimeStat(
-        kRpcStreamingMode,
+        RPCOperatorStatNames::kRpcStreamingMode,
         RuntimeCounter(
             snapshot.streamingMode == RPCStreamingMode::kBatch ? 1 : 0));
   }
 
   if (numErrorsRateLimited_ > 0) {
     lockedStats->addRuntimeStat(
-        kRpcErrorKindRateLimited, RuntimeCounter(numErrorsRateLimited_));
+        RPCOperatorStatNames::kRpcErrorKindRateLimited,
+        RuntimeCounter(numErrorsRateLimited_));
   }
   if (numErrorsTimeout_ > 0) {
     lockedStats->addRuntimeStat(
-        kRpcErrorKindTimeout, RuntimeCounter(numErrorsTimeout_));
+        RPCOperatorStatNames::kRpcErrorKindTimeout,
+        RuntimeCounter(numErrorsTimeout_));
   }
   if (numErrorsBackend_ > 0) {
     lockedStats->addRuntimeStat(
-        kRpcErrorKindBackendError, RuntimeCounter(numErrorsBackend_));
+        RPCOperatorStatNames::kRpcErrorKindBackendError,
+        RuntimeCounter(numErrorsBackend_));
   }
   if (numErrorsInvalidRequest_ > 0) {
     lockedStats->addRuntimeStat(
-        kRpcErrorKindInvalidRequest, RuntimeCounter(numErrorsInvalidRequest_));
+        RPCOperatorStatNames::kRpcErrorKindInvalidRequest,
+        RuntimeCounter(numErrorsInvalidRequest_));
   }
   if (numErrorsInternal_ > 0) {
     lockedStats->addRuntimeStat(
-        kRpcErrorKindInternal, RuntimeCounter(numErrorsInternal_));
+        RPCOperatorStatNames::kRpcErrorKindInternal,
+        RuntimeCounter(numErrorsInternal_));
   }
 }
 

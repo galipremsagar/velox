@@ -451,7 +451,12 @@ VectorPtr RowVector::slice(vector_size_t offset, vector_size_t length) const {
   std::vector<VectorPtr> children(children_.size());
   for (int i = 0; i < children_.size(); ++i) {
     if (children_[i]) {
-      children[i] = children_[i]->slice(offset, length);
+      // A child can be shorter than this vector when the trailing rows are
+      // null. Slicing it past its end would read past its size.
+      const auto childSize = children_[i]->size();
+      const auto childOffset = std::min(offset, childSize);
+      children[i] = children_[i]->slice(
+          childOffset, std::min(length, childSize - childOffset));
     }
   }
   return std::make_shared<RowVector>(
@@ -1262,21 +1267,26 @@ void zeroOutBuffer(BufferPtr buffer) {
 }
 } // namespace
 
-void ArrayVector::prepareForReuse() {
+void ArrayVectorBase::prepareForReuse() {
   BaseVector::prepareForReuse();
 
   if (!offsets_->isMutable()) {
     offsets_ = allocateOffsets(BaseVector::length_, pool_);
+    rawOffsets_ = offsets_->as<vector_size_t>();
   } else {
     zeroOutBuffer(offsets_);
   }
 
   if (!sizes_->isMutable()) {
     sizes_ = allocateSizes(BaseVector::length_, pool_);
+    rawSizes_ = sizes_->as<vector_size_t>();
   } else {
     zeroOutBuffer(sizes_);
   }
+}
 
+void ArrayVector::prepareForReuse() {
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(elements_, 0);
 }
 
@@ -1584,20 +1594,7 @@ uint64_t MapVector::estimateFlatSize() const {
 }
 
 void MapVector::prepareForReuse() {
-  BaseVector::prepareForReuse();
-
-  if (!offsets_->isMutable()) {
-    offsets_ = allocateOffsets(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(offsets_);
-  }
-
-  if (!sizes_->isMutable()) {
-    sizes_ = allocateSizes(BaseVector::length_, pool_);
-  } else {
-    zeroOutBuffer(sizes_);
-  }
-
+  ArrayVectorBase::prepareForReuse();
   BaseVector::prepareForReuse(keys_, 0);
   BaseVector::prepareForReuse(values_, 0);
 }
@@ -1727,7 +1724,10 @@ MapVectorPtr MapVector::update(
     inputs.push_back(&other);
   }
   SelectivityVector allRows(size(), true);
-  return mapConcat(pool(), type(), inputs, allRows, {});
+  auto result = std::dynamic_pointer_cast<MapVector>(
+      mapConcat(pool(), type(), inputs, allRows, {}));
+  VELOX_CHECK_NOT_NULL(result);
+  return result;
 }
 
 MapVectorPtr MapVector::update(const std::vector<MapVectorPtr>& others) const {

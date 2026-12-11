@@ -45,6 +45,7 @@
 #include "velox/exec/TaskStats.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -199,7 +200,7 @@ class TaskShuffleResults {
 };
 
 // The UCX round trip goes through the communicator's event loop, so allow well
-// over waitForTaskCompletion's 1s default.
+// over TaskMonitor::waitForCompletion's 1s default.
 constexpr uint64_t kTaskShuffleMaxWaitMicros = 60'000'000;
 
 // Cancels the Tasks a case started, and waits for their drivers to stop, when
@@ -292,13 +293,11 @@ std::vector<std::shared_ptr<exec::Task>> startTaskShuffleProducers(
   std::vector<std::shared_ptr<exec::Task>> producerTasks;
   for (const auto& producer : producers) {
     auto plan = exec::test::PlanBuilder()
+                    .setShuffleOptions(
+                        {.transportKind = transportKind,
+                         .serdeKind = taskShuffleSerdeKind()})
                     .values(producer.batches)
-                    .partitionedOutput(
-                        /*keys=*/{},
-                        /*numPartitions=*/1,
-                        /*outputLayout=*/{},
-                        taskShuffleSerdeKind(),
-                        transportKind)
+                    .gather()
                     .planFragment();
     auto task = makeTaskShuffleTask(producer.taskId, std::move(plan), nullptr);
     task->start(1);
@@ -447,14 +446,14 @@ std::vector<RowVectorPtr> runTaskShuffle(
   consumerTask->noMoreSplits(consumerNodeId);
 
   VELOX_CHECK(
-      exec::test::waitForTaskCompletion(
-          consumerTask.get(), kTaskShuffleMaxWaitMicros),
+      exec::test::TaskMonitor::waitForCompletion(
+          *consumerTask, kTaskShuffleMaxWaitMicros),
       "Consumer task did not complete for transport: {}",
       transportKind);
   for (const auto& task : producerTasks) {
     VELOX_CHECK(
-        exec::test::waitForTaskCompletion(
-            task.get(), kTaskShuffleMaxWaitMicros),
+        exec::test::TaskMonitor::waitForCompletion(
+            *task, kTaskShuffleMaxWaitMicros),
         "Producer task did not complete: {}",
         task->taskId());
   }
@@ -510,13 +509,14 @@ TEST_F(UcxExchangeTaskTest, taskShuffleOverUcx) {
   const auto expected = allBatchesOf(producers);
 
   core::PlanNodeId exchangeNodeId;
-  auto consumerPlan = exec::test::PlanBuilder()
-                          .exchange(
-                              taskShuffleRowType(),
-                              taskShuffleSerdeKind(),
-                              std::string{core::TransportKind::kUcx})
-                          .capturePlanNodeId(exchangeNodeId)
-                          .planFragment();
+  auto consumerPlan =
+      exec::test::PlanBuilder()
+          .setShuffleOptions(
+              {.transportKind = std::string{core::TransportKind::kUcx},
+               .serdeKind = taskShuffleSerdeKind()})
+          .exchange(taskShuffleRowType())
+          .capturePlanNodeId(exchangeNodeId)
+          .planFragment();
 
   // Two consumer drivers share the one UcxExchangeClient the factory builds
   // for them, which is what its numberOfConsumers forwarding is for.
@@ -593,13 +593,14 @@ TEST_F(UcxExchangeTaskTest, zeroColumnPayloadKeepsItsRowCount) {
   }
 
   core::PlanNodeId exchangeNodeId;
-  auto consumerPlan = exec::test::PlanBuilder()
-                          .exchange(
-                              zeroColumnRowType,
-                              taskShuffleSerdeKind(),
-                              std::string{core::TransportKind::kUcx})
-                          .capturePlanNodeId(exchangeNodeId)
-                          .planFragment();
+  auto consumerPlan =
+      exec::test::PlanBuilder()
+          .setShuffleOptions(
+              {.transportKind = std::string{core::TransportKind::kUcx},
+               .serdeKind = taskShuffleSerdeKind()})
+          .exchange(zeroColumnRowType)
+          .capturePlanNodeId(exchangeNodeId)
+          .planFragment();
 
   const auto producerTaskId = taskPrefix + "zeroColumnProducer";
   // Not runTaskShuffle(): its toHost() converts through taskShuffleRowType(),
@@ -617,13 +618,13 @@ TEST_F(UcxExchangeTaskTest, zeroColumnPayloadKeepsItsRowCount) {
   consumerTask->noMoreSplits(exchangeNodeId);
 
   ASSERT_TRUE(
-      exec::test::waitForTaskCompletion(
-          consumerTask.get(), kTaskShuffleMaxWaitMicros))
+      exec::test::TaskMonitor::waitForCompletion(
+          *consumerTask, kTaskShuffleMaxWaitMicros))
       << "Consumer task did not complete";
   for (const auto& task : producerTasks) {
     ASSERT_TRUE(
-        exec::test::waitForTaskCompletion(
-            task.get(), kTaskShuffleMaxWaitMicros))
+        exec::test::TaskMonitor::waitForCompletion(
+            *task, kTaskShuffleMaxWaitMicros))
         << "Producer task did not complete: " << task->taskId();
   }
 
@@ -684,14 +685,14 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxIsGloballyOrdered) {
   const auto expected = allBatchesOf(producers);
 
   core::PlanNodeId mergeNodeId;
-  auto consumerPlan = exec::test::PlanBuilder()
-                          .mergeExchange(
-                              taskShuffleRowType(),
-                              {"c0"},
-                              taskShuffleSerdeKind(),
-                              std::string{core::TransportKind::kUcx})
-                          .capturePlanNodeId(mergeNodeId)
-                          .planFragment();
+  auto consumerPlan =
+      exec::test::PlanBuilder()
+          .setShuffleOptions(
+              {.transportKind = std::string{core::TransportKind::kUcx},
+               .serdeKind = taskShuffleSerdeKind()})
+          .mergeExchange(taskShuffleRowType(), {"c0"})
+          .capturePlanNodeId(mergeNodeId)
+          .planFragment();
 
   exec::TaskStats consumerStats;
   auto actual = runTaskShuffle(
@@ -779,15 +780,11 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxNumbersOperatorsConsecutively) {
   core::PlanNodeId mergeNodeId;
   auto sorterPlan =
       exec::test::PlanBuilder()
-          .mergeExchange(
-              taskShuffleRowType(), {"c0"}, taskShuffleSerdeKind(), ucx)
+          .setShuffleOptions(
+              {.transportKind = ucx, .serdeKind = taskShuffleSerdeKind()})
+          .mergeExchange(taskShuffleRowType(), {"c0"})
           .capturePlanNodeId(mergeNodeId)
-          .partitionedOutput(
-              /*keys=*/{},
-              /*numPartitions=*/1,
-              /*outputLayout=*/{},
-              taskShuffleSerdeKind(),
-              ucx)
+          .gather()
           .planFragment();
   const auto sorterTaskId = taskPrefix + "gpuMergeSorter";
   auto sorterTask = makeTaskShuffleTask(sorterTaskId, sorterPlan, nullptr);
@@ -803,7 +800,9 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxNumbersOperatorsConsecutively) {
   core::PlanNodeId drainNodeId;
   auto drainPlan =
       exec::test::PlanBuilder()
-          .exchange(taskShuffleRowType(), taskShuffleSerdeKind(), ucx)
+          .setShuffleOptions(
+              {.transportKind = ucx, .serdeKind = taskShuffleSerdeKind()})
+          .exchange(taskShuffleRowType())
           .capturePlanNodeId(drainNodeId)
           .planFragment();
   auto drainTask = makeTaskShuffleTask(
@@ -814,17 +813,17 @@ TEST_F(UcxExchangeTaskTest, mergeExchangeOverUcxNumbersOperatorsConsecutively) {
   drainTask->noMoreSplits(drainNodeId);
 
   ASSERT_TRUE(
-      exec::test::waitForTaskCompletion(
-          drainTask.get(), kTaskShuffleMaxWaitMicros))
+      exec::test::TaskMonitor::waitForCompletion(
+          *drainTask, kTaskShuffleMaxWaitMicros))
       << "Drain task did not complete";
   ASSERT_TRUE(
-      exec::test::waitForTaskCompletion(
-          sorterTask.get(), kTaskShuffleMaxWaitMicros))
+      exec::test::TaskMonitor::waitForCompletion(
+          *sorterTask, kTaskShuffleMaxWaitMicros))
       << "Sorter task did not complete";
   for (const auto& task : producerTasks) {
     ASSERT_TRUE(
-        exec::test::waitForTaskCompletion(
-            task.get(), kTaskShuffleMaxWaitMicros))
+        exec::test::TaskMonitor::waitForCompletion(
+            *task, kTaskShuffleMaxWaitMicros))
         << "Producer task did not complete: " << task->taskId();
   }
 
