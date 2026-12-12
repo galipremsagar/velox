@@ -240,10 +240,10 @@ class OrderByTest : public OperatorTestBase {
       const RowTypePtr& rowType,
       const std::vector<std::string>& keys) {
     auto plan = PlanBuilder()
-                    .mergeExchange(
-                        rowType,
-                        keys,
-                        VectorSerde::kindName(VectorSerde::Kind::kPresto))
+                    .setShuffleOptions(
+                        {.serdeKind =
+                             VectorSerde::kindName(VectorSerde::Kind::kPresto)})
+                    .mergeExchange(rowType, keys)
                     .planFragment();
     auto mergeExchangeNode =
         std::dynamic_pointer_cast<const core::MergeExchangeNode>(plan.planNode);
