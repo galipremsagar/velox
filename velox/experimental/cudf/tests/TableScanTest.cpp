@@ -57,7 +57,9 @@
 #include "velox/type/Type.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
 
+#include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/io/parquet_metadata.hpp>
 #include <cudf/unary.hpp>
 
 #include <cuda_runtime_api.h>
@@ -188,6 +190,20 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
 
   Split makeCudfHiveSplit(std::string path, int64_t splitWeight = 0) {
     return Split(makeCudfHiveConnectorSplit(std::move(path), splitWeight));
+  }
+
+  // Returns the first byte of each row group of the Parquet file at 'path',
+  // which cuDF's writer records in the footer.
+  static std::vector<uint64_t> rowGroupOffsets(const std::string& path) {
+    std::vector<std::unique_ptr<cudf::io::datasource>> sources;
+    sources.push_back(cudf::io::datasource::create(path));
+    const auto footers = cudf::io::read_parquet_footers(sources);
+    std::vector<uint64_t> offsets;
+    for (const auto& rowGroup : footers.front().row_groups) {
+      VELOX_CHECK(rowGroup.file_offset.has_value());
+      offsets.push_back(static_cast<uint64_t>(rowGroup.file_offset.value()));
+    }
+    return offsets;
   }
 
   // Returns a split of 'filePath' that carries 'partitionKeys'.
@@ -1001,13 +1017,14 @@ TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
   }
 }
 
-// Each byte-range split of a file tests its own row groups only, so the
-// strides reported over all splits add up to the file's row groups.
+// A row group belongs to the byte-range split that holds its first byte, the
+// split's first byte included. The splits here start on a row group's first
+// byte. Each prunes and reads its own row groups only, so a split scanned
+// alone returns the rows of the row groups it owns and reports their strides,
+// and the strides of all splits add up to the file's row groups.
 TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
-  using cudf_velox::connector::hive::CudfHiveDataSource;
   const auto rowType = ROW("c0", BIGINT());
-  // Six row groups of ascending values, each much larger than the footer, so
-  // that every third of the file holds the first byte of a row group.
+  // Six row groups of 1,000 ascending values each.
   constexpr int64_t kRowsPerGroup = 1'000;
   std::vector<RowVectorPtr> vectors;
   for (int64_t group = 0; group < 6; ++group) {
@@ -1019,16 +1036,21 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
   auto filePath = TempFilePath::create();
   writeToFile(filePath->getPath(), vectors);
   createDuckDbTable(vectors);
-  const uint64_t fileSize = fs::file_size(filePath->getPath());
-  const uint64_t third = fileSize / 3;
-  const auto makeSplit = [&](uint64_t index) {
+
+  // The second split starts at the first byte of the fourth row group and the
+  // third at the first byte of the sixth.
+  const auto offsets = rowGroupOffsets(filePath->getPath());
+  ASSERT_EQ(offsets.size(), 6);
+  const std::vector<uint64_t> cuts{
+      0, offsets[3], offsets[5], fs::file_size(filePath->getPath())};
+  const auto makeSplit = [&](size_t index) {
     return makeCudfHiveConnectorSplit(
-        filePath->getPath(),
-        index * third,
-        index < 2 ? third : fileSize - 2 * third);
+        filePath->getPath(), cuts[index], cuts[index + 1] - cuts[index]);
   };
 
-  // The filter keeps the third and the fourth row group.
+  // The filter keeps the values 2,001 to 4,000, the third and the fourth row
+  // group: the last of the first split and the first of the second. It rules
+  // out the row group the third split starts on.
   constexpr int64_t kLower = 2 * kRowsPerGroup + 1;
   constexpr int64_t kUpper = 4 * kRowsPerGroup;
   const auto plan = tableScanNode(
@@ -1039,20 +1061,33 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
               std::make_unique<common::BigintRange>(kLower, kUpper, false))
           .build());
 
-  // Every split owns a row group, which cuDF's pass tests when the host test
-  // is off. The scans below would otherwise cover a single split.
-  for (uint64_t index = 0; index < 3; ++index) {
-    SCOPED_TRACE(fmt::format("split {}", index));
-    std::shared_ptr<Task> task;
-    hostPruningQuery(plan, {makeSplit(index)}, false).countResults(task);
-    EXPECT_GT(
-        getTableScanRuntimeStat(
-            task, CudfHiveDataSource::kCudfStatsTestedStrides),
-        0);
-  }
-
+  // The row groups a split owns, how many of them the filter keeps, and the
+  // rows of those.
+  struct SplitCase {
+    int64_t numOwned;
+    int64_t numKept;
+    std::string duckDbFilter;
+  };
+  const std::vector<SplitCase> splitCases{
+      {3, 1, "c0 BETWEEN 2001 AND 3000"},
+      {2, 1, "c0 BETWEEN 3001 AND 4000"},
+      {1, 0, "false"},
+  };
   for (const bool hostPruning : {true, false}) {
-    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
+    for (size_t index = 0; index < splitCases.size(); ++index) {
+      SCOPED_TRACE(
+          fmt::format("host pruning {}, split {}", hostPruning, index));
+      const auto& [numOwned, numKept, duckDbFilter] = splitCases[index];
+      const auto task =
+          hostPruningQuery(plan, {makeSplit(index)}, hostPruning)
+              .assertResults("SELECT c0 FROM tmp WHERE " + duckDbFilter);
+      // With the host test off, cuDF's pass tests the row groups its own
+      // byte-range rule gives the split.
+      expectStrides(
+          task, numOwned - numKept, numKept, hostPruning ? 0 : numOwned);
+    }
+
+    SCOPED_TRACE(fmt::format("host pruning {}, all splits", hostPruning));
     const auto task =
         hostPruningQuery(
             plan, {makeSplit(0), makeSplit(1), makeSplit(2)}, hostPruning)
