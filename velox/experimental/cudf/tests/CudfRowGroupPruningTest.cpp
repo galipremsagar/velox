@@ -142,7 +142,8 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
 
   // Checks that the host keeps exactly 'expected' of the file's row groups
   // and decides every filter, for footers the test patched. Those are not
-  // compared with cuDF's statistics pass.
+  // compared with cuDF's statistics pass: the cuDF reader rejects a patched
+  // footer whose row counts no longer agree.
   static void expectDecided(
       const Footers& files,
       const common::SubfieldFilters& filters,
