@@ -41,20 +41,37 @@ struct HostRowGroupPruning {
   bool complete{true};
 };
 
-/// The sorted values of an IN list the host test decides value by value.
-struct InListValues {
-  std::vector<int64_t> int64s;
-  std::vector<int128_t> int128s;
-  std::vector<std::string> strings;
-};
-
 /// The subfield filters a data source prepared for the host statistics test
 /// of pruneRowGroupsWithStatistics(). The filters must outlive it.
 struct HostRowGroupPruningFilters {
+  /// The filter on one top-level primitive column of the table.
   struct Column {
+    /// The sorted values of an IN list the host test decides value by value.
+    /// Only the vector of the filter's kind is filled.
+    struct InListValues {
+      /// The values of a BigintValuesUsingBitmask: an IN list on an integer
+      /// or DATE column, or the unscaled values of one on a short decimal.
+      std::vector<int64_t> int64s;
+
+      /// The unscaled values of a HugeintValuesUsingHashTable: an IN list on
+      /// a long decimal column.
+      std::vector<int128_t> int128s;
+
+      /// The values of a BytesValues: an IN list on a VARCHAR or VARBINARY
+      /// column.
+      std::vector<std::string> strings;
+    };
+
+    /// The column's name in the table.
     std::string name;
+
+    /// The column's type in the table.
     TypePtr type;
+
+    /// The filter on the column. Not owned: it points into the SubfieldFilters
+    /// given to prepareRowGroupPruningFilters(), which must outlive this.
     const common::Filter* filter;
+
     /// Set for the IN lists the test decides value by value.
     std::optional<InListValues> inList;
   };

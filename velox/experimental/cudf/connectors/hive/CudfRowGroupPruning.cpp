@@ -36,6 +36,7 @@ namespace {
 
 namespace pq = cudf::io::parquet;
 using StatBytes = std::optional<std::vector<uint8_t>>;
+using ColumnFilter = HostRowGroupPruningFilters::Column;
 
 // The deprecated min/max fields order values as the signed physical type, so
 // they stand in for a missing min_value/max_value only where that is the value
@@ -259,8 +260,9 @@ shortDecimalBounds(const DecimalBounds& bounds) {
 // (2, 8) keeps a row group of 4..6, and HugeintValuesUsingHashTable has no
 // range test; cuDF's statistics pass tests each value, and so does
 // testInListFilter() with these.
-std::optional<InListValues> inListValues(const common::Filter& filter) {
-  InListValues values;
+std::optional<ColumnFilter::InListValues> inListValues(
+    const common::Filter& filter) {
+  ColumnFilter::InListValues values;
   switch (filter.kind()) {
     case common::FilterKind::kBigintValuesUsingBitmask:
       values.int64s =
@@ -344,8 +346,6 @@ bool hasRangeTest(common::FilterKind kind, TypeKind typeKind) {
 bool hasInt128RangeTest(common::FilterKind kind) {
   return kind == common::FilterKind::kHugeintRange;
 }
-
-using ColumnFilter = HostRowGroupPruningFilters::Column;
 
 // Whether an OR of filters holds an IN list, which the OR's range test answers
 // from the span of the list's values while cuDF's pass tests each value.
@@ -852,11 +852,8 @@ HostRowGroupPruning pruneRowGroupsWithStatistics(
     std::vector<cudf::size_type> kept;
     kept.reserve(rowGroupIndices[src].size());
     for (const auto rowGroupIdx : rowGroupIndices[src]) {
-      VELOX_CHECK(
-          rowGroupIdx >= 0 &&
-              static_cast<size_t>(rowGroupIdx) < file.row_groups.size(),
-          "Row group index {} out of range",
-          rowGroupIdx);
+      VELOX_CHECK_GE(rowGroupIdx, 0);
+      VELOX_CHECK_LT(static_cast<size_t>(rowGroupIdx), file.row_groups.size());
       const auto& rowGroup = file.row_groups[rowGroupIdx];
       // An empty row group holds no row to pass.
       bool keep = rowGroup.num_rows > 0;

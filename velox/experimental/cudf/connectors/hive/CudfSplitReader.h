@@ -294,7 +294,8 @@ class CudfSplitReader : public NvtxHelper {
   void setupPageIndexes();
 
   // Return the row groups to read, grouped into passes bounded by the pass
-  // read limit. Empty when the split has no row groups left after pruning.
+  // read limit, counting the row groups statistics prune in 'runtimeStats'.
+  // Empty when the split has no row groups left after pruning.
   RowGroupPasses selectRowGroupPasses(dwio::common::RuntimeStats& runtimeStats);
 
   // Return the host statistics decision for the split's row groups, or
@@ -331,7 +332,9 @@ class CudfSplitReader : public NvtxHelper {
   const cudf::ast::expression* subfieldFilterAst_;
   cudf::ast::expression const* pushdownFilterExpr_;
   bool hasSplitSpecificPushdownFilter_{false};
-  // Read while the split is prepared, then dropped.
+  // The prepared filters of the host row-group test, set by
+  // setHostRowGroupPruning(). Not owned; read while the split is prepared,
+  // then dropped.
   const HostRowGroupPruningFilters* hostPruningFilters_{nullptr};
   // Host statistics decision for the current split; unset when cuDF's
   // statistics pass decides alone.

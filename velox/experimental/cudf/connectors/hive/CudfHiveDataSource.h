@@ -241,6 +241,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   size_t completedBytes_{0};
 
   dwio::common::RuntimeStats runtimeStats_;
+
+  // The row groups cuDF's statistics pass tested over the splits prepared so
+  // far, reported as 'kCudfStatsTestedStrides'.
   int64_t cudfStatsTestedStrides_{0};
 
   // The subfield filters prepared for the host row-group test of the splits
