@@ -898,9 +898,8 @@ std::optional<HostRowGroupPruning> CudfSplitReader::pruneRowGroupsOnHost()
     return std::nullopt;
   }
   // The byte-range rule of the cuDF reader, applied here so the test covers
-  // the split's row groups only. selectRowGroupPasses() drops only the row
-  // groups this test rules out, so a row group the cuDF reader gives the split
-  // beyond these is read.
+  // the split's row groups only. See selectRowGroupPasses() for a row group
+  // the cuDF reader gives the split beyond these.
   return pruneRowGroupsWithStatistics(
       fileMetaDatas_,
       {splitRowGroupIndices()},

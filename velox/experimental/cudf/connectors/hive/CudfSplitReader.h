@@ -294,8 +294,9 @@ class CudfSplitReader : public NvtxHelper {
   void setupPageIndexes();
 
   // Return the row groups to read, grouped into passes bounded by the pass
-  // read limit, counting the row groups statistics prune in 'runtimeStats'.
-  // Empty when the split has no row groups left after pruning.
+  // read limit, counting the row groups statistics prune and those left to
+  // read in 'runtimeStats'. Empty when the split has no row groups left after
+  // pruning.
   RowGroupPasses selectRowGroupPasses(dwio::common::RuntimeStats& runtimeStats);
 
   // Return the host statistics decision for the split's row groups, or
