@@ -28,16 +28,17 @@
 
 namespace facebook::velox::cudf_velox::connector::hive {
 
-/// Row groups kept by the host statistics test of
+/// Row groups ruled out by the host statistics test of
 /// pruneRowGroupsWithStatistics().
 struct HostRowGroupPruning {
-  /// Per source, the row groups whose statistics do not rule out every row,
-  /// in the order they were given.
-  std::vector<std::vector<cudf::size_type>> rowGroupIndices;
+  /// Per source, the row groups whose statistics rule out every row, in the
+  /// order they were given. A caller drops these from its own list of row
+  /// groups, which keeps a row group the test was not given.
+  std::vector<std::vector<cudf::size_type>> prunedRowGroupIndices;
 
-  /// Whether the statistics decided every filter on every row group. When
-  /// false, some row group was kept because a filter could not be decided on
-  /// it, so cuDF's statistics pass still has to run.
+  /// Whether the statistics decided every filter on every row group given.
+  /// When false, some row group was kept because a filter could not be decided
+  /// on it, so cuDF's statistics pass still has to run.
   bool complete{true};
 };
 
@@ -92,9 +93,9 @@ HostRowGroupPruningFilters prepareRowGroupPruningFilters(
 
 /// Tests the prepared subfield filters against the Parquet column-chunk
 /// statistics of 'files' on the host and returns the row groups of
-/// 'rowGroupIndices' that may hold a passing row. The names of the file's
-/// columns and of the filtered columns are lower-cased before they are matched
-/// when 'caseInsensitiveColumnNames' is set.
+/// 'rowGroupIndices' whose statistics rule out every row. The names of the
+/// file's columns and of the filtered columns are lower-cased before they are
+/// matched when 'caseInsensitiveColumnNames' is set.
 ///
 /// The decision is common::testFilter(), the row-group test of the CPU Parquet
 /// reader, over the bounds and null counts cuDF's statistics pass reads, plus

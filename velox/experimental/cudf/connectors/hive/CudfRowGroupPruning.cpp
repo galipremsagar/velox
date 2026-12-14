@@ -836,7 +836,7 @@ HostRowGroupPruning pruneRowGroupsWithStatistics(
       rowGroupIndices.size(),
       "Row group indices must come one list per file");
   HostRowGroupPruning result;
-  result.rowGroupIndices = rowGroupIndices;
+  result.prunedRowGroupIndices.resize(files.size());
   result.complete = filters.complete;
   const auto& columnFilters = filters.columns;
   if (columnFilters.empty()) {
@@ -849,8 +849,7 @@ HostRowGroupPruning pruneRowGroupsWithStatistics(
     const auto fileColumns =
         findFileColumns(file, columnFilters, caseInsensitiveColumnNames);
 
-    std::vector<cudf::size_type> kept;
-    kept.reserve(rowGroupIndices[src].size());
+    auto& pruned = result.prunedRowGroupIndices[src];
     for (const auto rowGroupIdx : rowGroupIndices[src]) {
       VELOX_CHECK_GE(rowGroupIdx, 0);
       VELOX_CHECK_LT(static_cast<size_t>(rowGroupIdx), file.row_groups.size());
@@ -885,11 +884,10 @@ HostRowGroupPruning pruneRowGroupsWithStatistics(
         }
         keep = *decision;
       }
-      if (keep) {
-        kept.push_back(rowGroupIdx);
+      if (!keep) {
+        pruned.push_back(rowGroupIdx);
       }
     }
-    result.rowGroupIndices[src] = std::move(kept);
   }
   return result;
 }

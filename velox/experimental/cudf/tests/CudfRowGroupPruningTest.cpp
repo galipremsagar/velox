@@ -24,7 +24,9 @@
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <numeric>
 
@@ -75,6 +77,23 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
         caseInsensitiveColumnNames);
   }
 
+  // Returns the row groups of 'rowGroupIndices', each list ascending, that
+  // the host decision 'result' over them keeps. Fails when the decision rules
+  // out a row group it was not given.
+  static std::vector<Indices> keptRowGroups(
+      const std::vector<Indices>& rowGroupIndices,
+      const HostRowGroupPruning& result) {
+    const auto& pruned = result.prunedRowGroupIndices;
+    VELOX_CHECK_EQ(pruned.size(), rowGroupIndices.size());
+    std::vector<Indices> kept(rowGroupIndices.size());
+    for (size_t src = 0; src < rowGroupIndices.size(); ++src) {
+      EXPECT_TRUE(std::ranges::includes(rowGroupIndices[src], pruned[src]));
+      std::ranges::set_difference(
+          rowGroupIndices[src], pruned[src], std::back_inserter(kept[src]));
+    }
+    return kept;
+  }
+
   // Row groups cuDF's statistics pass keeps for the same filters. 'rowType'
   // lists the file's columns in file order; 'decimalTypes' gives the storage
   // type of decimals the file does not store at their Velox width.
@@ -104,9 +123,11 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
       const RowTypePtr& rowType,
       const Indices& expected,
       const SubfieldFilterDecimalTypes* decimalTypes = nullptr) {
-    const auto result = prune(readFooters(path), filters, rowType);
-    ASSERT_EQ(result.rowGroupIndices.size(), 1);
-    EXPECT_EQ(result.rowGroupIndices.front(), expected);
+    const auto files = readFooters(path);
+    const auto result = prune(files, filters, rowType);
+    const auto kept = keptRowGroups(allRowGroups(files), result);
+    ASSERT_EQ(kept.size(), 1);
+    EXPECT_EQ(kept.front(), expected);
     EXPECT_TRUE(result.complete);
     EXPECT_EQ(
         cudfKeptRowGroups(path, filters, rowType, decimalTypes),
@@ -122,8 +143,9 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
       const RowTypePtr& tableType,
       const Indices& expected) {
     const auto result = prune(files, filters, tableType);
-    ASSERT_EQ(result.rowGroupIndices.size(), 1);
-    EXPECT_EQ(result.rowGroupIndices.front(), expected);
+    const auto kept = keptRowGroups(allRowGroups(files), result);
+    ASSERT_EQ(kept.size(), 1);
+    EXPECT_EQ(kept.front(), expected);
     EXPECT_TRUE(result.complete);
   }
 
@@ -134,7 +156,7 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
       const common::SubfieldFilters& filters,
       const RowTypePtr& tableType) {
     const auto result = prune(files, filters, tableType);
-    EXPECT_EQ(result.rowGroupIndices, allRowGroups(files));
+    EXPECT_EQ(keptRowGroups(allRowGroups(files), result), allRowGroups(files));
     EXPECT_FALSE(result.complete);
   }
 
@@ -146,7 +168,7 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
       bool caseInsensitiveColumnNames = false) {
     const auto result =
         prune(files, filters, tableType, caseInsensitiveColumnNames);
-    EXPECT_EQ(result.rowGroupIndices, allRowGroups(files));
+    EXPECT_EQ(keptRowGroups(allRowGroups(files), result), allRowGroups(files));
     EXPECT_TRUE(result.complete);
   }
 
@@ -908,7 +930,7 @@ TEST_F(CudfRowGroupPruningTest, leftToCudf) {
               .build(),
           *decimalType),
       false);
-  EXPECT_EQ(result.rowGroupIndices.front(), Indices{1});
+  EXPECT_EQ(keptRowGroups(allRowGroups(files), result).front(), Indices{1});
   EXPECT_FALSE(result.complete);
 }
 
@@ -927,7 +949,7 @@ TEST_F(CudfRowGroupPruningTest, columnNames) {
     SCOPED_TRACE(tableName);
     const auto result =
         prune(files, unmatched(tableName), ROW(tableName, BIGINT()), true);
-    EXPECT_EQ(result.rowGroupIndices.front(), Indices{});
+    EXPECT_EQ(keptRowGroups(allRowGroups(files), result).front(), Indices{});
     EXPECT_TRUE(result.complete);
   }
 }
@@ -990,7 +1012,7 @@ TEST_F(CudfRowGroupPruningTest, columnLookup) {
     }
     expectDecided(files, low("c1"), rowType, {1});
     const auto result = prune(files, low("c1"), rowType, true);
-    EXPECT_EQ(result.rowGroupIndices.front(), Indices{0});
+    EXPECT_EQ(keptRowGroups(allRowGroups(files), result).front(), Indices{0});
     EXPECT_TRUE(result.complete);
   }
 
@@ -1011,7 +1033,7 @@ TEST_F(CudfRowGroupPruningTest, columnLookup) {
             .build(),
         rowType,
         true);
-    EXPECT_EQ(result.rowGroupIndices.front(), Indices{0});
+    EXPECT_EQ(keptRowGroups(allRowGroups(files), result).front(), Indices{0});
     EXPECT_TRUE(result.complete);
   }
 
@@ -1044,21 +1066,27 @@ TEST_F(CudfRowGroupPruningTest, columnLookup) {
   }
 }
 
-// Several files, each with a subset of its row groups.
+// Several files, each with a subset of its row groups. Only a row group that
+// was given is ruled out: the statistics rule out the first row group of the
+// second file as well, which is not given.
 TEST_F(CudfRowGroupPruningTest, severalSources) {
   Footers files;
   for (int i = 0; i < 2; ++i) {
     auto footers = readFooters(writeAscendingIntegers<int64_t>());
     files.push_back(std::move(footers.front()));
   }
+  const std::vector<Indices> rowGroups{Indices{0, 2}, Indices{1, 2}};
   const auto result = pruneRowGroupsWithStatistics(
       files,
-      {Indices{0, 2}, Indices{1, 2}},
+      rowGroups,
       prepareRowGroupPruningFilters(
           filters("c0", bigintRange(5, 8)), *ROW({"c0"}, {BIGINT()})),
       false);
   EXPECT_EQ(
-      result.rowGroupIndices,
+      result.prunedRowGroupIndices,
+      (std::vector<Indices>{Indices{0}, Indices{}}));
+  EXPECT_EQ(
+      keptRowGroups(rowGroups, result),
       (std::vector<Indices>{Indices{2}, Indices{1, 2}}));
   EXPECT_TRUE(result.complete);
 }

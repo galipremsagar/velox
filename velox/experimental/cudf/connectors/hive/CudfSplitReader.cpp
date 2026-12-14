@@ -898,7 +898,9 @@ std::optional<HostRowGroupPruning> CudfSplitReader::pruneRowGroupsOnHost()
     return std::nullopt;
   }
   // The byte-range rule of the cuDF reader, applied here so the test covers
-  // the split's row groups only.
+  // the split's row groups only. selectRowGroupPasses() drops only the row
+  // groups this test rules out, so a row group the cuDF reader gives the split
+  // beyond these is read.
   return pruneRowGroupsWithStatistics(
       fileMetaDatas_,
       {splitRowGroupIndices()},
@@ -943,28 +945,43 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
   };
   const auto numCandidateRowGroups = countRowGroups(rowGroupIndices);
 
-  // Filter row groups using column chunk statistics: cuDF's pass unless the
-  // host decision made while preparing the split settles every row group,
-  // then that decision. cuDF's pass takes the split's row groups, as without
-  // the host test, not those the host kept: it tells from the first one
-  // whether the file has statistics at all.
+  // Filter row groups using column chunk statistics. The host decision made
+  // while preparing the split drops the row groups it ruled out, and cuDF's
+  // pass is skipped when the host decided every filter or dropped every row
+  // group of the split. The host derives the split's row groups itself, so
+  // only what it ruled out is dropped: a row group the cuDF reader gives the
+  // split that the host did not test is read. cuDF's pass takes the split's
+  // row groups, as without the host test, not those the host left: it tells
+  // from the first one whether the file has statistics at all.
   if (readerOptions_.get_filter().has_value()) {
-    const bool hostDecided = hostPruning_.has_value() &&
-        (hostPruning_->complete ||
-         countRowGroups(hostPruning_->rowGroupIndices) == 0);
-    if (!hostDecided && countRowGroups(rowGroupIndices) > 0) {
-      statsTestedStrides_ = countRowGroups(rowGroupIndices);
+    // Drops the row groups the host ruled out from 'indices'. The search
+    // needs each of the host's lists ascending: the host lists what it rules
+    // out in the order it was given the row groups, which is the file order
+    // of splitRowGroupIndices().
+    const auto dropHostPruned = [&](RowGroupIndicesBySplit& indices) {
+      const auto& pruned = hostPruning_->prunedRowGroupIndices;
+      VELOX_CHECK_EQ(pruned.size(), indices.size());
+      for (size_t src = 0; src < indices.size(); ++src) {
+        std::erase_if(indices[src], [&](auto rowGroup) {
+          return std::ranges::binary_search(pruned[src], rowGroup);
+        });
+      }
+    };
+    bool hostDecided{false};
+    if (hostPruning_.has_value()) {
+      auto hostLeft = rowGroupIndices;
+      dropHostPruned(hostLeft);
+      hostDecided = hostPruning_->complete || countRowGroups(hostLeft) == 0;
+      if (hostDecided) {
+        rowGroupIndices = std::move(hostLeft);
+      }
+    }
+    if (!hostDecided && numCandidateRowGroups > 0) {
+      statsTestedStrides_ = numCandidateRowGroups;
       rowGroupIndices = splitReader_->filter_row_groups_with_stats(
           rowGroupIndices, readerOptions_, stream_);
-    }
-    if (hostPruning_.has_value()) {
-      VELOX_CHECK_EQ(
-          hostPruning_->rowGroupIndices.size(), rowGroupIndices.size());
-      for (size_t src = 0; src < rowGroupIndices.size(); ++src) {
-        const auto& kept = hostPruning_->rowGroupIndices[src];
-        std::erase_if(rowGroupIndices[src], [&](auto rowGroup) {
-          return !std::ranges::binary_search(kept, rowGroup);
-        });
+      if (hostPruning_.has_value()) {
+        dropHostPruned(rowGroupIndices);
       }
     }
   }
