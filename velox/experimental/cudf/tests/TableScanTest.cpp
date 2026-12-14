@@ -255,6 +255,38 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
         .planNode();
   }
 
+  // Returns a scan of the columns of 'rowType' with 'filters' pushed down.
+  core::PlanNodePtr tableScanNode(
+      const RowTypePtr& rowType,
+      common::SubfieldFilters filters) {
+    return PlanBuilder()
+        .startTableScan()
+        .outputType(rowType)
+        .tableHandle(
+            makeTableHandle("parquet_table", rowType, std::move(filters)))
+        .assignments(
+            facebook::velox::exec::test::HiveConnectorTestBase::
+                allRegularColumns(rowType))
+        .endTableScan()
+        .planNode();
+  }
+
+  // Returns a query of 'plan' over 'splits' with the host row-group test
+  // switched on or off, for the caller to run and compare with DuckDB.
+  AssertQueryBuilder hostPruningQuery(
+      const core::PlanNodePtr& plan,
+      const std::vector<
+          std::shared_ptr<facebook::velox::connector::ConnectorSplit>>& splits,
+      bool hostPruning) {
+    AssertQueryBuilder builder(plan, duckDbQueryRunner_);
+    builder.splits(splits).connectorSessionProperty(
+        kCudfHiveConnectorId,
+        cudf_velox::connector::hive::CudfHiveConfig::
+            kHostRowGroupPruningSession,
+        hostPruning ? "true" : "false");
+    return builder;
+  }
+
   static PlanNodeStats getTableScanStats(const std::shared_ptr<Task>& task) {
     return PlanNodeStats::extract(task->taskStats(), "0");
   }
@@ -322,6 +354,24 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
 
   static int64_t getSkippedStridesStat(const std::shared_ptr<Task>& task) {
     return getTableScanRuntimeStat(task, "skippedStrides");
+  }
+
+  // Expects the scan of 'task' to report 'numSkipped' row groups as skipped,
+  // 'numProcessed' as read and 'numCudfTested' as tested by cuDF's statistics
+  // pass.
+  static void expectStrides(
+      const std::shared_ptr<Task>& task,
+      int64_t numSkipped,
+      int64_t numProcessed,
+      int64_t numCudfTested) {
+    EXPECT_EQ(getSkippedStridesStat(task), numSkipped);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), numProcessed);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(
+            task,
+            cudf_velox::connector::hive::CudfHiveDataSource::
+                kCudfStatsTestedStrides),
+        numCudfTested);
   }
 
   static int64_t getSkippedSplitsStat(const std::shared_ptr<Task>& task) {
@@ -777,8 +827,6 @@ TEST_F(TableScanTest, abandonPreloadedSplits) {
 // leaving no row group passes to read, whether the host test or cuDF's
 // statistics pass rules them out.
 TEST_F(TableScanTest, filterPrunesAllRowGroups) {
-  using cudf_velox::connector::hive::CudfHiveConfig;
-  using cudf_velox::connector::hive::CudfHiveDataSource;
   auto rowType = ROW({"c0"}, {BIGINT()});
   // One row group per vector, all holding values well below the filter bound.
   std::vector<RowVectorPtr> vectors = {
@@ -812,16 +860,11 @@ TEST_F(TableScanTest, filterPrunesAllRowGroups) {
                   .endTableScan()
                   .planNode();
 
-  for (const auto* hostPruning : {"true", "false"}) {
+  for (const bool hostPruning : {true, false}) {
     SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    auto task =
-        AssertQueryBuilder(duckDbQueryRunner_)
-            .plan(plan)
-            .splits(makeCudfHiveConnectorSplits({filePath}))
-            .connectorSessionProperty(
-                kCudfHiveConnectorId,
-                CudfHiveConfig::kHostRowGroupPruningSession,
-                hostPruning)
+    const auto task =
+        hostPruningQuery(
+            plan, makeCudfHiveConnectorSplits({filePath}), hostPruning)
             .assertResults(
                 fmt::format(
                     "SELECT c0 FROM tmp WHERE c0 = {}", kUnmatchedValue));
@@ -829,13 +872,8 @@ TEST_F(TableScanTest, filterPrunesAllRowGroups) {
     const auto planStats =
         PlanNodeStats::extract(task->taskStats(), plan->id());
     EXPECT_EQ(planStats.outputRows, 0);
-    EXPECT_EQ(getSkippedStridesStat(task), 3);
-    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 0);
     // cuDF's pass tests the three row groups only when the host test is off.
-    EXPECT_EQ(
-        getTableScanRuntimeStat(
-            task, CudfHiveDataSource::kCudfStatsTestedStrides),
-        std::string_view(hostPruning) == "true" ? 0 : 3);
+    expectStrides(task, 3, 0, hostPruning ? 0 : 3);
   }
 }
 
@@ -846,8 +884,6 @@ TEST_F(TableScanTest, filterPrunesAllRowGroups) {
 // CudfRowGroupPruningTest checks the decisions type by type against cuDF's
 // pass.
 TEST_F(TableScanTest, hostRowGroupPruning) {
-  using cudf_velox::connector::hive::CudfHiveConfig;
-  using cudf_velox::connector::hive::CudfHiveDataSource;
   const auto rowType = ROW({{"c0", BIGINT()}, {"c1", DOUBLE()}});
   // One row group per vector; two files.
   std::vector<RowVectorPtr> vectors;
@@ -895,44 +931,23 @@ TEST_F(TableScanTest, hostRowGroupPruning) {
        "c1 > 3.0",
        2});
 
-  for (const auto& testCase : testCases) {
-    for (const auto* hostPruning : {"true", "false"}) {
+  for (auto& testCase : testCases) {
+    const auto plan = tableScanNode(rowType, std::move(testCase.filters));
+    for (const bool hostPruning : {true, false}) {
       SCOPED_TRACE(
           fmt::format("{}, host pruning {}", testCase.name, hostPruning));
-      common::SubfieldFilters filters;
-      for (const auto& [subfield, filter] : testCase.filters) {
-        filters.emplace(subfield.clone(), filter->clone());
-      }
-      auto plan = PlanBuilder()
-                      .startTableScan()
-                      .outputType(rowType)
-                      .tableHandle(makeTableHandle(
-                          "parquet_table", rowType, std::move(filters)))
-                      .assignments(
-                          facebook::velox::exec::test::HiveConnectorTestBase::
-                              allRegularColumns(rowType))
-                      .endTableScan()
-                      .planNode();
-      auto task =
-          AssertQueryBuilder(duckDbQueryRunner_)
-              .plan(plan)
-              .splits(makeCudfHiveConnectorSplits(filePaths))
-              .connectorSessionProperty(
-                  kCudfHiveConnectorId,
-                  CudfHiveConfig::kHostRowGroupPruningSession,
-                  hostPruning)
+      const auto task =
+          hostPruningQuery(
+              plan, makeCudfHiveConnectorSplits(filePaths), hostPruning)
               .assertResults(
                   "SELECT c0, c1 FROM tmp WHERE " + testCase.duckDbFilter);
-      EXPECT_EQ(getSkippedStridesStat(task), testCase.expectedSkippedStrides);
-      EXPECT_EQ(
-          getTableScanRuntimeStat(task, "processedStrides"),
-          6 - testCase.expectedSkippedStrides);
       // The host decides every filter here, so cuDF's pass runs only when the
       // host test is off, over the six row groups of the two files.
-      EXPECT_EQ(
-          getTableScanRuntimeStat(
-              task, CudfHiveDataSource::kCudfStatsTestedStrides),
-          std::string_view(hostPruning) == "true" ? 0 : 6);
+      expectStrides(
+          task,
+          testCase.expectedSkippedStrides,
+          6 - testCase.expectedSkippedStrides,
+          hostPruning ? 0 : 6);
     }
   }
 }
@@ -941,8 +956,6 @@ TEST_F(TableScanTest, hostRowGroupPruning) {
 // on a decimal the file stores at a smaller scale than the table. cuDF's pass
 // tests every row group of the split, as it does without the host test.
 TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
-  using cudf_velox::connector::hive::CudfHiveConfig;
-  using cudf_velox::connector::hive::CudfHiveDataSource;
   const auto rowType = ROW({"c0", "c1"}, {DECIMAL(12, 4), BIGINT()});
   // Three row groups in one file; c0 is stored as DECIMAL(9, 2).
   std::vector<RowVectorPtr> fileVectors;
@@ -966,54 +979,31 @@ TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
   writeCompactDecimalParquet(filePath, fileVectors);
   createDuckDbTable(duckDbVectors);
 
-  for (const auto* hostPruning : {"true", "false"}) {
+  // The host rules the first row group out by c1; cuDF's pass, the last by
+  // c0.
+  const auto plan = tableScanNode(
+      rowType,
+      SubfieldFiltersBuilder()
+          .add(
+              "c0",
+              std::make_unique<common::BigintRange>(10'000, 60'000, false))
+          .add("c1", std::make_unique<common::BigintRange>(4, 100, false))
+          .build());
+  for (const bool hostPruning : {true, false}) {
     SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    // The host rules the first row group out by c1; cuDF's pass, the last by
-    // c0.
-    auto plan =
-        PlanBuilder()
-            .startTableScan()
-            .outputType(rowType)
-            .tableHandle(makeTableHandle(
-                "parquet_table",
-                rowType,
-                SubfieldFiltersBuilder()
-                    .add(
-                        "c0",
-                        std::make_unique<common::BigintRange>(
-                            10'000, 60'000, false))
-                    .add(
-                        "c1",
-                        std::make_unique<common::BigintRange>(4, 100, false))
-                    .build()))
-            .assignments(
-                facebook::velox::exec::test::HiveConnectorTestBase::
-                    allRegularColumns(rowType))
-            .endTableScan()
-            .planNode();
-    auto task = AssertQueryBuilder(duckDbQueryRunner_)
-                    .plan(plan)
-                    .splits(makeCudfHiveConnectorSplits({filePath}))
-                    .connectorSessionProperty(
-                        kCudfHiveConnectorId,
-                        CudfHiveConfig::kHostRowGroupPruningSession,
-                        hostPruning)
-                    .assertResults(
-                        "SELECT c0, c1 FROM tmp WHERE c0 BETWEEN 1.0000 AND "
-                        "6.0000 AND c1 BETWEEN 4 AND 100");
-    EXPECT_EQ(getSkippedStridesStat(task), 2);
-    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
-    EXPECT_EQ(
-        getTableScanRuntimeStat(
-            task, CudfHiveDataSource::kCudfStatsTestedStrides),
-        3);
+    const auto task =
+        hostPruningQuery(
+            plan, makeCudfHiveConnectorSplits({filePath}), hostPruning)
+            .assertResults(
+                "SELECT c0, c1 FROM tmp WHERE c0 BETWEEN 1.0000 AND 6.0000 "
+                "AND c1 BETWEEN 4 AND 100");
+    expectStrides(task, 2, 1, 3);
   }
 }
 
 // Each byte-range split of a file tests its own row groups only, so the
 // strides reported over all splits add up to the file's row groups.
 TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
-  using cudf_velox::connector::hive::CudfHiveConfig;
   using cudf_velox::connector::hive::CudfHiveDataSource;
   const auto rowType = ROW("c0", BIGINT());
   // Six row groups of ascending values, each much larger than the footer, so
@@ -1041,62 +1031,37 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
   // The filter keeps the third and the fourth row group.
   constexpr int64_t kLower = 2 * kRowsPerGroup + 1;
   constexpr int64_t kUpper = 4 * kRowsPerGroup;
-  auto plan = PlanBuilder()
-                  .startTableScan()
-                  .outputType(rowType)
-                  .tableHandle(makeTableHandle(
-                      "parquet_table",
-                      rowType,
-                      SubfieldFiltersBuilder()
-                          .add(
-                              "c0",
-                              std::make_unique<common::BigintRange>(
-                                  kLower, kUpper, false))
-                          .build()))
-                  .assignments(
-                      facebook::velox::exec::test::HiveConnectorTestBase::
-                          allRegularColumns(rowType))
-                  .endTableScan()
-                  .planNode();
+  const auto plan = tableScanNode(
+      rowType,
+      SubfieldFiltersBuilder()
+          .add(
+              "c0",
+              std::make_unique<common::BigintRange>(kLower, kUpper, false))
+          .build());
 
   // Every split owns a row group, which cuDF's pass tests when the host test
   // is off. The scans below would otherwise cover a single split.
   for (uint64_t index = 0; index < 3; ++index) {
     SCOPED_TRACE(fmt::format("split {}", index));
     std::shared_ptr<Task> task;
-    AssertQueryBuilder(plan)
-        .split(Split(makeSplit(index)))
-        .connectorSessionProperty(
-            kCudfHiveConnectorId,
-            CudfHiveConfig::kHostRowGroupPruningSession,
-            "false")
-        .countResults(task);
+    hostPruningQuery(plan, {makeSplit(index)}, false).countResults(task);
     EXPECT_GT(
         getTableScanRuntimeStat(
             task, CudfHiveDataSource::kCudfStatsTestedStrides),
         0);
   }
 
-  for (const auto* hostPruning : {"true", "false"}) {
+  for (const bool hostPruning : {true, false}) {
     SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    auto task = AssertQueryBuilder(duckDbQueryRunner_)
-                    .plan(plan)
-                    .splits({makeSplit(0), makeSplit(1), makeSplit(2)})
-                    .connectorSessionProperty(
-                        kCudfHiveConnectorId,
-                        CudfHiveConfig::kHostRowGroupPruningSession,
-                        hostPruning)
-                    .assertResults(
-                        fmt::format(
-                            "SELECT c0 FROM tmp WHERE c0 BETWEEN {} AND {}",
-                            kLower,
-                            kUpper));
-    EXPECT_EQ(getSkippedStridesStat(task), 4);
-    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 2);
-    EXPECT_EQ(
-        getTableScanRuntimeStat(
-            task, CudfHiveDataSource::kCudfStatsTestedStrides),
-        std::string_view(hostPruning) == "true" ? 0 : 6);
+    const auto task =
+        hostPruningQuery(
+            plan, {makeSplit(0), makeSplit(1), makeSplit(2)}, hostPruning)
+            .assertResults(
+                fmt::format(
+                    "SELECT c0 FROM tmp WHERE c0 BETWEEN {} AND {}",
+                    kLower,
+                    kUpper));
+    expectStrides(task, 4, 2, hostPruning ? 0 : 6);
   }
 }
 
@@ -1104,8 +1069,6 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
 // of a table name whatever its case, and so does the host row-group test: a
 // filter on such a column prunes the same row groups either way.
 TEST_F(TableScanTest, hostRowGroupPruningMixedCaseTableNames) {
-  using cudf_velox::connector::hive::CudfHiveConfig;
-  using cudf_velox::connector::hive::CudfHiveDataSource;
   const auto rowType = ROW("C0", BIGINT());
   // Three row groups of three ascending values.
   std::vector<RowVectorPtr> vectors;
@@ -1118,43 +1081,23 @@ TEST_F(TableScanTest, hostRowGroupPruningMixedCaseTableNames) {
   writeToFile(filePath->getPath(), vectors);
   createDuckDbTable(vectors);
 
-  auto plan =
-      PlanBuilder()
-          .startTableScan()
-          .outputType(rowType)
-          .tableHandle(makeTableHandle(
-              "parquet_table",
-              rowType,
-              SubfieldFiltersBuilder()
-                  .add("C0", std::make_unique<common::BigintRange>(4, 6, false))
-                  .build()))
-          .assignments(
-              facebook::velox::exec::test::HiveConnectorTestBase::
-                  allRegularColumns(rowType))
-          .endTableScan()
-          .planNode();
-  for (const auto* hostPruning : {"true", "false"}) {
+  const auto plan = tableScanNode(
+      rowType,
+      SubfieldFiltersBuilder()
+          .add("C0", std::make_unique<common::BigintRange>(4, 6, false))
+          .build());
+  for (const bool hostPruning : {true, false}) {
     SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    auto task =
-        AssertQueryBuilder(duckDbQueryRunner_)
-            .plan(plan)
-            .splits(makeCudfHiveConnectorSplits({filePath}))
-            .connectorSessionProperty(
-                kCudfHiveConnectorId,
-                CudfHiveConfig::kHostRowGroupPruningSession,
-                hostPruning)
+    const auto task =
+        hostPruningQuery(
+            plan, makeCudfHiveConnectorSplits({filePath}), hostPruning)
             .connectorSessionProperty(
                 kCudfHiveConnectorId,
                 facebook::velox::connector::hive::HiveConfig::
                     kFileColumnNamesReadAsLowerCaseSession,
                 "true")
             .assertResults("SELECT C0 FROM tmp WHERE C0 BETWEEN 4 AND 6");
-    EXPECT_EQ(getSkippedStridesStat(task), 2);
-    EXPECT_EQ(getTableScanRuntimeStat(task, "processedStrides"), 1);
-    EXPECT_EQ(
-        getTableScanRuntimeStat(
-            task, CudfHiveDataSource::kCudfStatsTestedStrides),
-        std::string_view(hostPruning) == "true" ? 0 : 3);
+    expectStrides(task, 2, 1, hostPruning ? 0 : 3);
   }
 }
 
