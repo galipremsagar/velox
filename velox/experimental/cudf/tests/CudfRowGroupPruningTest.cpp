@@ -26,11 +26,15 @@
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <folly/json.h>
+#include <gmock/gmock.h>
+
 #include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <random>
 
 namespace facebook::velox::cudf_velox::connector::hive {
 namespace {
@@ -218,6 +222,193 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
     filters.push_back(std::move(second));
     return std::make_unique<common::MultiRange>(
         std::move(filters), nullAllowed);
+  }
+
+  // A number in [0, bound) drawn from 'rng'. Two draws never sit in the
+  // arguments of one call, which a compiler evaluates in the order it likes;
+  // the items of a braced list are evaluated in order. A seed then gives the
+  // same filters with every compiler.
+  static int64_t draw(std::mt19937& rng, int64_t bound) {
+    return static_cast<int64_t>(rng() % static_cast<uint64_t>(bound));
+  }
+
+  static bool drawBool(std::mt19937& rng) {
+    return draw(rng, 2) == 1;
+  }
+
+  // The string a VARCHAR column holds for 'value': "a" for 0 to "j" for 9.
+  static std::string letter(int64_t value) {
+    return std::string(1, static_cast<char>('a' + value));
+  }
+
+  // The four rows of a column in one row group, holding what 'toValue' makes
+  // of values of 0..9: all null, none null or about a third null, the others
+  // within a span of up to three values.
+  template <typename T, typename ToValue>
+  VectorPtr randomColumn(
+      std::mt19937& rng,
+      ToValue toValue,
+      const TypePtr& type = CppToType<T>::create()) {
+    const auto nulls = draw(rng, 3);
+    const auto low = draw(rng, 10);
+    const auto span = draw(rng, 3) + 1;
+    std::vector<std::optional<T>> values;
+    for (int row = 0; row < 4; ++row) {
+      const auto value = std::min<int64_t>(low + draw(rng, span), 9);
+      const bool isNull = nulls == 0 || (nulls == 1 && draw(rng, 3) == 0);
+      values.push_back(
+          isNull ? std::nullopt : std::optional<T>(toValue(value)));
+    }
+    return makeNullableFlatVector<T>(values, type);
+  }
+
+  // A random filter of a kind the host decides, on a column of 'type' that
+  // holds 0..9: IS NULL or IS NOT NULL one time in eight, else one of the
+  // type's kinds. A bound is one of -1..10, a value of the column or the next
+  // one on either side. cuDF's AST then keeps every bound as a comparison
+  // with a literal: it folds a bound outside the column's type away.
+  static std::unique_ptr<common::Filter> randomFilter(
+      std::mt19937& rng,
+      const TypePtr& type) {
+    if (draw(rng, 8) == 0) {
+      if (drawBool(rng)) {
+        return std::make_unique<common::IsNull>();
+      }
+      return std::make_unique<common::IsNotNull>();
+    }
+    if (type->isDouble()) {
+      return randomDoubleFilter(rng);
+    }
+    if (type->isVarchar()) {
+      return randomStringFilter(rng);
+    }
+    return randomIntegerFilter(rng, type->isDecimal() ? 100 : 1);
+  }
+
+  // A filter on a BIGINT column, or on a short decimal column whose unscaled
+  // 1 is 'unit': a range, NOT BETWEEN, an IN list or an OR of two ranges.
+  static std::unique_ptr<common::Filter> randomIntegerFilter(
+      std::mt19937& rng,
+      int64_t unit) {
+    const auto sortedBounds = [&](size_t numBounds) {
+      std::vector<int64_t> bounds(numBounds);
+      for (auto& bound : bounds) {
+        bound = unit * (draw(rng, 12) - 1);
+      }
+      std::ranges::sort(bounds);
+      return bounds;
+    };
+    const bool nullAllowed = drawBool(rng);
+    switch (draw(rng, 4)) {
+      case 0: {
+        const auto bounds = sortedBounds(2);
+        return std::make_unique<common::BigintRange>(
+            bounds[0], bounds[1], nullAllowed);
+      }
+      case 1: {
+        const auto bounds = sortedBounds(2);
+        return std::make_unique<common::NegatedBigintRange>(
+            bounds[0], bounds[1], nullAllowed);
+      }
+      case 2: {
+        auto values = sortedBounds(3);
+        // A value far from the others makes the list a hash table, not a
+        // bitmask.
+        if (drawBool(rng)) {
+          values.push_back(unit * 1'000'000'000);
+        }
+        values.erase(std::ranges::unique(values).begin(), values.end());
+        return common::createBigintValues(values, nullAllowed);
+      }
+      default: {
+        const auto bounds = sortedBounds(4);
+        std::vector<std::unique_ptr<common::BigintRange>> ranges;
+        ranges.push_back(
+            std::make_unique<common::BigintRange>(
+                bounds[0], bounds[1], drawBool(rng)));
+        ranges.push_back(
+            std::make_unique<common::BigintRange>(
+                bounds[2], bounds[3], drawBool(rng)));
+        return std::make_unique<common::BigintMultiRange>(
+            std::move(ranges), nullAllowed);
+      }
+    }
+  }
+
+  // A range on a DOUBLE or a VARCHAR column, whose bounds 'toBound' makes of
+  // -1..10: either side unbounded or neither, each bound exclusive or not.
+  template <typename Range, typename ToBound>
+  static std::unique_ptr<common::Filter> randomRange(
+      std::mt19937& rng,
+      ToBound toBound) {
+    const auto [lower, upper] =
+        std::minmax({draw(rng, 12) - 1, draw(rng, 12) - 1});
+    const auto unbounded = draw(rng, 3);
+    const bool lowerExclusive = drawBool(rng);
+    const bool upperExclusive = drawBool(rng);
+    return std::make_unique<Range>(
+        toBound(lower),
+        unbounded == 1,
+        lowerExclusive,
+        toBound(upper),
+        unbounded == 2,
+        upperExclusive,
+        drawBool(rng));
+  }
+
+  // A filter on a DOUBLE column: a range, or an OR of two ranges or of IS NULL
+  // and a range.
+  static std::unique_ptr<common::Filter> randomDoubleFilter(std::mt19937& rng) {
+    const auto range = [&] {
+      return randomRange<common::DoubleRange>(
+          rng, [](int64_t bound) { return static_cast<double>(bound); });
+    };
+    switch (draw(rng, 3)) {
+      case 0:
+        return range();
+      case 1: {
+        auto first = range();
+        auto second = range();
+        return anyOf(std::move(first), std::move(second), drawBool(rng));
+      }
+      default: {
+        const bool nullAllowed = drawBool(rng);
+        return anyOf(std::make_unique<common::IsNull>(), range(), nullAllowed);
+      }
+    }
+  }
+
+  // A filter on a VARCHAR column that holds "a".."j": a range, an IN list, a
+  // NOT IN list or an OR of two ranges.
+  static std::unique_ptr<common::Filter> randomStringFilter(std::mt19937& rng) {
+    const auto range = [&] {
+      return randomRange<common::BytesRange>(rng, letter);
+    };
+    const auto values = [&] {
+      std::vector<std::string> values(draw(rng, 3) + 1);
+      for (auto& value : values) {
+        value = letter(draw(rng, 12) - 1);
+      }
+      return values;
+    };
+    switch (draw(rng, 4)) {
+      case 0:
+        return range();
+      case 1: {
+        const auto list = values();
+        return std::make_unique<common::BytesValues>(list, drawBool(rng));
+      }
+      case 2: {
+        const auto list = values();
+        return std::make_unique<common::NegatedBytesValues>(
+            list, drawBool(rng));
+      }
+      default: {
+        auto first = range();
+        auto second = range();
+        return anyOf(std::move(first), std::move(second), drawBool(rng));
+      }
+    }
   }
 
   // Three row groups of three ascending values, 1..9, in the column of 'type'
@@ -794,6 +985,69 @@ TEST_F(CudfRowGroupPruningTest, severalFilters) {
           .build(),
       rowType,
       {1});
+}
+
+// Random filters of the kinds the host decides, on files of random values with
+// nulls. The host decides each filter, never rules out a row group cuDF's
+// statistics pass keeps, and keeps the same row groups as that pass. The seeds
+// are fixed, and a failure names the seed, the filter's number and the filter.
+TEST_F(CudfRowGroupPruningTest, randomFilters) {
+  const auto rowType = ROW(
+      {{"c0", BIGINT()},
+       {"c1", DOUBLE()},
+       {"c2", VARCHAR()},
+       {"c3", DECIMAL(12, 2)}});
+  constexpr int kNumRowGroups = 8;
+  constexpr int kNumFilters = 200;
+  for (const uint32_t seed : {1, 2, 3}) {
+    std::mt19937 rng(seed);
+    std::vector<RowVectorPtr> vectors;
+    for (int group = 0; group < kNumRowGroups; ++group) {
+      vectors.push_back(makeRowVector(
+          rowType->names(),
+          {randomColumn<int64_t>(rng, [](int64_t value) { return value; }),
+           randomColumn<double>(
+               rng, [](int64_t value) { return static_cast<double>(value); }),
+           randomColumn<std::string>(rng, letter),
+           randomColumn<int64_t>(
+               rng,
+               [](int64_t value) { return 100 * value; },
+               DECIMAL(12, 2))}));
+    }
+    const auto files = readFooters(write(vectors));
+    const auto rowGroups = allRowGroups(files);
+    ASSERT_EQ(rowGroups.front().size(), kNumRowGroups);
+
+    int numPruning{0};
+    for (int i = 0; i < kNumFilters; ++i) {
+      const auto column = static_cast<uint32_t>(draw(rng, rowType->size()));
+      auto filter = randomFilter(rng, rowType->childAt(column));
+      SCOPED_TRACE(
+          fmt::format(
+              "seed {}, filter {}: {} {}",
+              seed,
+              i,
+              rowType->nameOf(column),
+              folly::toJson(filter->serialize())));
+      const auto columnFilters =
+          filters(rowType->nameOf(column), std::move(filter));
+      const auto result = prune(files, columnFilters, rowType);
+      const auto hostKept = keptRowGroups(rowGroups, result).front();
+      const auto cudfKept = cudfKeptRowGroups(files, columnFilters, rowType);
+      EXPECT_THAT(cudfKept, testing::IsSubsetOf(hostKept));
+      // Every kind drawn is one the host decides.
+      EXPECT_TRUE(result.complete);
+      if (result.complete) {
+        EXPECT_EQ(hostKept, cudfKept);
+      }
+      if (!hostKept.empty() && hostKept.size() < kNumRowGroups) {
+        ++numPruning;
+      }
+    }
+    // The comparison says little unless many filters rule out some row groups
+    // but not all.
+    EXPECT_GT(numPruning, kNumFilters / 4);
+  }
 }
 
 // Columns the statistics say nothing about keep their row groups: a column the
