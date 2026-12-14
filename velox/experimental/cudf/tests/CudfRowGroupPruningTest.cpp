@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/connectors/hive/CudfRowGroupPruning.h"
+#include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
 
@@ -23,6 +24,7 @@
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
+#include <cudf/utilities/default_stream.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -94,11 +96,13 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
     return kept;
   }
 
-  // Row groups cuDF's statistics pass keeps for the same filters. 'rowType'
-  // lists the file's columns in file order; 'decimalTypes' gives the storage
-  // type of decimals the file does not store at their Velox width.
-  static cudf::size_type cudfKeptRowGroups(
-      const std::string& path,
+  // Row groups of the single file of 'files' that cuDF's statistics pass
+  // keeps for the same filters, through the call CudfSplitReader makes on its
+  // reader unless the host decides. 'rowType' lists the file's columns in
+  // file order; 'decimalTypes' gives the storage type of decimals the file
+  // does not store at their Velox width.
+  static Indices cudfKeptRowGroups(
+      Footers files,
       const common::SubfieldFilters& filters,
       const RowTypePtr& rowType,
       const SubfieldFilterDecimalTypes* decimalTypes = nullptr) {
@@ -106,37 +110,39 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
     std::vector<std::unique_ptr<cudf::scalar>> scalars;
     const auto& expr = createAstFromSubfieldFilters(
         filters, tree, scalars, rowType, {.decimalTypes = decimalTypes});
-    auto options =
-        cudf::io::parquet_reader_options::builder(cudf::io::source_info(path))
-            .build();
+    auto options = cudf::io::parquet_reader_options::builder().build();
     options.set_filter(expr);
-    const auto result = cudf::io::read_parquet(options);
-    return result.metadata.num_row_groups_after_stats_filter.value_or(
-        result.metadata.num_input_row_groups);
+    CudfParquetReader reader(std::move(files), options);
+    const auto rowGroups = reader.all_row_groups(options);
+    auto kept = reader.filter_row_groups_with_stats(
+        rowGroups, options, cudf::get_default_stream());
+    VELOX_CHECK_EQ(kept.size(), 1);
+    return std::move(kept.front());
   }
 
   // Checks that the host keeps exactly 'expected' of the file's row groups
-  // and decides every filter, and that cuDF's statistics pass keeps as many.
+  // and decides every filter, and that cuDF's statistics pass keeps the same
+  // row groups.
   void expectPruned(
       const std::string& path,
       const common::SubfieldFilters& filters,
       const RowTypePtr& rowType,
       const Indices& expected,
       const SubfieldFilterDecimalTypes* decimalTypes = nullptr) {
-    const auto files = readFooters(path);
+    auto files = readFooters(path);
     const auto result = prune(files, filters, rowType);
     const auto kept = keptRowGroups(allRowGroups(files), result);
     ASSERT_EQ(kept.size(), 1);
     EXPECT_EQ(kept.front(), expected);
     EXPECT_TRUE(result.complete);
     EXPECT_EQ(
-        cudfKeptRowGroups(path, filters, rowType, decimalTypes),
-        static_cast<cudf::size_type>(expected.size()));
+        cudfKeptRowGroups(std::move(files), filters, rowType, decimalTypes),
+        expected);
   }
 
   // Checks that the host keeps exactly 'expected' of the file's row groups
-  // and decides every filter, for footers the test patched, which no file
-  // holds for cuDF to read.
+  // and decides every filter, for footers the test patched. Those are not
+  // compared with cuDF's statistics pass.
   static void expectDecided(
       const Footers& files,
       const common::SubfieldFilters& filters,
