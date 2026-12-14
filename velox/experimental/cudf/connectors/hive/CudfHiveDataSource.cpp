@@ -725,6 +725,12 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
       subfieldFilterAst_);
   // The host statistics test takes the subfield filters the pushed-down AST
   // was built from, prepared for the first split that is going to be opened.
+  // Only Hive splits get it. CudfIcebergDataSource::createCudfSplitReader()
+  // replaces this function and leaves its splits to cuDF's statistics pass:
+  // the test finds a filtered column in the file by its table name, while an
+  // Iceberg column is identified by its field id
+  // (velox-foundation/velox#20173). Code the two data sources share must not
+  // set it.
   if (!subfieldFilters_.empty() && !remainingFilterRejectsAllRows_ &&
       cudfHiveConfig_->hostRowGroupPruningSession(
           connectorQueryCtx_->sessionProperties())) {

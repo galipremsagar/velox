@@ -2611,9 +2611,23 @@ TEST_F(CudfIcebergReadTest, subfieldFilterWithPositionalDeletes) {
 
   auto expected = makeRowVector({makeFlatVector<int64_t>({40})});
 
-  AssertQueryBuilder(plan)
-      .splits(makeIcebergSplits(dataFile->getPath(), {deleteFile}))
-      .assertResults({expected});
+  const auto task =
+      AssertQueryBuilder(plan)
+          .splits(makeIcebergSplits(dataFile->getPath(), {deleteFile}))
+          .assertResults({expected});
+
+  // Iceberg splits are not given the host row-group test
+  // (velox-foundation/velox#20173), which is on by default and decides this
+  // filter on a Hive scan: cuDF's statistics pass tests the row group.
+  const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  ASSERT_TRUE(stats.hasCustomStat(
+      cudf_velox::connector::hive::CudfHiveDataSource::
+          kCudfStatsTestedStrides));
+  EXPECT_EQ(
+      stats.customSum(
+          cudf_velox::connector::hive::CudfHiveDataSource::
+              kCudfStatsTestedStrides),
+      1);
 }
 
 TEST_F(CudfIcebergReadTest, singleBaseFileSinglePositionalDeleteFile) {
