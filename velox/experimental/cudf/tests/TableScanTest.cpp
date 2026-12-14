@@ -1050,7 +1050,10 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
 
   // The filter keeps the values 2,001 to 4,000, the third and the fourth row
   // group: the last of the first split and the first of the second. It rules
-  // out the row group the third split starts on.
+  // out the row group the third split starts on. A row group the host test
+  // is not given is read, so a host rule that misses the row group on a
+  // split's first byte shows only where the filter rules that row group out,
+  // as a row group read instead of skipped.
   constexpr int64_t kLower = 2 * kRowsPerGroup + 1;
   constexpr int64_t kUpper = 4 * kRowsPerGroup;
   const auto plan = tableScanNode(
@@ -1068,9 +1071,12 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
     int64_t numKept;
     std::string duckDbFilter;
   };
+  const auto between = [](int64_t lower, int64_t upper) {
+    return fmt::format("c0 BETWEEN {} AND {}", lower, upper);
+  };
   const std::vector<SplitCase> splitCases{
-      {3, 1, "c0 BETWEEN 2001 AND 3000"},
-      {2, 1, "c0 BETWEEN 3001 AND 4000"},
+      {3, 1, between(kLower, 3 * kRowsPerGroup)},
+      {2, 1, between(3 * kRowsPerGroup + 1, kUpper)},
       {1, 0, "false"},
   };
   for (const bool hostPruning : {true, false}) {
@@ -1092,10 +1098,7 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
         hostPruningQuery(
             plan, {makeSplit(0), makeSplit(1), makeSplit(2)}, hostPruning)
             .assertResults(
-                fmt::format(
-                    "SELECT c0 FROM tmp WHERE c0 BETWEEN {} AND {}",
-                    kLower,
-                    kUpper));
+                "SELECT c0 FROM tmp WHERE " + between(kLower, kUpper));
     expectStrides(task, 4, 2, hostPruning ? 0 : 6);
   }
 }
