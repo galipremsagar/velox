@@ -714,7 +714,7 @@ TEST_F(UcxOutputQueueManagerTest, mockProducersWaitOverCapacity) {
     joined.wait();
     queueManager_->removeTask(taskId);
   }
-  drained.wait();
+  drained.get();
   EXPECT_EQ(fetchedChunks, numDrivers * numChunks);
   queueManager_->removeTask(taskId);
 }

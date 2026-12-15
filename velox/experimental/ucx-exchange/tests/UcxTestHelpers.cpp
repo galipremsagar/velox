@@ -28,6 +28,20 @@ using namespace facebook::velox::exec;
 using namespace facebook::velox::core;
 
 namespace facebook::velox::ucx_exchange {
+namespace {
+
+std::unordered_map<std::string, std::string> outputBufferConfig(
+    std::optional<uint64_t> maxOutputBufferBytes) {
+  std::unordered_map<std::string, std::string> configSettings;
+  if (maxOutputBufferBytes.has_value()) {
+    configSettings.emplace(
+        velox::core::QueryConfig::kMaxOutputBufferSize,
+        std::to_string(*maxOutputBufferBytes));
+  }
+  return configSettings;
+}
+
+} // namespace
 
 std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
@@ -59,12 +73,7 @@ std::shared_ptr<Task> createSourceTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings;
-  if (maxOutputBufferBytes.has_value()) {
-    configSettings.emplace(
-        velox::core::QueryConfig::kMaxOutputBufferSize,
-        std::to_string(*maxOutputBufferBytes));
-  }
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
 
   auto queryCtx = core::QueryCtx::create(
       executor.get(), core::QueryConfig(std::move(configSettings)));
@@ -141,12 +150,7 @@ std::shared_ptr<Task> createPartitionedOutputTask(
       std::make_shared<folly::CPUThreadPoolExecutor>(
           std::thread::hardware_concurrency()));
 
-  std::unordered_map<std::string, std::string> configSettings;
-  if (maxOutputBufferBytes.has_value()) {
-    configSettings.emplace(
-        velox::core::QueryConfig::kMaxOutputBufferSize,
-        std::to_string(*maxOutputBufferBytes));
-  }
+  auto configSettings = outputBufferConfig(maxOutputBufferBytes);
   configSettings.insert(extraConfig.begin(), extraConfig.end());
 
   auto queryCtx = core::QueryCtx::create(
