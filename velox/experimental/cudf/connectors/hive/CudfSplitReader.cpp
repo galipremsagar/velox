@@ -775,9 +775,6 @@ void CudfSplitReader::setupReaderOptions() {
               cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(
                   sessionProperties))
           .timestamp_type(nativeTimestampType_.value_or(sessionTimestampType_))
-          // cuDF currently only folds ASCII letters, unlike the CPU reader's
-          // UTF-8 folding, so non-ASCII names (rare case) that differ in case
-          // do not match.
           .case_sensitive_names(not caseInsensitiveColumnNames_)
           .build();
 
@@ -946,8 +943,8 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
 
   // Filter row groups using column chunk statistics. The host decision made
   // while preparing the split drops the row groups it ruled out, and cuDF's
-  // pass is skipped when the host decided every filter or dropped every row
-  // group of the split. The host derives the split's row groups itself, so
+  // pass is skipped when the host decided every filter on the remaining row
+  // groups or dropped them all. The host derives the split's row groups, so
   // only what it ruled out is dropped: a row group the cuDF reader gives the
   // split that the host did not test is read. cuDF's pass takes the split's
   // row groups, as without the host test, not those the host left: it tells
@@ -960,9 +957,9 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses(
     const auto dropHostPruned = [&](RowGroupIndicesBySplit& indices) {
       const auto& pruned = hostPruning_->prunedRowGroupIndices;
       VELOX_CHECK_EQ(pruned.size(), indices.size());
-      for (size_t src = 0; src < indices.size(); ++src) {
-        std::erase_if(indices[src], [&](auto rowGroup) {
-          return std::ranges::binary_search(pruned[src], rowGroup);
+      for (size_t fileIdx = 0; fileIdx < indices.size(); ++fileIdx) {
+        std::erase_if(indices[fileIdx], [&](auto rowGroup) {
+          return std::ranges::binary_search(pruned[fileIdx], rowGroup);
         });
       }
     };

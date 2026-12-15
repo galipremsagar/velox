@@ -55,9 +55,9 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
 
   static std::vector<Indices> allRowGroups(const Footers& files) {
     std::vector<Indices> indices(files.size());
-    for (size_t src = 0; src < files.size(); ++src) {
-      indices[src].resize(files[src].row_groups.size());
-      std::iota(indices[src].begin(), indices[src].end(), 0);
+    for (size_t fileIdx = 0; fileIdx < files.size(); ++fileIdx) {
+      indices[fileIdx].resize(files[fileIdx].row_groups.size());
+      std::iota(indices[fileIdx].begin(), indices[fileIdx].end(), 0);
     }
     return indices;
   }
@@ -92,10 +92,13 @@ class CudfRowGroupPruningTest : public exec::test::CudfHiveConnectorTestBase {
     const auto& pruned = result.prunedRowGroupIndices;
     VELOX_CHECK_EQ(pruned.size(), rowGroupIndices.size());
     std::vector<Indices> kept(rowGroupIndices.size());
-    for (size_t src = 0; src < rowGroupIndices.size(); ++src) {
-      EXPECT_TRUE(std::ranges::includes(rowGroupIndices[src], pruned[src]));
+    for (size_t fileIdx = 0; fileIdx < rowGroupIndices.size(); ++fileIdx) {
+      EXPECT_THAT(
+          pruned[fileIdx], testing::IsSubsetOf(rowGroupIndices[fileIdx]));
       std::ranges::set_difference(
-          rowGroupIndices[src], pruned[src], std::back_inserter(kept[src]));
+          rowGroupIndices[fileIdx],
+          pruned[fileIdx],
+          std::back_inserter(kept[fileIdx]));
     }
     return kept;
   }
@@ -783,21 +786,22 @@ TEST_F(CudfRowGroupPruningTest, booleanValues) {
       {0, 1});
 }
 
-// Decimals stored as INT64 (short) and FIXED_LEN_BYTE_ARRAY (long) by cuDF's
-// writer, including an IN list over long decimals.
+// Decimals stored as INT64 (short) and FIXED_LEN_BYTE_ARRAY (long).
 TEST_F(CudfRowGroupPruningTest, decimalFilters) {
   const auto rowType =
       ROW({"c_short", "c_long"}, {DECIMAL(12, 2), DECIMAL(20, 2)});
+  // The long decimals in the three groups have identical low 64 bits.
+  constexpr int128_t kOffset = int128_t{1} << 64;
   std::vector<RowVectorPtr> vectors;
   for (int group = 0; group < 3; ++group) {
     const int64_t base = 3 * group + 1;
+    const int128_t offset = (group - 1) * kOffset;
     vectors.push_back(makeRowVector(
         rowType->names(),
         {makeFlatVector<int64_t>(
              {100 * base, 100 * (base + 1), 100 * (base + 2)}, DECIMAL(12, 2)),
          makeFlatVector<int128_t>(
-             {100 * base, 100 * (base + 1), 100 * (base + 2)},
-             DECIMAL(20, 2))}));
+             {offset + 400, offset + 500, offset + 600}, DECIMAL(20, 2))}));
   }
   const auto path = write(vectors);
   expectPruned(path, filters("c_short", bigintRange(400, 600)), rowType, {1});
@@ -806,29 +810,46 @@ TEST_F(CudfRowGroupPruningTest, decimalFilters) {
       filters("c_short", common::createBigintValues({200, 800}, false)),
       rowType,
       {0, 2});
-  expectPruned(
-      path,
-      filters(
-          "c_long",
-          std::make_unique<common::HugeintRange>(
-              int128_t{400}, int128_t{600}, false)),
-      rowType,
-      {1});
-  expectPruned(
-      path,
-      filters(
-          "c_long",
-          std::make_unique<common::HugeintRange>(
-              int128_t{-100}, int128_t{50}, false)),
-      rowType,
-      {});
-  expectPruned(
-      path,
-      filters(
-          "c_long",
-          common::createHugeintValues({int128_t{200}, int128_t{800}}, false)),
-      rowType,
-      {0, 2});
+
+  // cuDF writes 16-byte bounds. Velox uses 9 bytes for precision 20, so
+  // decoding the negative bounds in the first group requires sign extension.
+  auto compact = TempFilePath::create();
+  writeCompactDecimalParquet(compact, vectors);
+  const auto files = readFooters(compact->getPath());
+  const auto& chunk = files.front().row_groups.front().columns[1].meta_data;
+  ASSERT_TRUE(chunk.statistics.min_value.has_value());
+  ASSERT_EQ(chunk.statistics.min_value->size(), 9);
+  for (const auto& decimalPath : {path, compact->getPath()}) {
+    SCOPED_TRACE(decimalPath);
+    expectPruned(
+        decimalPath,
+        filters(
+            "c_long", std::make_unique<common::HugeintRange>(400, 600, false)),
+        rowType,
+        {1});
+    expectPruned(
+        decimalPath,
+        filters(
+            "c_long",
+            std::make_unique<common::HugeintRange>(
+                -kOffset + 400, -kOffset + 600, false)),
+        rowType,
+        {0});
+    expectPruned(
+        decimalPath,
+        filters(
+            "c_long", std::make_unique<common::HugeintRange>(-100, 50, false)),
+        rowType,
+        {});
+    expectPruned(
+        decimalPath,
+        filters(
+            "c_long",
+            common::createHugeintValues(
+                {-kOffset + 500, kOffset + 500}, false)),
+        rowType,
+        {0, 2});
+  }
 }
 
 // Short decimals stored as INT32 by Velox's Parquet writer, including
@@ -985,6 +1006,45 @@ TEST_F(CudfRowGroupPruningTest, severalFilters) {
           .build(),
       rowType,
       {1});
+}
+
+// A one-sided bound needs cuDF's statistics pass only if the row group
+// survives the other filters, regardless of the order of the filters.
+TEST_F(CudfRowGroupPruningTest, undecidedFilterOnPrunedRowGroup) {
+  const auto low = makeFlatVector<int64_t>({1, 2, 3});
+  const auto high = makeFlatVector<int64_t>({4, 5, 6});
+  auto files = readFooters(write(
+      {makeRowVector({"c0", "c1"}, {low, low}),
+       makeRowVector({"c0", "c1"}, {high, high})}));
+  const auto rowGroups = allRowGroups(files);
+  const auto c0 = bigintRange(1, 6);
+  const auto c1 = bigintRange(4, 6);
+  HostRowGroupPruningFilters prepared;
+  prepared.columns = {
+      {"c0", BIGINT(), c0.get(), std::nullopt},
+      {"c1", BIGINT(), c1.get(), std::nullopt}};
+  const auto dropMax = [&](size_t rowGroupIdx) {
+    auto& stats =
+        files.front().row_groups[rowGroupIdx].columns[0].meta_data.statistics;
+    stats.max_value.reset();
+    stats.max.reset();
+  };
+  const auto checkBothOrders = [&](bool expectedComplete) {
+    for (int i = 0; i < 2; ++i) {
+      SCOPED_TRACE(prepared.columns.front().name);
+      const auto result =
+          pruneRowGroupsWithStatistics(files, rowGroups, prepared, false);
+      EXPECT_EQ(result.prunedRowGroupIndices, (std::vector<Indices>{{0}}));
+      EXPECT_EQ(result.complete, expectedComplete);
+      std::swap(prepared.columns[0], prepared.columns[1]);
+    }
+  };
+
+  // c1 rules out group 0, but keeps group 1.
+  dropMax(0);
+  checkBothOrders(/*expectedComplete=*/true);
+  dropMax(1);
+  checkBothOrders(/*expectedComplete=*/false);
 }
 
 // Random filters of the kinds the host decides, on files of random values with

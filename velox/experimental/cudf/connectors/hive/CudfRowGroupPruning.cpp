@@ -843,19 +843,20 @@ HostRowGroupPruning pruneRowGroupsWithStatistics(
     return result;
   }
 
-  for (size_t src = 0; src < files.size(); ++src) {
-    const auto& file = files[src];
+  for (size_t fileIdx = 0; fileIdx < files.size(); ++fileIdx) {
+    const auto& file = files[fileIdx];
     VELOX_CHECK(!file.schema.empty(), "Parquet footer schema is empty");
     const auto fileColumns =
         findFileColumns(file, columnFilters, caseInsensitiveColumnNames);
 
-    auto& pruned = result.prunedRowGroupIndices[src];
-    for (const auto rowGroupIdx : rowGroupIndices[src]) {
+    auto& pruned = result.prunedRowGroupIndices[fileIdx];
+    for (const auto rowGroupIdx : rowGroupIndices[fileIdx]) {
       VELOX_CHECK_GE(rowGroupIdx, 0);
       VELOX_CHECK_LT(static_cast<size_t>(rowGroupIdx), file.row_groups.size());
       const auto& rowGroup = file.row_groups[rowGroupIdx];
       // An empty row group holds no row to pass.
       bool keep = rowGroup.num_rows > 0;
+      bool undecided = false;
       for (size_t i = 0; i < columnFilters.size() && keep; ++i) {
         const auto& fileColumn = fileColumns[i];
         // A column the file lacks has no statistics to test; neither path
@@ -879,13 +880,15 @@ HostRowGroupPruning pruneRowGroupsWithStatistics(
             chunk,
             rowGroup.num_rows);
         if (!decision.has_value()) {
-          result.complete = false;
+          undecided = true;
           continue;
         }
         keep = *decision;
       }
       if (!keep) {
         pruned.push_back(rowGroupIdx);
+      } else if (undecided) {
+        result.complete = false;
       }
     }
   }

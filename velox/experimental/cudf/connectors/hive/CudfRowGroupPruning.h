@@ -36,7 +36,7 @@ struct HostRowGroupPruning {
   /// groups, which keeps a row group the test was not given.
   std::vector<std::vector<cudf::size_type>> prunedRowGroupIndices;
 
-  /// Whether the statistics decided every filter on every row group given.
+  /// Whether the host decided every filter on every retained row group.
   /// When false, a filter was left undecided, so cuDF's statistics pass has to
   /// run if a row group is left.
   bool complete{true};
