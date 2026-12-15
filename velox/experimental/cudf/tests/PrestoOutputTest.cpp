@@ -949,15 +949,16 @@ TEST_F(PrestoOutputTest, smallInputsFillPages) {
       std::set<std::string>{"CudfPrestoOutput"});
   const auto& pages = run.destinations[0];
   assertEqualVectors(concat(inputs), concat(pages.pages));
-  // The first page should be full. The rest of the inputs still batch
-  // together, with at most two short pages across the two waves.
   ASSERT_FALSE(pages.pageBytes.empty());
   EXPECT_GE(pages.pageBytes.front().size(), kPageBytes);
+  // A full page holds 2,048 rows. With 1,200 rows per input, each batch
+  // ends in a partial page: the initial two inputs, a wave of 32 pages,
+  // and the remaining inputs.
   int32_t numShortPages = 0;
   for (const auto& bytes : pages.pageBytes) {
-    numShortPages += bytes.size() < kPageBytes / 2;
+    numShortPages += bytes.size() < kPageBytes;
   }
-  EXPECT_LE(numShortPages, 2);
+  EXPECT_EQ(numShortPages, 3);
 }
 
 TEST_F(PrestoOutputTest, checksummedPages) {
