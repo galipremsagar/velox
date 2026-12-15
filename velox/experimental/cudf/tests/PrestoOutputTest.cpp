@@ -1611,7 +1611,8 @@ TEST_F(PrestoOutputTest, cpuOutputs) {
        2},
       {"compactRow",
        [](PlanBuilder& builder) -> PlanBuilder& {
-         return builder.partitionedOutput({}, 1, {}, "CompactRow");
+         return builder.partitionedOutput(
+             {}, 1, {}, core::ShuffleOptions{.serdeKind = "CompactRow"});
        },
        {}},
       {"compressed",
