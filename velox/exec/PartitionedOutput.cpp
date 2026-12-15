@@ -434,11 +434,7 @@ RowVectorPtr PartitionedOutput::getOutput() {
   VELOX_CHECK_NOT_NULL(
       bufferManager, "DefaultOutputBufferManager was already destructed");
 
-  // Limit serialized pages to 1MB.
-  static const uint64_t kMaxPageSize = 1 << 20;
-  const uint64_t maxPageSize = std::max<uint64_t>(
-      kMinDestinationSize,
-      std::min<uint64_t>(kMaxPageSize, maxBufferedBytes_ / numDestinations_));
+  const auto pageSize = maxPageSize(maxBufferedBytes_ / numDestinations_);
 
   bool workLeft;
   do {
@@ -446,7 +442,7 @@ RowVectorPtr PartitionedOutput::getOutput() {
     for (auto& destination : destinations_) {
       bool atEnd = false;
       blockingReason_ = destination->advance(
-          maxPageSize,
+          pageSize,
           rowSize_,
           output_,
           outputCompactRow_.get(),

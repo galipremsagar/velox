@@ -24,6 +24,7 @@
 
 #include "velox/common/compression/Compression.h"
 #include "velox/common/time/Timer.h"
+#include "velox/exec/PartitionedOutput.h"
 #include "velox/exec/SerializedPage.h"
 #include "velox/exec/Task.h"
 #include "velox/serializers/PrestoSerializer.h"
@@ -66,8 +67,10 @@ constexpr int64_t kFirstPageRows = 10'000;
 // A wave of pages is laid out on the device at once and copied to the host in
 // batches. Both are a number of pages, bounded in bytes.
 constexpr int64_t kPagesPerWave = 32;
-constexpr int64_t kMaxWaveBytes = int64_t{256} << 20;
 constexpr int64_t kPagesPerHostBatch = 8;
+// Dropped input columns stay on the device until the batch is serialized.
+// Bound their memory even if the output columns do not fill a wave.
+constexpr int64_t kMaxPendingInputBytes = int64_t{256} << 20;
 constexpr size_t kPinnedAlignment = rmm::CUDA_ALLOCATION_ALIGNMENT;
 
 /// Size in bytes of a value of 'type' in its Presto block, 0 for the
@@ -101,14 +104,6 @@ std::optional<int32_t> flatWidth(const TypePtr& type) {
     default:
       return std::nullopt;
   }
-}
-
-int64_t pageBytesFor(const core::QueryConfig& config) {
-  const auto pageBytes = config.get<int64_t>(
-      CudfConfig::kCudfPrestoOutputPageBytes,
-      CudfConfig::getInstance().prestoOutputPageBytes);
-  CudfPrestoOutput::checkPageBytes(pageBytes);
-  return pageBytes;
 }
 
 // Returns a page to the operator's pool once the IOBuf is released, which
@@ -244,16 +239,14 @@ CudfPrestoOutput::CudfPrestoOutput(
               planNode->inputType(),
               planNode->outputType(),
               planNode->outputType())),
-      pageBytes_(pageBytesFor(ctx->queryConfig())),
-      waveBytes_(std::min(kMaxWaveBytes, kPagesPerWave * pageBytes_)),
-      // A page larger than a wave is still gathered whole.
-      gatherBytes_(std::max(pageBytes_, waveBytes_)),
-      maxPendingInputBytes_(std::max(gatherBytes_, kMaxWaveBytes)),
+      pageBytes_(
+          exec::PartitionedOutput::maxPageSize(
+              ctx->queryConfig().maxPartitionedOutputBufferSize())),
+      waveBytes_(kPagesPerWave * pageBytes_),
       hostBatchBytes_(
-          std::min(
+          std::min<uint64_t>(
               kPagesPerHostBatch * pageBytes_,
-              static_cast<int64_t>(
-                  ctx->queryConfig().maxPartitionedOutputBufferSize()))),
+              ctx->queryConfig().maxPartitionedOutputBufferSize())),
       eagerFlush_(
           eagerFlush || ctx->queryConfig().partitionedOutputEagerFlush()),
       listener_(
@@ -279,20 +272,6 @@ bool CudfPrestoOutput::isEnabled(const core::QueryConfig& config) {
   return config.get<bool>(
       CudfConfig::kCudfPrestoOutputEnabled,
       CudfConfig::getInstance().prestoOutputEnabled);
-}
-
-// static
-void CudfPrestoOutput::checkPageBytes(int64_t pageBytes) {
-  VELOX_USER_CHECK_GT(
-      pageBytes,
-      0,
-      "{} must be positive",
-      CudfConfig::kCudfPrestoOutputPageBytes);
-  VELOX_USER_CHECK_LE(
-      pageBytes,
-      kMaxPageBytes,
-      "{} must fit a Presto page",
-      CudfConfig::kCudfPrestoOutputPageBytes);
 }
 
 // static
@@ -568,9 +547,8 @@ void CudfPrestoOutput::startSerializer() {
     VELOX_CHECK_LE(
         size,
         std::numeric_limits<int32_t>::max(),
-        "A Presto page of {} rows exceeds the int32 size limit; lower {}",
-        rows,
-        CudfConfig::kCudfPrestoOutputPageBytes);
+        "A Presto page of {} rows exceeds the int32 size limit",
+        rows);
     serializer->pageSizes[p] = size;
   }
 
@@ -949,8 +927,8 @@ void CudfPrestoOutput::drain() {
         (pendingBytes_ >= pageBytes_ || pendingRows_ >= kFirstPageRows);
     if (!pendingInputs_.empty() &&
         (noMoreInput_ || eagerFlush_ || firstPageReady ||
-         pendingBytes_ >= gatherBytes_ || pendingRows_ >= kMaxPageRows ||
-         pendingInputBytes_ >= maxPendingInputBytes_)) {
+         pendingBytes_ >= waveBytes_ || pendingRows_ >= kMaxPageRows ||
+         pendingInputBytes_ >= kMaxPendingInputBytes)) {
       NanosecondTimer timer(&layoutNanos_);
       startSerializer();
       continue;

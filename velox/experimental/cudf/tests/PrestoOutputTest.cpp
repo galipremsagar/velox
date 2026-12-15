@@ -839,7 +839,7 @@ TEST_F(PrestoOutputTest, multiplePages) {
   auto run = assertSameRowsAsCpuPath(
       plan,
       outputId,
-      {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
+      {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
         std::to_string(kPageBytes)}});
   const auto& pages = run.destinations[0];
   ASSERT_GT(pages.pages.size(), 40);
@@ -900,7 +900,7 @@ TEST_F(PrestoOutputTest, firstPageBeforeEndOfInput) {
             .planNode();
     auto run = execute(
         plan,
-        {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
+        {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
           std::to_string(pageBytes)},
          {core::QueryConfig::kMaxOutputBufferSize, "1"}},
         /*numDestinations=*/1,
@@ -941,7 +941,7 @@ TEST_F(PrestoOutputTest, smallInputsFillPages) {
                   .capturePlanNodeId(outputId)
                   .planNode();
   auto config = kPerBatchGpuInput;
-  config[cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes] =
+  config[core::QueryConfig::kMaxPartitionedOutputBufferSize] =
       std::to_string(kPageBytes);
   auto run = execute(plan, config);
   EXPECT_EQ(
@@ -998,7 +998,7 @@ TEST_F(PrestoOutputTest, checksummedPages) {
   // Several pages, each with its own checksum.
   run = execute(
       plan,
-      {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
+      {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
         std::to_string(64 << 10)}});
   ASSERT_GT(run.pages().size(), 1);
   for (size_t p = 0; p < run.pages().size(); ++p) {
@@ -1065,14 +1065,15 @@ TEST_F(PrestoOutputTest, droppedColumnsDoNotFillPages) {
   // Input is gathered until the columns of the output fill pages. A column
   // the output layout drops, here 128 times the bytes of the one it keeps,
   // counts for nothing: the pages are full of the kept column.
-  constexpr int64_t kPageBytes = 16 << 10;
-  constexpr vector_size_t kRowsPerInput = 250;
+  constexpr int64_t kPageBytes = 64 << 10;
+  // Eight inputs fill a page of the retained BIGINT column.
+  constexpr vector_size_t kRowsPerInput = 1'024;
   std::vector<RowVectorPtr> inputs;
   for (int32_t i = 0; i < 40; ++i) {
     inputs.push_back(makeRowVector(
         {"k", "pad"},
         {makeFlatVector<int64_t>(
-             kRowsPerInput, [i](auto row) { return i * 1'000LL + row; }),
+             kRowsPerInput, [i](auto row) { return i * kRowsPerInput + row; }),
          makeFlatVector<StringView>(kRowsPerInput, [&](auto row) {
            stringBuffer_ = std::string(1'024, 'a' + row % 26);
            return StringView(stringBuffer_);
@@ -1086,16 +1087,16 @@ TEST_F(PrestoOutputTest, droppedColumnsDoNotFillPages) {
                   .capturePlanNodeId(outputId)
                   .planNode();
   auto config = kPerBatchGpuInput;
-  config[cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes] =
+  config[core::QueryConfig::kMaxPartitionedOutputBufferSize] =
       std::to_string(kPageBytes);
   auto run = execute(plan, config);
   EXPECT_EQ(
       operatorTypes(*run.task, outputId),
       std::set<std::string>{"CudfPrestoOutput"});
   const auto& pages = run.destinations[0];
-  ASSERT_GE(pages.pages.size(), 4);
-  for (size_t p = 0; p + 1 < pages.pages.size(); ++p) {
-    EXPECT_GT(pages.pageBytes[p].size(), kPageBytes / 2) << "page " << p;
+  ASSERT_EQ(pages.pages.size(), 5);
+  for (const auto& page : pages.pages) {
+    EXPECT_EQ(page->size(), 8 * kRowsPerInput);
   }
   std::vector<VectorPtr> keys;
   for (const auto& input : inputs) {
@@ -1109,9 +1110,12 @@ TEST_F(PrestoOutputTest, droppedColumnsDoNotFillPages) {
 }
 
 TEST_F(PrestoOutputTest, singleRowPages) {
-  // A page holds at least one row: with a one-byte page every row is its own
-  // page, the rows of empty strings included, and every page is its own wave.
-  auto input = makeFlatRows(257, 24, true);
+  // Even a row larger than a whole wave must fit in a page by itself.
+  constexpr int64_t kPageBytes = 64 << 10;
+  auto input = makeRowVector({makeFlatVector<StringView>(3, [&](auto row) {
+    stringBuffer_.assign(32 * kPageBytes + 1, 'a' + row);
+    return StringView(stringBuffer_);
+  })});
   core::PlanNodeId outputId;
   PlanBuilder builder;
   builder.values({input});
@@ -1122,8 +1126,9 @@ TEST_F(PrestoOutputTest, singleRowPages) {
   auto run = assertSameRowsAsCpuPath(
       plan,
       outputId,
-      {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes, "1"}});
-  ASSERT_EQ(run.pages().size(), 257);
+      {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
+        std::to_string(kPageBytes)}});
+  ASSERT_EQ(run.pages().size(), input->size());
   for (const auto& page : run.pages()) {
     EXPECT_EQ(page->size(), 1);
   }
@@ -1378,9 +1383,8 @@ TEST_F(PrestoOutputTest, consumerBackpressure) {
   // pages are memory of the operator's pool, as the pages of
   // exec::PartitionedOutput are, so the query's memory limit covers them. At
   // most, the pool holds the output buffer plus the page that crossed its
-  // limit, one host batch, which max_page_partitioning_buffer_size caps below
-  // 8 pages here, and the pages of a fetch that are acknowledged but not
-  // freed yet.
+  // limit, one host batch (one page here), and the pages of a fetch that
+  // are acknowledged but not freed yet.
   constexpr int64_t kPageBytes = 64 << 10;
   constexpr int64_t kOutputBufferBytes = 256 << 10;
   maxBytesPerFetch_ = kPageBytes;
@@ -1395,11 +1399,9 @@ TEST_F(PrestoOutputTest, consumerBackpressure) {
                   .planNode();
   auto run = execute(
       plan,
-      {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
+      {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
         std::to_string(kPageBytes)},
        {core::QueryConfig::kMaxOutputBufferSize,
-        std::to_string(kOutputBufferBytes)},
-       {core::QueryConfig::kMaxPartitionedOutputBufferSize,
         std::to_string(kOutputBufferBytes)}},
       /*numDestinations=*/1,
       /*numDrivers=*/1,
@@ -1414,8 +1416,8 @@ TEST_F(PrestoOutputTest, consumerBackpressure) {
   EXPECT_GE(nodeStats.peakMemoryBytes, kOutputBufferBytes);
   EXPECT_LE(
       nodeStats.peakMemoryBytes,
-      kOutputBufferBytes + kMaxPage + kOutputBufferBytes +
-          static_cast<int64_t>(maxBytesPerFetch_) + kMaxPage);
+      kOutputBufferBytes + 3 * kMaxPage +
+          static_cast<int64_t>(maxBytesPerFetch_));
 }
 
 TEST_F(PrestoOutputTest, queryMemoryLimitCoversPages) {
@@ -1459,10 +1461,10 @@ TEST_F(PrestoOutputTest, pinnedMemoryStagesCopies) {
   auto restore =
       folly::makeGuard([&] { cudf::set_pinned_memory_resource(previous); });
 
-  constexpr int64_t kPageBytes = 64 << 10;
+  constexpr int64_t kPageBytes = 1 << 20;
   constexpr int64_t kStagingBytes = 2 * (kPageBytes + 2'048);
   auto input = makeRowVector(
-      {makeFlatVector<int64_t>(200'000, folly::identity, nullEvery(7))});
+      {makeFlatVector<int64_t>(2'200'000, folly::identity, nullEvery(7))});
   core::PlanNodeId outputId;
   PlanBuilder builder;
   builder.values({input});
@@ -1472,9 +1474,7 @@ TEST_F(PrestoOutputTest, pinnedMemoryStagesCopies) {
                   .planNode();
   auto run = execute(
       plan,
-      {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
-        std::to_string(kPageBytes)},
-       {core::QueryConfig::kMaxPartitionedOutputBufferSize,
+      {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
         std::to_string(kStagingBytes)}});
   EXPECT_EQ(
       operatorTypes(*run.task, outputId),
@@ -1511,7 +1511,7 @@ TEST_F(PrestoOutputTest, deviceMemoryWhileBlocked) {
   const auto bytesBefore = cudf_velox::cudfAllocatedBytes();
   auto task = makeTask(
       plan,
-      {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
+      {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
         std::to_string(kPageBytes)},
        {core::QueryConfig::kMaxOutputBufferSize, std::to_string(256 << 10)}});
   task->start(1);
@@ -1556,7 +1556,7 @@ TEST_F(PrestoOutputTest, abortWhileBlocked) {
                   .planNode();
   auto task = makeTask(
       plan,
-      {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
+      {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
         std::to_string(64 << 10)},
        {core::QueryConfig::kMaxOutputBufferSize,
         std::to_string(kOutputBufferBytes)}});
@@ -1821,31 +1821,36 @@ TEST_F(PrestoOutputTest, decimalsFromParquetScan) {
   assertEqualVectors(input, concat(run.pages()));
 }
 
-TEST_F(PrestoOutputTest, pageBytesLimits) {
-  // The query config and the startup configuration share one check: a page
-  // size above half of the int32 page size is rejected before a page is
-  // built, and the startup value stays as it was.
-  const auto tooLarge =
-      std::to_string(cudf_velox::CudfPrestoOutput::kMaxPageBytes + 1);
-  auto input = makeFlatRows(100, 17, false);
+TEST_F(PrestoOutputTest, pageSizeFollowsPartitionedOutputBuffer) {
+  // With fixed-width, non-null rows, a full page holds exactly the target
+  // number of payload bytes plus its headers.
+  auto input =
+      makeRowVector({makeFlatVector<int64_t>(200'000, folly::identity)});
+  core::PlanNodeId outputId;
   PlanBuilder builder;
   builder.values({input});
-  auto plan = passThrough(builder).partitionedOutput({}, 1).planNode();
-  auto task = makeTask(
-      plan, {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes, tooLarge}});
-  // The operator is built as the task starts, which fails the task there.
-  VELOX_ASSERT_USER_THROW(task->start(1), "must fit a Presto page");
-  EXPECT_EQ(task->state(), TaskState::kFailed);
-
-  const auto saved =
-      cudf_velox::CudfConfig::getInstance().prestoOutputPageBytes;
-  std::unordered_map<std::string, std::string> startupConfig{
-      {cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes, tooLarge}};
-  VELOX_ASSERT_USER_THROW(
-      cudf_velox::CudfConfig::getInstance().initialize(
-          std::move(startupConfig)),
-      "must fit a Presto page");
-  EXPECT_EQ(cudf_velox::CudfConfig::getInstance().prestoOutputPageBytes, saved);
+  auto plan = passThrough(builder)
+                  .partitionedOutput({}, 1)
+                  .capturePlanNodeId(outputId)
+                  .planNode();
+  struct TestCase {
+    uint64_t bufferBytes;
+    uint64_t pageBytes;
+  };
+  for (const auto& [bufferBytes, pageBytes] : {
+           TestCase{1, 60 << 10},
+           TestCase{128 << 10, 128 << 10},
+           TestCase{32 << 20, 1 << 20},
+       }) {
+    SCOPED_TRACE(bufferBytes);
+    auto run = assertSameRowsAsCpuPath(
+        plan,
+        outputId,
+        {{core::QueryConfig::kMaxPartitionedOutputBufferSize,
+          std::to_string(bufferBytes)}});
+    ASSERT_GT(run.pages().size(), 1);
+    EXPECT_EQ(run.pages().front()->size(), pageBytes / sizeof(int64_t));
+  }
 }
 
 } // namespace

@@ -19,7 +19,6 @@
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
-#include "velox/experimental/cudf/exec/CudfPrestoOutput.h"
 #include "velox/experimental/cudf/exec/GpuCapabilities.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
@@ -640,12 +639,6 @@ void CudfConfig::initialize(
   }
   if (config.find(kCudfPrestoOutputEnabled) != config.end()) {
     prestoOutputEnabled = folly::to<bool>(config[kCudfPrestoOutputEnabled]);
-  }
-  if (config.find(kCudfPrestoOutputPageBytes) != config.end()) {
-    const auto pageBytes =
-        folly::to<int64_t>(config[kCudfPrestoOutputPageBytes]);
-    CudfPrestoOutput::checkPageBytes(pageBytes);
-    prestoOutputPageBytes = pageBytes;
   }
   if (config.find(kCudfLogFallback) != config.end()) {
     logFallback = folly::to<bool>(config[kCudfLogFallback]);

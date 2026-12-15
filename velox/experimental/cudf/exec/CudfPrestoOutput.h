@@ -27,7 +27,6 @@
 #include <rmm/resource_ref.hpp>
 
 #include <deque>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -53,6 +52,7 @@ namespace facebook::velox::cudf_velox {
 /// checksum when the buffer manager has the Presto output stream listener, as
 /// the pages of exec::PartitionedOutput do.
 ///
+/// The page size target is the same as for a single CPU destination.
 /// The first batch is serialized once the output columns reach one page or
 /// 10,000 rows. Subsequent batches gather up to a wave of pages or
 /// kMaxPageRows rows. Eager flush serializes every input as it arrives.
@@ -74,11 +74,6 @@ class CudfPrestoOutput : public CudfOperatorBase {
   /// without columns, which bytes do not bound.
   static constexpr int64_t kMaxPageRows = 1 << 20;
 
-  /// The largest cudf.presto_output_page_bytes: a page exceeds the setting by
-  /// one row and must stay within the int32 size of a Presto page.
-  static constexpr int64_t kMaxPageBytes =
-      std::numeric_limits<int32_t>::max() / 2;
-
   CudfPrestoOutput(
       int32_t operatorId,
       exec::DriverCtx* ctx,
@@ -98,11 +93,6 @@ class CudfPrestoOutput : public CudfOperatorBase {
 
   /// Whether cudf.presto_output_enabled allows the operator under 'config'.
   static bool isEnabled(const core::QueryConfig& config);
-
-  /// Throws a user error unless 'pageBytes' is a valid
-  /// cudf.presto_output_page_bytes: positive and at most kMaxPageBytes. The
-  /// startup configuration and the operator share it.
-  static void checkPageBytes(int64_t pageBytes);
 
   /// Always true: the driver checks isBlocked() before adding input, so the
   /// blocked state never accumulates input.
@@ -205,16 +195,8 @@ class CudfPrestoOutput : public CudfOperatorBase {
   // output has every column of the input in the order of the input.
   const std::vector<column_index_t> outputChannels_;
   const int64_t pageBytes_;
-  // Device bytes laid out per wave: a bounded number of pages.
+  // After the first page, gather and lay out a wave of pages at a time.
   const int64_t waveBytes_;
-  // After the first page, gather a wave of output columns to amortize
-  // the fixed cost of synchronizing with the device during layout.
-  const int64_t gatherBytes_;
-  // Device bytes of gathered inputs, the columns the output drops included,
-  // at which the inputs are serialized although the columns of the output
-  // fill less than 'gatherBytes_': the dropped columns stay on the device as
-  // long as their input is gathered.
-  const int64_t maxPendingInputBytes_;
   // Bytes copied to the host between two stream synchronizations, which the
   // operator holds besides the pages in the output buffer: at most
   // kPagesPerHostBatch pages, and no more than

@@ -69,8 +69,6 @@ struct CudfConfig {
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
   static constexpr const char* kCudfPrestoOutputEnabled{
       "cudf.presto_output_enabled"};
-  static constexpr const char* kCudfPrestoOutputPageBytes{
-      "cudf.presto_output_page_bytes"};
 
   /// Singleton CudfConfig instance.
   /// Clients must set the configs below before invoking registerCudf().
@@ -134,13 +132,6 @@ struct CudfConfig {
   // TODO: Enable by default once the Presto integration tests pass with it on
   // GPU workers.
   bool prestoOutputEnabled{false};
-
-  /// Serialized bytes per Presto page built on the GPU, the page cap of
-  /// PartitionedOutput by default; a page exceeds it by less than one row
-  /// plus its headers. Unless flushing eagerly, CudfPrestoOutput first
-  /// gathers one page or 10,000 rows, then batches up to 32 pages at a time.
-  /// Also a query config key.
-  int64_t prestoOutputPageBytes{int64_t{1} << 20};
 
   /// Memory resource for cuDF.
   /// Possible values are (cuda, pool, async, arena, managed, managed_pool).

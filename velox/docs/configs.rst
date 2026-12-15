@@ -173,9 +173,7 @@ Generic Configuration
    * - max_page_partitioning_buffer_size
      - integer
      - 32MB
-     - The maximum size in bytes for the task's buffered output when output is partitioned using hash of partitioning keys. See PartitionedOutputNode::Kind::kPartitioned.
-       The producer Drivers are blocked when the buffered size exceeds this.
-       The Drivers are resumed when the buffered size goes below OutputBufferManager::kContinuePct (90)% of this.
+     - Buffer budget per PartitionedOutput operator. The page size target is the budget divided by the number of destinations, bounded between 60 KiB and 1 MiB.
    * - partitioned_output_eager_flush
      - bool
      - false
@@ -1757,11 +1755,8 @@ Note: These configurations are experimental and subject to change.
    * - cudf.presto_output_enabled
      - bool
      - false
-     - If true, a task output with one destination buffer (a single, broadcast or arbitrary output without partition keys) that uses the Presto serde without compression is serialized into Presto pages on the GPU by CudfPrestoOutput. Otherwise the GPU batches are converted to Velox vectors and serialized by PartitionedOutput on the CPU, as they are when the output buffer manager has an output stream listener other than the Presto one. The pages carry a checksum when the output buffer manager has the Presto output stream listener, as the pages of PartitionedOutput do, and are allocated from the memory pool of the operator. Also a query config key.
-   * - cudf.presto_output_page_bytes
-     - integer
-     - 1048576
-     - Serialized bytes per Presto page built on the GPU. The default matches the page cap of PartitionedOutput. A page exceeds it by less than one row plus its headers and holds at most 1048576 rows. Unless flushing eagerly, CudfPrestoOutput first gathers one page or 10000 rows, then batches up to 32 pages at a time. Also a query config key.
+     - Serialize uncompressed, single-destination Presto output on the GPU when the input is on the GPU and all output columns have flat Presto encodings.
+       A non-Presto output stream listener keeps serialization on the CPU. Both paths use max_page_partitioning_buffer_size to set the page size target. Also a query config key.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------

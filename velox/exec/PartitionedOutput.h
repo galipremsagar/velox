@@ -16,6 +16,7 @@
 #pragma once
 
 #include <folly/Random.h>
+#include <algorithm>
 #include "velox/exec/DefaultOutputBufferManager.h"
 #include "velox/exec/Operator.h"
 #include "velox/row/CompactRow.h"
@@ -171,6 +172,13 @@ class PartitionedOutput : public Operator {
   /// Minimum flush size for non-final flush. 60KB + overhead fits a
   /// network MTU of 64K.
   static constexpr uint64_t kMinDestinationSize = 60 * 1024;
+
+  /// Page target shared by CPU and GPU output for a destination's share of
+  /// max_page_partitioning_buffer_size.
+  static constexpr uint64_t maxPageSize(uint64_t bytesPerDestination) {
+    return std::clamp<uint64_t>(
+        bytesPerDestination, kMinDestinationSize, 1 << 20);
+  }
 
   PartitionedOutput(
       int32_t operatorId,
