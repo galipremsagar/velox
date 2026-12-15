@@ -454,16 +454,14 @@ namespace {
 std::string varyingBytes(size_t size) {
   std::string bytes(size, '\0');
   for (size_t i = 0; i < size; ++i) {
-    bytes[i] = 'a' + i % 26;
+    bytes[i] = static_cast<char>('a' + i % 26);
   }
   return bytes;
 }
 } // namespace
 
-// The AWS SDK writes an error response into the same buffer as object data. A
-// 503 whose body is longer than the requested range used to fail that stream
-// and surface as a non-retryable INTERNAL_FAILURE ("Failed to flush response
-// stream"); the SDK now sees the 503 and retries it.
+// An oversized 503 response must reach the SDK's error parser intact even
+// when the requested range fits only the XML declaration.
 TEST_F(S3FileSystemTest, retriesThrottledGetObject) {
   const auto object = varyingBytes(1'000);
   test::FakeS3Server server(object);
@@ -487,22 +485,54 @@ TEST_F(S3FileSystemTest, retriesThrottledGetObject) {
       readFile->pread(10, sizeof(buffer), buffer), object.substr(10, 100));
   EXPECT_EQ(server.gets(), 4);
 
-  // A range as long as the XML declaration that opens the error body: the
-  // SDK's parser must see none of a cut-off body.
+  // A range as short as the XML declaration that opens the error body.
   EXPECT_EQ(readFile->pread(500, 38, buffer), object.substr(500, 38));
   EXPECT_EQ(server.gets(), 6);
 
-  // Once the attempts run out, the error is the 503 itself.
+  // The SDK must parse SlowDown and the message of the last attempt, not
+  // just the HTTP status or the XML left over from the previous attempt.
   server.onGet([](const test::FakeS3Server::GetRequest& get) {
-    return test::FakeS3Server::slowDown(get.length() + 64);
+    return test::FakeS3Server::slowDown(
+        get.length() + 64, fmt::format("Slow down on request {}", get.number));
   });
+  // Adaptive retry uses the SlowDown code to adjust the send rate. Its
+  // attempt count includes the initial request.
   S3FileSystem s3fsOneRetry(
       "",
-      server.s3Config({{"s3.retry-mode", "legacy"}, {"s3.max-attempts", "1"}}));
+      server.s3Config(
+          {{"s3.retry-mode", "adaptive"}, {"s3.max-attempts", "2"}}));
   auto throttledFile = s3fsOneRetry.openFileForRead("s3://bucket/object.txt");
-  VELOX_ASSERT_THROW(
-      throttledFile->pread(10, sizeof(buffer), buffer), "HTTP Status Code:503");
+  const std::string before(buffer, sizeof(buffer));
+  try {
+    throttledFile->pread(10, sizeof(buffer), buffer);
+    FAIL() << "Expected the throttled read to fail";
+  } catch (const VeloxException& e) {
+    EXPECT_NE(e.message().find("due to: 'Slow down'"), std::string::npos)
+        << e.message();
+    EXPECT_NE(e.message().find("HTTP Status Code:503"), std::string::npos)
+        << e.message();
+    EXPECT_NE(
+        e.message().find("Message:'Slow down on request 8'"), std::string::npos)
+        << e.message();
+  }
+  EXPECT_EQ(std::string_view(buffer, sizeof(buffer)), before);
   EXPECT_EQ(server.gets(), 8);
+}
+
+TEST_F(S3FileSystemTest, preservesNonRetryableGetObjectError) {
+  test::FakeS3Server server("data");
+  server.onGet([](const test::FakeS3Server::GetRequest&) {
+    return test::FakeS3Server::Response{
+        403,
+        "Forbidden",
+        "<Error><Code>AccessDenied</Code><Message>Read forbidden</Message></Error>",
+        {}};
+  });
+  server.start();
+  S3FileSystem s3fs("", server.s3Config());
+  auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
+  VELOX_ASSERT_THROW(readFile->pread(0, 1), "Message:'Read forbidden'");
+  EXPECT_EQ(server.gets(), 1);
 }
 
 // A successful GET must return exactly the requested range. A server that
@@ -518,16 +548,18 @@ TEST_F(S3FileSystemTest, readFailsWhenBodyDoesNotMatchRange) {
 
   S3FileSystem s3fs("", server.s3Config());
   auto readFile = s3fs.openFileForRead("s3://bucket/object.txt");
-  char buffer[100];
+  // The fixed-size stream rejects an overrun without writing past the range.
+  constexpr size_t kLength = 100;
+  std::string buffer(object.size(), '#');
   VELOX_ASSERT_THROW(
-      readFile->pread(10, sizeof(buffer), buffer),
-      "returned 1000 bytes for the 100 bytes requested at offset 10");
+      readFile->pread(10, kLength, buffer.data()), "Failed to get S3 object");
+  EXPECT_EQ(buffer.substr(kLength), std::string(object.size() - kLength, '#'));
 
   server.onGet([&](const test::FakeS3Server::GetRequest& get) {
     return server.rangeOf({get.number, get.begin, get.begin + 9});
   });
   VELOX_ASSERT_THROW(
-      readFile->pread(10, sizeof(buffer), buffer),
+      readFile->pread(10, kLength, buffer.data()),
       "returned 10 bytes for the 100 bytes requested at offset 10");
 }
 

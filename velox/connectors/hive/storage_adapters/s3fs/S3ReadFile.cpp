@@ -21,8 +21,11 @@
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Util.h"
 
 #include <memory>
+#include <optional>
 
 #include <aws/core/Aws.h>
+#include <aws/core/http/HttpResponse.h>
+#include <aws/core/utils/memory/stl/AWSStringStream.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/GetObjectRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
@@ -34,10 +37,9 @@ namespace {
 // By default, the AWS SDK reads object data into an auto-growing StringStream.
 // To avoid copies, read directly into a pre-allocated buffer instead.
 // See https://github.com/aws/aws-sdk-cpp/issues/64 for an alternative but
-// functionally similar recipe. The SDK calls the factory once per attempt, so
-// a retry starts over at the beginning of the buffer.
-Aws::IOStreamFactory AwsWriteableStreamFactory(char* data, size_t nbytes) {
-  return [=]() { return Aws::New<ResponseBufferStream>("", data, nbytes); };
+// functionally similar recipe.
+Aws::IOStreamFactory AwsWriteableStreamFactory(void* data, int64_t nbytes) {
+  return [=]() { return Aws::New<StringViewStream>("", data, nbytes); };
 }
 
 } // namespace
@@ -164,17 +166,29 @@ class S3ReadFile ::Impl {
   // The assumption here is that "position" has space for at least "length"
   // bytes.
   void preadInternal(uint64_t offset, uint64_t length, char* position) const {
-    // Read the desired range of bytes.
+    // Outlives the synchronous GetObject call and its response stream.
+    std::optional<Aws::StringStream> errorBody;
     Aws::S3::Model::GetObjectRequest request;
-    Aws::S3::Model::GetObjectResult result;
 
     request.SetBucket(awsString(bucket_));
     request.SetKey(awsString(key_));
     std::stringstream ss;
     ss << "bytes=" << offset << "-" << offset + length - 1;
     request.SetRange(awsString(ss.str()));
+    // Each attempt starts with a fresh stream over the caller's buffer.
     request.SetResponseStreamFactory(
         AwsWriteableStreamFactory(position, length));
+    // The SDK receives the status before it writes the body. Keep error XML
+    // out of the fixed-size range buffer so the SDK can parse the full error
+    // on each attempt. Adaptive retry uses the SlowDown code to throttle.
+    request.SetHeadersReceivedEventHandler(
+        [&errorBody](
+            const Aws::Http::HttpRequest*, Aws::Http::HttpResponse* response) {
+          if (response->GetResponseCode() >=
+              Aws::Http::HttpResponseCode::BAD_REQUEST) {
+            response->GetResponseBody().rdbuf(errorBody.emplace().rdbuf());
+          }
+        });
     RECORD_METRIC_VALUE(kMetricS3ActiveConnections);
     RECORD_METRIC_VALUE(kMetricS3GetObjectCalls);
     auto outcome = client_->GetObject(request);
@@ -184,17 +198,17 @@ class S3ReadFile ::Impl {
     RECORD_METRIC_VALUE(kMetricS3GetObjectRetries, outcome.GetRetryCount());
     RECORD_METRIC_VALUE(kMetricS3ActiveConnections, -1);
     VELOX_CHECK_AWS_OUTCOME(outcome, "Failed to get S3 object", bucket_, key_);
-    // The body of the attempt that succeeded must have filled the buffer
-    // exactly; a server that ignores the range sends more.
-    const auto& body = dynamic_cast<const ResponseBufferStream&>(
-        outcome.GetResult().GetBody());
+    // StringViewStream rejects writes past the end. Check for a short body
+    // using the bytes actually written, even without a Content-Length header.
+    const auto bytesRead =
+        static_cast<std::streamoff>(outcome.GetResult().GetBody().tellp());
     VELOX_CHECK_EQ(
-        body.bytesReceived(),
-        length,
+        bytesRead,
+        static_cast<std::streamoff>(length),
         "S3 object s3://{}/{} returned {} bytes for the {} bytes requested at offset {}",
         bucket_,
         key_,
-        body.bytesReceived(),
+        bytesRead,
         length,
         offset);
   }

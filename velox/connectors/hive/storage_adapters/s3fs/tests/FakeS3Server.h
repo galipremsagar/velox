@@ -59,7 +59,7 @@ class FakeS3Server {
   };
 
   struct Response {
-    int status;
+    int status{0};
     std::string reason;
     std::string body;
     std::vector<std::pair<std::string, std::string>> headers;
@@ -70,6 +70,11 @@ class FakeS3Server {
   /// Serves 'object'; GETs get the requested range unless onGet() set a
   /// handler.
   explicit FakeS3Server(std::string object) : object_(std::move(object)) {}
+
+  FakeS3Server(const FakeS3Server&) = delete;
+  FakeS3Server& operator=(const FakeS3Server&) = delete;
+  FakeS3Server(FakeS3Server&&) = delete;
+  FakeS3Server& operator=(FakeS3Server&&) = delete;
 
   ~FakeS3Server() {
     stop();
@@ -96,14 +101,16 @@ class FakeS3Server {
   }
 
   /// A 503 with an S3 SlowDown XML body of at least 'minBodyBytes'.
-  static Response slowDown(size_t minBodyBytes) {
-    static constexpr std::string_view kHead =
+  static Response slowDown(
+      size_t minBodyBytes,
+      std::string_view message = "Please reduce your request rate.") {
+    std::string body = fmt::format(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code>"
-        "<Message>Please reduce your request rate.</Message><HostId>";
+        "<Message>{}</Message><HostId>",
+        message);
     static constexpr std::string_view kTail = "</HostId></Error>";
-    std::string body(kHead);
-    if (minBodyBytes > kHead.size() + kTail.size()) {
-      body.append(minBodyBytes - kHead.size() - kTail.size(), 'x');
+    if (minBodyBytes > body.size() + kTail.size()) {
+      body.append(minBodyBytes - body.size() - kTail.size(), 'x');
     }
     body.append(kTail);
     return {503, "Service Unavailable", std::move(body), {}};
