@@ -434,8 +434,8 @@ void CudfPrestoOutput::startSerializer() {
   for (size_t i = 0; i < nullableStrings.size(); ++i) {
     if (hasNonEmptyNulls[i]) {
       const auto index = nullableStrings[i];
-      serializer->columns[index].owned =
-          cudf::purge_nonempty_nulls(view.column(index), stream, mr);
+      serializer->columns[index].owned = cudf::purge_nonempty_nulls(
+          view.column(index), stream, withTempMr(mr));
     }
   }
 

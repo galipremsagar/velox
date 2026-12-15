@@ -188,7 +188,7 @@ __global__ void pageStatsKernel(
       static_cast<cudf::size_type>(column.firstBit + bounds[boundary + 1]);
   // The indices stay unsigned, as the kernel indices they derive from.
   const auto numRows = static_cast<uint32_t>(end - begin);
-  const auto numWords = cudf::util::div_rounding_up_safe(numRows, 32u);
+  const auto numWords = cudf::detail::div_rounding_up_safe(numRows, 32u);
   int32_t numNulls = 0;
   for (auto w = blockIdx.x * blockDim.x + threadIdx.x; w < numWords;
        w += gridDim.x * blockDim.x) {
@@ -528,7 +528,7 @@ std::vector<PageStats> device::prestoPageStats(
   for (size_t i = 1; i < bounds.size(); ++i) {
     maxWords = std::max(
         maxWords,
-        cudf::util::div_rounding_up_safe<int64_t>(
+        cudf::detail::div_rounding_up_safe<int64_t>(
             bounds[i] - bounds[i - 1], 32));
   }
   const auto gridX = gridXFor(maxWords);
