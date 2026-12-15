@@ -676,12 +676,20 @@ VectorizedFileStats::deserializeVectorizedStatistic(
 
 struct SchemaInfo {
   std::vector<uint32_t> flatmapNodeIds;
+  std::vector<uint32_t> hybridFlatMapNodeIds;
   std::vector<uint32_t> slidingWindowMapNodeIds;
   std::vector<uint32_t> arrayWithOffsetsNodeIds;
 
   bool isFlatmapNode(uint32_t nodeId) const {
     return std::find(flatmapNodeIds.begin(), flatmapNodeIds.end(), nodeId) !=
         flatmapNodeIds.end();
+  }
+
+  bool isHybridFlatMapNode(uint32_t nodeId) const {
+    return std::find(
+               hybridFlatMapNodeIds.begin(),
+               hybridFlatMapNodeIds.end(),
+               nodeId) != hybridFlatMapNodeIds.end();
   }
 
   bool isSlidingWindowMapNode(uint32_t nodeId) const {
@@ -741,6 +749,12 @@ void populateSchemaInfo(
             nimbleType->asArrayWithOffsets().elements(),
             nodeId,
             schemaInfo);
+      } else if (nimbleType->isSlidingWindowArray()) {
+        populateSchemaInfo(
+            schema->childAt(0),
+            nimbleType->asSlidingWindowArray().elements(),
+            nodeId,
+            schemaInfo);
       } else {
         populateSchemaInfo(
             schema->childAt(0),
@@ -754,6 +768,8 @@ void populateSchemaInfo(
     case velox::TypeKind::MAP: {
       if (nimbleType->isFlatMap()) {
         schemaInfo.flatmapNodeIds.push_back(currentNodeId);
+      } else if (nimbleType->isHybridFlatMap()) {
+        schemaInfo.hybridFlatMapNodeIds.push_back(currentNodeId);
       } else if (nimbleType->isSlidingWindowMap()) {
         schemaInfo.slidingWindowMapNodeIds.push_back(currentNodeId);
         const auto& slidingWindowMap = nimbleType->asSlidingWindowMap();
@@ -1149,6 +1165,7 @@ std::optional<T> detail::LazyFileStatsReader::valueAt(
   const auto numNonNulls = view->read(
       std::span<const uint32_t>{&index, 1},
       /*setNull=*/[](uint32_t /*outputIndex*/) {},
+      /*addStringBuffer=*/nullptr,
       &value);
   if (numNonNulls == 0) {
     return std::nullopt;

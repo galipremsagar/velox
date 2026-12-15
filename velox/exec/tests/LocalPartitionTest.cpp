@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/exec/LocalPartition.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/OperatorType.h"
@@ -67,9 +68,15 @@ class LocalPartitionTest : public HiveConnectorTestBase {
       const std::shared_ptr<exec::Task>& task,
       int expected) {
     // Make sure there is only one reference to Task left, i.e. no Driver is
-    // blocked forever. Wait for a bit if that's not immediately the case.
-    if (task.use_count() > expected) {
-      std::this_thread::sleep_for(std::chrono::seconds(1));
+    // blocked forever. Each Driver holds the Task until it is destroyed, which
+    // can take more than a second after cancellation on a loaded machine, so
+    // wait up to 10 seconds.
+    constexpr uint64_t kWaitIntervalUs{1'000};
+    constexpr uint64_t kMaxWaitUs{10'000'000};
+    for (uint64_t waitUs = 0;
+         task.use_count() > expected && waitUs < kMaxWaitUs;
+         waitUs += kWaitIntervalUs) {
+      std::this_thread::sleep_for(std::chrono::microseconds(kWaitIntervalUs));
     }
     ASSERT_EQ(expected, task.use_count());
   }
@@ -486,6 +493,19 @@ TEST_F(LocalPartitionTest, maxBufferSizeGather) {
           .assertResults({Variant(2'100LL), Variant(-71), Variant(228)});
 
   verifyExchangeSourceOperatorStats(task, 2100, 21, 1);
+}
+
+// A local exchange buffer holds at least 1 byte, and a producer blocked on a
+// full 1-byte buffer resumes once the buffer is empty.
+TEST_F(LocalPartitionTest, tinyBuffer) {
+  VELOX_ASSERT_THROW(
+      LocalExchangeMemoryManager(0),
+      "Local exchange buffer size must be positive");
+
+  LocalExchangeMemoryManager memoryManager(1);
+  ContinueFuture future;
+  ASSERT_TRUE(memoryManager.increaseMemoryUsage(&future, 100));
+  ASSERT_EQ(memoryManager.decreaseMemoryUsage(100).size(), 1);
 }
 
 TEST_F(LocalPartitionTest, maxBufferSizePartition) {

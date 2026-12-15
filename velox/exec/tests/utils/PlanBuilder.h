@@ -110,6 +110,11 @@ class PlanBuilder {
   explicit PlanBuilder(memory::MemoryPool* pool = nullptr)
       : PlanBuilder(std::make_shared<core::PlanNodeIdGenerator>(), pool) {}
 
+  /// How the plan's shuffles move data.  A plan uses one transport for all of
+  /// them.  Exchanges take the transport and serde; outputs take the
+  /// transport options too.
+  using ShuffleOptions = core::ShuffleOptions;
+
   /// Constructor that allows an initial plane node to be specified for testing
   /// this is useful when testing additional connectors that do not rely on the
   /// table scan node supported below.
@@ -124,8 +129,8 @@ class PlanBuilder {
   virtual ~PlanBuilder() = default;
 
   /// Returns an empty PlanBuilder that shares this builder's
-  /// PlanNodeIdGenerator, memory pool and parse options, to build another
-  /// input of the same plan, e.g. a join's build side.
+  /// PlanNodeIdGenerator, memory pool, parse options and shuffle options, to
+  /// build another input of the same plan, e.g. a join's build side.
   PlanBuilder newPlan() const;
 
   static constexpr const std::string_view kHiveDefaultConnectorId{"test-hive"};
@@ -793,13 +798,20 @@ class PlanBuilder {
   /// splits.
   ///
   /// @param outputType The type of the data coming in and out of the exchange.
-  /// @param serdeKind The kind of seralized data format.
-  /// @param transportKind The transport the data is received over; see
-  /// core::TransportKind.
+  /// @param shuffleOptions The serde and transport of the exchange.  Defaults
+  /// to the builder's.
   PlanBuilder& exchange(
       const RowTypePtr& outputType,
-      std::string serdeKind,
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+  // TODO: Remove once Prestissimo migrates.
+  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
+  PlanBuilder& exchange(const RowTypePtr& outputType, std::string serdeKind) {
+    return exchange(
+        outputType, ShuffleOptions{.serdeKind = std::move(serdeKind)});
+  }
+#endif
 
   /// Add a MergeExchangeNode using specified ORDER BY clauses.
   ///
@@ -809,11 +821,25 @@ class PlanBuilder {
   ///
   /// By default, uses ASC NULLS LAST sort order, e.g. column "a" above will use
   /// ASC NULLS LAST and column "b" will use DESC NULLS LAST.
+  ///
+  /// @param shuffleOptions The serde and transport of the exchange.  Defaults
+  /// to the builder's.
   PlanBuilder& mergeExchange(
       const RowTypePtr& outputType,
       const std::vector<std::string>& keys,
-      std::string serdeKind,
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+  // TODO: Remove once Prestissimo migrates.
+  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
+  PlanBuilder& mergeExchange(
+      const RowTypePtr& outputType,
+      const std::vector<std::string>& keys,
+      std::string serdeKind) {
+    return mergeExchange(
+        outputType, keys, ShuffleOptions{.serdeKind = std::move(serdeKind)});
+  }
+#endif
 
   /// Add a ProjectNode using specified SQL expressions.
   ///
@@ -1041,6 +1067,10 @@ class PlanBuilder {
   /// partialAggregation(). Can be called also if there is a local exchange
   /// after partial or intermediate aggregation.
   PlanBuilder& finalAggregation();
+
+  /// Adds a final aggregation that merges the partial rows of 'observe', as
+  /// its onObserved callback receives them, into the aggregates' final values.
+  PlanBuilder& finalAggregation(const core::ObserveNode& observe);
 
   /// Add final aggregation plan node using specified grouping keys, aggregate
   /// expressions and their types.
@@ -1317,14 +1347,24 @@ class PlanBuilder {
       core::ConvergenceConfig convergenceConfig,
       std::optional<std::string> outputStateEntry = std::nullopt);
 
-  /// Add a StateSourceNode as the source node, reading the named vector state
-  /// entry of the enclosing fixed point.  `delta` selects an append entry's
-  /// latest delta (the in-loop frontier) over its full accumulation; immaterial
-  /// for a replace entry.  Must be the first node (no input).
+  /// Adds a StateSourceNode as the source node. It reads the columns
+  /// 'stateColumns' names of vector state entry 'stateName' of the enclosing
+  /// fixed point, as the columns of 'outputType'.  'delta' selects an append
+  /// entry's latest delta (the in-loop frontier) over its full accumulation;
+  /// immaterial for a replace entry.  Must be the first node (no input).
+  PlanBuilder& stateSource(
+      const std::string& stateName,
+      std::vector<std::string> stateColumns,
+      const RowTypePtr& outputType,
+      bool delta);
+
+  /// Same as above, reading the state columns 'outputType' names.
   PlanBuilder& stateSource(
       const std::string& stateName,
       const RowTypePtr& outputType,
-      bool delta = true);
+      bool delta = true) {
+    return stateSource(stateName, outputType->names(), outputType, delta);
+  }
 
   /// Add a StateHashJoinNode probing the named HashTable state entry of the
   /// enclosing fixed point with the current plan as the probe input.
@@ -1360,6 +1400,54 @@ class PlanBuilder {
       int32_t dispatchBatchSize = 0,
       std::string executionPhase = "INLINE");
 
+  /// A Python function pythonCall() can call: its pickled code, result type,
+  /// and whether it is deterministic.
+  struct PythonFunction {
+    std::string pickledFunction;
+    TypePtr resultType;
+    bool deterministic{false};
+  };
+
+  /// Sets the Python environment pythonCall() runs functions in.
+  ///
+  /// @param environmentUri See core::PythonCallNode.
+  /// @param pythonVersion See core::PythonCallNode.
+  PlanBuilder& setPythonEnvironment(
+      std::string environmentUri,
+      std::string pythonVersion);
+
+  /// Add a PythonCallNode that evaluates Python functions on the input and
+  /// appends their results to the input columns, in the environment
+  /// setPythonEnvironment() set, e.g.
+  ///
+  ///   setPythonEnvironment("file:///usr/bin/python3", "3.12")
+  ///       .pythonCall(
+  ///           {{"len", {pickledLen, BIGINT()}}, {"str", {pickledStr,
+  ///           VARCHAR()}}},
+  ///           {"len(c0) AS n", "try(len(str(c1))) AS m"});
+  ///
+  /// @param registry The functions the calls can name, by name. Only the
+  /// functions the calls use go into the node.
+  /// @param calls SQL calls of functions in 'registry', each optionally
+  /// wrapped in try(). An alias names a call's result column, which defaults
+  /// to p<i> for the i-th call, as in project(). Arguments are input columns,
+  /// constants, or calls of other functions in 'registry'.
+  PlanBuilder& pythonCall(
+      const folly::F14FastMap<std::string, PythonFunction>& registry,
+      const std::vector<std::string>& calls);
+
+  /// Same as above, but drops input columns that are no longer needed once
+  /// the calls are evaluated, such as columns only the calls read. For
+  /// pythonCall(..., {"len(c0) AS n"}, {"n", "c1"}), the output is n and c1,
+  /// without c0.
+  ///
+  /// @param outputColumns The columns to output, in order: the calls' result
+  /// columns and the input columns to keep.
+  PlanBuilder& pythonCall(
+      const folly::F14FastMap<std::string, PythonFunction>& registry,
+      const std::vector<std::string>& calls,
+      const std::vector<std::string>& outputColumns);
+
   /// Add a PartitionedOutputNode to hash-partition the input on the specified
   /// keys using exec::HashPartitionFunction.
   ///
@@ -1375,21 +1463,37 @@ class PlanBuilder {
   /// the input. Output columns may appear in different order from the input,
   /// some input columns may be missing in the output, some columns may be
   /// duplicated in the output.
+  /// @param shuffleOptions The serde and transport of the output.  Defaults
+  /// to the builder's.
   PlanBuilder& partitionedOutput(
       const std::vector<std::string>& keys,
       int numPartitions,
       bool replicateNullsAndAny,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Same as above, but assumes 'replicateNullsAndAny' is false.
   PlanBuilder& partitionedOutput(
       const std::vector<std::string>& keys,
       int numPartitions,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+  // TODO: Remove once Prestissimo migrates.
+  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
+  PlanBuilder& partitionedOutput(
+      const std::vector<std::string>& keys,
+      int numPartitions,
+      const std::vector<std::string>& outputLayout,
+      std::string serdeKind) {
+    return partitionedOutput(
+        keys,
+        numPartitions,
+        outputLayout,
+        ShuffleOptions{.serdeKind = std::move(serdeKind)});
+  }
+#endif
 
   /// Same as above, but allows to provide custom partition function.
   PlanBuilder& partitionedOutput(
@@ -1398,8 +1502,14 @@ class PlanBuilder {
       bool replicateNullsAndAny,
       core::PartitionFunctionSpecPtr partitionFunctionSpec,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
+
+  /// Adds a PartitionedOutputNode that sends all input to one consumer.
+  PlanBuilder& gather(
+      const std::vector<std::string>& outputLayout = {},
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt) {
+    return partitionedOutput({}, 1, outputLayout, std::move(shuffleOptions));
+  }
 
   /// Adds a PartitionedOutputNode to broadcast the input data.
   ///
@@ -1409,14 +1519,23 @@ class PlanBuilder {
   /// duplicated in the output.
   PlanBuilder& partitionedOutputBroadcast(
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Adds a PartitionedOutputNode to put data into arbitrary buffer.
   PlanBuilder& partitionedOutputArbitrary(
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+  // TODO: Remove once Prestissimo migrates.
+  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
+  PlanBuilder& partitionedOutputArbitrary(
+      const std::vector<std::string>& outputLayout,
+      std::string serdeKind) {
+    return partitionedOutputArbitrary(
+        outputLayout, ShuffleOptions{.serdeKind = std::move(serdeKind)});
+  }
+#endif
 
   /// Adds a LocalPartitionNode to hash-partition the input on the specified
   /// keys using exec::HashPartitionFunction. Number of partitions is determined
@@ -1496,6 +1615,22 @@ class PlanBuilder {
       const std::vector<std::string>& rightKeys,
       const core::PlanNodePtr& build,
       const std::string& filter,
+      const std::vector<std::string>& outputLayout,
+      core::JoinType joinType = core::JoinType::kInner,
+      bool nullAware = false,
+      bool nullAsValue = false);
+
+  /// Same as above, with the join keys and the filter given as one SQL
+  /// condition.
+  ///
+  /// @param condition Conjuncts joined by AND. Each conjunct that equates a
+  /// probe column with a build column, in either order, is a join key. The
+  /// others form the filter. Needs at least one join key. For example,
+  /// "t0 = u0 AND t1 = u1 AND t2 < u2" joins on (t0, t1) = (u0, u1) and
+  /// filters on t2 < u2.
+  PlanBuilder& hashJoin(
+      const std::string& condition,
+      const core::PlanNodePtr& build,
       const std::vector<std::string>& outputLayout,
       core::JoinType joinType = core::JoinType::kInner,
       bool nullAware = false,
@@ -1807,6 +1942,14 @@ class PlanBuilder {
       const std::vector<std::string>& sortingKeys,
       const std::vector<core::SortOrder>& sortingOrders);
 
+  /// Adds an ObserveNode that computes 'aggregates' over its input for the
+  /// task's onObserved callback, e.g. {"count(a)", "max(b)"}, and passes
+  /// 'outputColumns' through, by default all input columns. Aggregate inputs
+  /// must be input columns or constants, e.g. {"count(a) FILTER (WHERE m)"}.
+  PlanBuilder& observe(
+      const std::vector<std::string>& aggregates,
+      const std::vector<std::string>& outputColumns = {});
+
   /// Stores the latest plan node ID into the specified variable. Useful for
   /// capturing IDs of the leaf plan nodes (table scans, exchanges, etc.) to use
   /// when adding splits at runtime.
@@ -1867,6 +2010,14 @@ class PlanBuilder {
     return *this;
   }
 
+  /// Sets the options of the plan's shuffles.  Every PartitionedOutput,
+  /// Exchange and MergeExchange this builder or a newPlan() of it adds
+  /// afterwards follows them, unless the call passes its own.
+  PlanBuilder& setShuffleOptions(const ShuffleOptions& options) {
+    shuffleOptions_ = options;
+    return *this;
+  }
+
   /// In a DistributedPlanBuilder, introduces a shuffle boundary. The plan so
   /// far is shuffled and subsequent nodes consume the shuffle. Arguments are as
   /// in partitionedOutput().
@@ -1914,6 +2065,18 @@ class PlanBuilder {
   }
 
  private:
+  // Adds a HashJoinNode. 'filter' is typed against the probe columns followed
+  // by the build columns, or null.
+  PlanBuilder& addHashJoin(
+      const std::vector<std::string>& leftKeys,
+      const std::vector<std::string>& rightKeys,
+      const core::PlanNodePtr& build,
+      const core::TypedExprPtr& filter,
+      const std::vector<std::string>& outputLayout,
+      core::JoinType joinType,
+      bool nullAware,
+      bool nullAsValue);
+
   // Adds a TopNRowNumberNode with the given rank column and partial flag.
   PlanBuilder& addTopNRowNumber(
       std::string_view function,
@@ -1954,6 +2117,12 @@ class PlanBuilder {
       const RowTypePtr& inputType,
       const std::string& name);
 
+  std::vector<core::AggregationNode::Aggregate>
+  createIntermediateOrFinalAggregates(
+      core::AggregationNode::Step step,
+      const std::vector<core::AggregationNode::Aggregate>& partialAggregates,
+      size_t numGroupingKeys);
+
   core::PlanNodePtr createIntermediateOrFinalAggregation(
       core::AggregationNode::Step step,
       const core::AggregationNode* partialAggNode);
@@ -1988,6 +2157,10 @@ class PlanBuilder {
  protected:
   core::PlanNodePtr planNode_;
   parse::ParseOptions options_;
+  ShuffleOptions shuffleOptions_;
+  // The Python environment URI and version pythonCall() uses.
+  std::string pythonEnvironmentUri_;
+  std::string pythonVersion_;
   std::shared_ptr<TableScanBuilder> tableScanBuilder_;
   std::shared_ptr<IndexLookupJoinBuilder> indexLookupJoinBuilder_;
   std::shared_ptr<TableWriterBuilder> tableWriterBuilder_;

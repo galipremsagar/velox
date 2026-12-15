@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -68,16 +69,22 @@ class ConstantEncodingBase
     if (!statistics.isConstant()) {
       return std::nullopt;
     }
-    NIMBLE_CHECK_LE(rowCount, std::numeric_limits<uint32_t>::max());
-    const uint64_t outerEncodingSize = Encoding::serializePrefixSize(
-        static_cast<uint32_t>(rowCount), options.useVarintRowCount);
     if constexpr (isStringType<physicalType>()) {
       const uint64_t valueSize = statistics.max().size() + sizeof(uint32_t);
-      return outerEncodingSize + valueSize;
+      return estimatePrefixSize(rowCount, options) + valueSize;
     } else {
-      const uint64_t valueSize = sizeof(physicalType);
-      return outerEncodingSize + valueSize;
+      return estimateSize(rowCount, options);
     }
+  }
+
+  /// Estimates Constant size for 'rowCount' rows of one fixed-width value,
+  /// without statistics. Container encodings use it to price a child they have
+  /// not materialized.
+  static uint64_t estimateSize(
+      size_t rowCount,
+      const Encoding::Options& options) {
+    static_assert(!isStringType<physicalType>());
+    return estimatePrefixSize(rowCount, options) + sizeof(physicalType);
   }
 
   void reset() final {}
@@ -297,6 +304,10 @@ class ConstantEncodingBase
   }
 
  protected:
+  bool rebindImpl(
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory) final;
+
   static bool isConstant(
       std::span<const physicalType> values,
       const Statistics<physicalType>& statistics) {
@@ -306,6 +317,17 @@ class ConstantEncodingBase
   }
 
   physicalType value_;
+
+ private:
+  // Returns the size of the encoding prefix for 'rowCount' rows. The prefix
+  // stores the row count as a varint with Options::useVarintRowCount.
+  static uint64_t estimatePrefixSize(
+      size_t rowCount,
+      const Encoding::Options& options) {
+    NIMBLE_CHECK_LE(rowCount, std::numeric_limits<uint32_t>::max());
+    return Encoding::serializePrefixSize(
+        static_cast<uint32_t>(rowCount), options.useVarintRowCount);
+  }
 };
 
 template <typename T>
@@ -324,6 +346,22 @@ class ConstantEncoding : public ConstantEncodingBase<T> {
 //
 // End of public API. Implementation follows.
 //
+
+template <typename T>
+bool ConstantEncodingBase<T>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  const char* pos = data.data() + this->dataOffset();
+  value_ = encoding::read<physicalType>(pos);
+  NIMBLE_CHECK_EQ(
+      pos, data.data() + data.size(), "Unexpected constant encoding end");
+  if constexpr (isStringType<physicalType>()) {
+    auto* stringBuffer = static_cast<char*>(stringBufferFactory(value_.size()));
+    std::memcpy(stringBuffer, value_.data(), value_.size());
+    value_ = std::string_view{stringBuffer, value_.size()};
+  }
+  return true;
+}
 
 template <typename T>
 ConstantEncoding<T>::ConstantEncoding(

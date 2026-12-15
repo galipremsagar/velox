@@ -319,12 +319,13 @@ std::unique_ptr<ReaderContext> makeReaderContext(
   ctx->fileData = nimble::test::createNimbleFile(pool, rowVector);
 
   auto readFile = std::make_shared<InMemoryReadFile>(ctx->fileData);
-  dwio::common::ReaderOptions readerOpts(&pool);
+  dwio::common::ReaderOptions readerOpts(&pool, nullptr);
   auto ioStats = std::make_shared<velox::io::IoStatistics>();
   readerOpts.setDataIoStats(ioStats);
   readerOpts.setMetadataIoStats(ioStats);
   ctx->readerBase = nimble::ReaderBase::create(
-      std::make_unique<dwio::common::BufferedInput>(readFile, pool),
+      std::make_unique<dwio::common::BufferedInput>(
+          readFile, FileIoContext{.pool = &pool}),
       readerOpts);
 
   ctx->streams = std::make_unique<nimble::StripeStreams>(ctx->readerBase);

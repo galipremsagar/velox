@@ -663,11 +663,19 @@ so a passing test suite says little about them.
   `FooTest.cpp` contains the `FooTest` suite.
 * **Use `TEST()` for empty fixtures, `TEST_F()` only when the fixture is
   used.**
+* **No `DISABLED_` tests.** A disabled test must still compile, so it costs
+  maintenance, yet it never runs, so it protects nothing and rots. Fix the
+  test or delete it.
 * **No copy-pasted test blocks.** If two tests differ only in one parameter,
   use a loop or a local lambda.
 * **Place new tests next to related existing tests**, not at the end of the
   file. Group tests by topic (e.g., place `tryCast` next to `types`,
   `notBetween` next to `ifClause` which uses `between`).
+* **Keep test names short.** Name a test for the topic or behavior it covers,
+  in a word or two, such as `tryCast` or `partialRows`. A test name is not a
+  sentence: the test body and a short comment say what it checks. Names like
+  `computesKRangeFrameBoundsForUnorderedBoundsAndManyPeers` are hard to read in
+  code and in test output, and go stale as the test changes.
 * **Use gtest container matchers** (`testing::ElementsAre`, etc.) for
   verifying collections:
 

@@ -236,8 +236,18 @@ class FieldWriterContext {
     hybridFlatMaps_.reserve(size);
   }
 
-  /// Returns regular FlatMap node IDs used by file-writer raw-size accounting.
-  /// Hybrid FlatMap is serialized-value-only and is intentionally excluded.
+  /// Registers each Hybrid FlatMap column of `root` after checking its
+  /// configuration. `root` must be a ROW type unless `columns` is empty. Call
+  /// it after registering the FlatMap nodes, so a column that is also a
+  /// FlatMap column is rejected.
+  void addHybridFlatMapColumns(
+      const velox::dwio::common::TypeWithId& root,
+      const folly::F14FastMap<std::string, HybridFlatMap>& columns);
+
+  /// Returns the node IDs of FlatMap columns for getRawSizeFromVector(), which
+  /// needs them to size a FlatMap column given as a ROW with one field per key
+  /// instead of a MAP. Hybrid FlatMap columns are left out: their input must
+  /// be a MAP, and the writer rejects a ROW.
   inline folly::F14FastSet<uint32_t> flatMapNodeIds() const {
     folly::F14FastSet<uint32_t> ids;
     ids.reserve(flatMapNodes_.size());
@@ -279,6 +289,19 @@ class FieldWriterContext {
   inline void clearAndReserveDeduplicatedMapNodeIds(size_t size) {
     deduplicatedMapNodeIds_.clear();
     deduplicatedMapNodeIds_.reserve(size);
+  }
+
+  inline folly::F14FastSet<uint32_t>& slidingWindowArrayNodeIds() {
+    return slidingWindowArrayNodeIds_;
+  }
+
+  inline bool hasSlidingWindowArrayNodeId(uint32_t nodeId) const {
+    return slidingWindowArrayNodeIds_.contains(nodeId);
+  }
+
+  inline void clearAndReserveSlidingWindowArrayNodeIds(size_t size) {
+    slidingWindowArrayNodeIds_.clear();
+    slidingWindowArrayNodeIds_.reserve(size);
   }
 
   inline bool ignoreTopLevelNulls() const {
@@ -473,6 +496,11 @@ class FieldWriterContext {
           std::move(statsCollectors_[id]));
     }
 
+    for (auto id : slidingWindowArrayNodeIds()) {
+      statsCollectors_[id] = DeduplicatedStatisticsCollector::wrap(
+          std::move(statsCollectors_[id]));
+    }
+
     // Wrap shared stats collector for flatmap nodes last to fully protected
     // concurrent stats updates across flatmap value writers.
     wrapSharedStatsCollector(type, false);
@@ -527,6 +555,7 @@ class FieldWriterContext {
   folly::F14FastMap<uint32_t, std::set<std::string>> flatMapNodes_;
   folly::F14FastSet<uint32_t> dictionaryArrayNodeIds_;
   folly::F14FastSet<uint32_t> deduplicatedMapNodeIds_;
+  folly::F14FastSet<uint32_t> slidingWindowArrayNodeIds_;
   bool ignoreTopLevelNulls_{false};
   bool disableSharedStringBuffers_{false};
   uint32_t maxFlatMapKeys_{kDefaultMaxFlatMapKeys};

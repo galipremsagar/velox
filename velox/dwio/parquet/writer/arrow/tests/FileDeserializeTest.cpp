@@ -975,12 +975,12 @@ class TestParquetFileReader : public ::testing::Test {
         rootPool->addLeafChild("MetadataTest");
     auto dataIoStats = std::make_shared<velox::io::IoStatistics>();
     auto metadataIoStats = std::make_shared<velox::io::IoStatistics>();
-    dwio::common::ReaderOptions readerOptions(leafPool.get());
+    dwio::common::ReaderOptions readerOptions(leafPool.get(), nullptr);
     readerOptions.setDataIoStats(dataIoStats);
     readerOptions.setMetadataIoStats(metadataIoStats);
     auto input = std::make_unique<dwio::common::BufferedInput>(
         std::make_shared<LocalReadFile>(filePath->getPath()),
-        readerOptions.memoryPool());
+        FileIoContext{.pool = &readerOptions.memoryPool()});
     uint64_t fileSize = std::move(input)->getReadFile()->size();
     VELOX_ASSERT_THROW(
         std::make_unique<ParquetReader>(std::move(input), readerOptions),
@@ -1034,12 +1034,12 @@ TEST_F(TestParquetFileReader, incompleteMetadata) {
       rootPool->addLeafChild("MetadataTest");
   auto dataIoStats = std::make_shared<velox::io::IoStatistics>();
   auto metadataIoStats = std::make_shared<velox::io::IoStatistics>();
-  dwio::common::ReaderOptions readerOptions(leafPool.get());
+  dwio::common::ReaderOptions readerOptions(leafPool.get(), nullptr);
   readerOptions.setDataIoStats(dataIoStats);
   readerOptions.setMetadataIoStats(metadataIoStats);
   auto input = std::make_unique<dwio::common::BufferedInput>(
       std::make_shared<LocalReadFile>(filePath->getPath()),
-      readerOptions.memoryPool());
+      FileIoContext{.pool = &readerOptions.memoryPool()});
 
   uint64_t fileSize = std::move(input)->getReadFile()->size();
   std::unique_ptr<dwio::common::SeekableInputStream> inputStream;

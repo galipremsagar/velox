@@ -18,6 +18,7 @@
 #include <velox/type/StringView.h>
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <numeric>
 #include <optional>
 
@@ -311,7 +312,8 @@ void forEachSetBitRun(
 // Maps the rows selected by 'sourceRanges' onto the dense child rows marked
 // present in 'presence', which holds one byte per source row. Appends the
 // child source ranges and their placement in the output, marks the mapped
-// output positions non-null and every other selected position null.
+// output positions non-null and every other selected position null. A null
+// 'rawOutputNulls' leaves the output nulls alone.
 void mapPresentRows(
     std::span<const RowRange> sourceRanges,
     std::span<const velox::BaseVector::CopyRange> outputRanges,
@@ -322,12 +324,14 @@ void mapPresentRows(
   NIMBLE_CHECK_EQ(sourceRanges.size(), outputRanges.size());
   childSourceRanges.clear();
   childOutputRanges.clear();
-  for (const auto& outputRange : outputRanges) {
-    velox::bits::fillBits(
-        rawOutputNulls,
-        outputRange.targetIndex,
-        outputRange.targetIndex + outputRange.count,
-        velox::bits::kNull);
+  if (rawOutputNulls != nullptr) {
+    for (const auto& outputRange : outputRanges) {
+      velox::bits::fillBits(
+          rawOutputNulls,
+          outputRange.targetIndex,
+          outputRange.targetIndex + outputRange.count,
+          velox::bits::kNull);
+    }
   }
 
   uint32_t sourceRow{0};
@@ -357,11 +361,13 @@ void mapPresentRows(
           .targetIndex = outputStart,
           .count = runSize,
       });
-      velox::bits::fillBits(
-          rawOutputNulls,
-          outputStart,
-          outputStart + runSize,
-          velox::bits::kNotNull);
+      if (rawOutputNulls != nullptr) {
+        velox::bits::fillBits(
+            rawOutputNulls,
+            outputStart,
+            outputStart + runSize,
+            velox::bits::kNotNull);
+      }
       childRow += static_cast<uint32_t>(runSize);
       childOutputOffset += runSize;
       runBegin = std::find(runEnd, rangeEnd, velox::bits::kNotNull);
@@ -514,6 +520,15 @@ inline void resetIfNotWritable(velox::VectorPtr& vector, T&... buffer) {
   }
 }
 
+// Resets 'vector' if it has no rows to keep, so the caller allocates its
+// offsets and sizes. Growing an empty vector would copy and zero-fill offsets
+// and sizes that the decoder overwrites.
+inline void resetIfEmpty(velox::VectorPtr& vector) {
+  if (vector != nullptr && vector->size() == 0) {
+    vector.reset();
+  }
+}
+
 template <typename T, bool ShouldAllocate = true>
 void ensureBuffer(
     velox::BufferPtr* buffer,
@@ -609,6 +624,7 @@ struct VectorInitializer<velox::ArrayVector> {
       elements = vector->elements();
       resetIfNotWritable(output, nulls, sizes, offsets);
     }
+    resetIfEmpty(output);
 
     ensureBuffer<bool, /*ShouldAllocate=*/false>(&nulls, rowCount, pool);
 
@@ -656,6 +672,7 @@ struct VectorInitializer<velox::MapVector> {
       mapValues = vector->mapValues();
       resetIfNotWritable(output, nulls, sizes, offsets);
     }
+    resetIfEmpty(output);
 
     ensureBuffer<bool, /*ShouldAllocate=*/false>(&nulls, rowCount, pool);
 
@@ -2809,6 +2826,457 @@ class ArrayWithOffsetsFieldReaderFactory final : public FieldReaderFactory {
   std::unique_ptr<FieldReaderFactory> elements_;
 };
 
+// Reads a SlidingWindowArray (see SlidingWindowArrayType). Row windows may
+// overlap, so the output ArrayVector lets overlapping rows point at the same
+// elements instead of copying them.
+//
+// The sequential path keeps the position reached in the elements stream and
+// the tail: the elements from the start of the last non-empty row read to
+// that position. Window starts never decrease within a stripe, so the next
+// row starts in the tail or after it, and the elements stream is read
+// forward only.
+class SlidingWindowArrayFieldReader final
+    : public VariableLengthFieldReaderBase {
+ public:
+  SlidingWindowArrayFieldReader(
+      velox::memory::MemoryPool& pool,
+      velox::TypePtr type,
+      Decoder* decoder,
+      Decoder* offsetDecoder,
+      std::unique_ptr<FieldReader> elementsReader)
+      : VariableLengthFieldReaderBase{pool, std::move(type), decoder},
+        offsetDecoder_{offsetDecoder},
+        elementsReader_{std::move(elementsReader)},
+        offsetsBuffer_{&pool},
+        offsetNulls_{&pool} {}
+
+  std::optional<std::pair<uint32_t, uint64_t>> estimatedRowSize() const final {
+    // TODO: Implement estimatedRowSize for SlidingWindowArrayFieldReader. Rows
+    // share elements, so the size of an array row must count each stored
+    // element once, not once per row that holds it.
+    return std::nullopt;
+  }
+
+  folly::coro::Task<void> co_next(
+      uint32_t count,
+      velox::VectorPtr& output,
+      const velox::bits::Bitmap* scatterBitmap) final {
+    const auto rowCount = scatterCount(count, scatterBitmap);
+    auto* vector = VectorInitializer<velox::ArrayVector>::initialize(
+        type_, rowCount, pool_, output);
+    vector->resize(static_cast<velox::vector_size_t>(rowCount));
+    auto* rawOffsets = vector->offsets()->asMutable<velox::vector_size_t>();
+    auto* rawSizes = vector->sizes()->asMutable<velox::vector_size_t>();
+
+    const auto numNonNulls = offsetDecoder_->next(
+        count,
+        rawOffsets,
+        [&]() { return ensureNulls(vector, rowCount); },
+        stringBuffers_,
+        scatterBitmap);
+    const uint64_t* rawNulls{nullptr};
+    if (numNonNulls == rowCount) {
+      vector->resetNulls();
+    } else {
+      vector->setNullCount(
+          static_cast<velox::vector_size_t>(rowCount - numNonNulls));
+      rawNulls = vector->rawNulls();
+    }
+    readLengths(numNonNulls);
+
+    // Turns the stripe offsets into offsets in the output elements, which hold
+    // the stripe elements ['firstRowStart', 'maxRowEnd').
+    std::optional<uint32_t> firstRowStart;
+    uint32_t lastRowStart{0};
+    uint64_t maxRowEnd{0};
+    uint32_t lengthIndex{0};
+    for (uint32_t row = 0; row < rowCount; ++row) {
+      if (rawNulls != nullptr && velox::bits::isBitNull(rawNulls, row)) {
+        rawOffsets[row] = 0;
+        rawSizes[row] = 0;
+        continue;
+      }
+      const auto length = lengthsBuffer_[lengthIndex++];
+      rawSizes[row] = static_cast<velox::vector_size_t>(length);
+      if (length == 0) {
+        rawOffsets[row] = 0;
+        continue;
+      }
+      const auto rowStart = static_cast<uint32_t>(rawOffsets[row]);
+      if (!firstRowStart.has_value()) {
+        firstRowStart = rowStart;
+      }
+      NIMBLE_CHECK_FILE_GE(
+          rowStart,
+          lastRowStart,
+          "Sliding window array offsets must not decrease");
+      lastRowStart = rowStart;
+      maxRowEnd = std::max<uint64_t>(
+          maxRowEnd, static_cast<uint64_t>(rowStart) + length);
+      rawOffsets[row] =
+          static_cast<velox::vector_size_t>(rowStart - *firstRowStart);
+    }
+
+    if (!firstRowStart.has_value()) {
+      if (vector->elements() != nullptr) {
+        vector->elements()->resize(0);
+      }
+      co_return;
+    }
+    co_await loadElements(
+        *firstRowStart, lastRowStart, maxRowEnd, vector->elements());
+  }
+
+  folly::coro::Task<void> co_read(
+      std::span<const RowRange> sourceRanges,
+      std::span<const velox::BaseVector::CopyRange> outputRanges,
+      velox::VectorPtr& output) final {
+    auto* vector = prepareSelectedOutput<velox::ArrayVector>(
+        sourceRanges, outputRanges, output);
+
+    // The lengths stream holds one entry per non-null row, so finding the
+    // length of a row needs the nulls of every row before it.
+    const auto endRow = sourceRanges.back().endRow;
+    offsetsBuffer_.resize(endRow);
+    const std::array<RowRange, 1> offsetRange{{{0, endRow}}};
+    const auto numNonNullRows = offsetDecoder_->read(
+        offsetRange,
+        DataType::Uint32,
+        offsetsBuffer_.data(),
+        [&]() {
+          offsetNulls_.resize(velox::bits::nwords(endRow));
+          return offsetNulls_.data();
+        },
+        stringBuffers_);
+    const auto* rawOffsetNulls =
+        numNonNullRows == endRow ? nullptr : offsetNulls_.data();
+    lengthsBuffer_.resize(numNonNullRows);
+    if (numNonNullRows > 0) {
+      const std::array<RowRange, 1> lengthRange{{{0, numNonNullRows}}};
+      const auto numLengths = decoder_->read(
+          lengthRange,
+          DataType::Uint32,
+          lengthsBuffer_.data(),
+          /*getOutputNulls=*/nullptr,
+          stringBuffers_);
+      NIMBLE_CHECK_FILE_EQ(
+          numLengths,
+          numNonNullRows,
+          "Sliding window array lengths must not contain nulls");
+    }
+
+    childSourceRanges_.clear();
+    childOutputRanges_.clear();
+    auto& elements = vector->elements();
+    auto* rawOffsets = vector->mutableOffsets(output->size())
+                           ->asMutable<velox::vector_size_t>();
+    auto* rawSizes =
+        vector->mutableSizes(output->size())->asMutable<velox::vector_size_t>();
+    auto* rawOutputNulls = output->mutableRawNulls();
+    // The output may already hold rows from earlier calls, as when the index
+    // projector fills one output stripe by stripe. Their elements stay in
+    // place, so the elements of the rows read here go after them.
+    auto outputElementOffset = elements->size();
+    velox::vector_size_t sourceElementOffset{0};
+    // The segment is the last stripe element range staged for the child
+    // reader. A row starting inside it extends it rather than staging its
+    // elements again.
+    std::optional<uint64_t> segmentSourceStart;
+    uint64_t segmentSourceEnd{0};
+    velox::vector_size_t segmentOutputStart{0};
+    uint32_t lengthIndex{0};
+    uint32_t row{0};
+    for (size_t rangeIndex{0}; rangeIndex < sourceRanges.size(); ++rangeIndex) {
+      const auto& sourceRange = sourceRanges[rangeIndex];
+      const auto& outputRange = outputRanges[rangeIndex];
+      NIMBLE_CHECK_EQ(sourceRange.numRows(), outputRange.count);
+      lengthIndex += rawOffsetNulls == nullptr
+          ? sourceRange.startRow - row
+          : static_cast<uint32_t>(velox::bits::countBits(
+                rawOffsetNulls,
+                static_cast<int32_t>(row),
+                static_cast<int32_t>(sourceRange.startRow)));
+      for (row = sourceRange.startRow; row < sourceRange.endRow; ++row) {
+        const auto outputRow = outputRange.targetIndex +
+            static_cast<velox::vector_size_t>(row - sourceRange.startRow);
+        if (rawOffsetNulls != nullptr &&
+            velox::bits::isBitNull(rawOffsetNulls, row)) {
+          velox::bits::setNull(rawOutputNulls, outputRow, true);
+          rawOffsets[outputRow] = outputElementOffset;
+          rawSizes[outputRow] = 0;
+          continue;
+        }
+        velox::bits::setNull(rawOutputNulls, outputRow, false);
+        const auto length = lengthsBuffer_[lengthIndex++];
+        rawSizes[outputRow] = static_cast<velox::vector_size_t>(length);
+        if (length == 0) {
+          rawOffsets[outputRow] = outputElementOffset;
+          continue;
+        }
+        const uint64_t start = offsetsBuffer_[row];
+        const uint64_t end = start + length;
+        NIMBLE_CHECK_LE(
+            length,
+            std::numeric_limits<velox::vector_size_t>::max() -
+                outputElementOffset,
+            "Selected array elements exceed the Velox vector row limit");
+        if (!segmentSourceStart.has_value() || start >= segmentSourceEnd) {
+          segmentSourceStart = start;
+          segmentSourceEnd = end;
+          segmentOutputStart = outputElementOffset;
+          childSourceRanges_.emplace_back(
+              static_cast<uint32_t>(start), static_cast<uint32_t>(end));
+          childOutputRanges_.push_back({
+              .sourceIndex = sourceElementOffset,
+              .targetIndex = outputElementOffset,
+              .count = static_cast<velox::vector_size_t>(length),
+          });
+          sourceElementOffset += static_cast<velox::vector_size_t>(length);
+          outputElementOffset += static_cast<velox::vector_size_t>(length);
+        } else {
+          NIMBLE_CHECK_FILE_GE(
+              start,
+              *segmentSourceStart,
+              "Sliding window array offsets must not decrease");
+          if (end > segmentSourceEnd) {
+            const auto numExtra =
+                static_cast<velox::vector_size_t>(end - segmentSourceEnd);
+            childSourceRanges_.back().endRow += numExtra;
+            childOutputRanges_.back().count += numExtra;
+            sourceElementOffset += numExtra;
+            outputElementOffset += numExtra;
+            segmentSourceEnd = end;
+          }
+        }
+        rawOffsets[outputRow] = segmentOutputStart +
+            static_cast<velox::vector_size_t>(start - *segmentSourceStart);
+      }
+    }
+
+    elements->resize(outputElementOffset);
+    // No child range means every selected row is null or an empty array, so
+    // the elements reader has nothing to read.
+    if (!childSourceRanges_.empty()) {
+      co_await elementsReader_->co_read(
+          childSourceRanges_, childOutputRanges_, elements);
+    }
+  }
+
+  folly::coro::Task<void> co_skip(uint32_t count) final {
+    // Skips only the offsets and lengths. The elements stream stays where it
+    // is: a later row can start inside the windows of the skipped rows, and its
+    // start is known only once it is read. loadElements() then skips the
+    // elements before it.
+    //
+    // Decodes the skipped rows in batches of 'kSkipBatchSize' on the stack, so
+    // a long skip allocates nothing. The nulls give the number of lengths to
+    // skip, and the offsets give the start of the last skipped window.
+    // @lint-ignore CLANGTIDY cppcoreguidelines-pro-type-member-init
+    std::array<uint32_t, kSkipBatchSize> offsets;
+    // @lint-ignore CLANGTIDY cppcoreguidelines-pro-type-member-init
+    std::array<char, nullBytes(kSkipBatchSize)> nulls;
+    std::optional<uint32_t> lastRowStart;
+    while (count > 0) {
+      const auto batchSize = std::min(count, kSkipBatchSize);
+      const auto numNonNulls = offsetDecoder_->next(
+          batchSize,
+          offsets.data(),
+          [&]() { return nulls.data(); },
+          stringBuffers_,
+          /*scatterOutputBitmap=*/nullptr);
+      readLengths(numNonNulls);
+      uint32_t lengthIndex{0};
+      for (uint32_t row = 0; row < batchSize; ++row) {
+        if (numNonNulls != batchSize &&
+            !velox::bits::isBitSet(
+                reinterpret_cast<const uint8_t*>(nulls.data()), row)) {
+          continue;
+        }
+        if (lengthsBuffer_[lengthIndex++] > 0) {
+          lastRowStart = offsets[row];
+        }
+      }
+      count -= batchSize;
+    }
+
+    // Later rows start at or after the last skipped window, so the tail is
+    // needed only if that window starts before the elements read so far.
+    if (lastRowStart.has_value() && *lastRowStart >= elementsPosition_) {
+      tail_.reset();
+      tailStart_ = elementsPosition_;
+    }
+    co_return;
+  }
+
+  void reset() final {
+    FieldReader::reset();
+    offsetDecoder_->reset();
+    elementsReader_->reset();
+    tail_.reset();
+    tailStart_ = 0;
+    elementsPosition_ = 0;
+  }
+
+ private:
+  // Reads 'count' window lengths into 'lengthsBuffer_'.
+  void readLengths(uint32_t count) {
+    lengthsBuffer_.resize(count);
+    if (count == 0) {
+      return;
+    }
+    const auto numLengths = decoder_->next(
+        count,
+        lengthsBuffer_.data(),
+        [&]() {
+          ensureBuffer<bool>(&lengthNulls_, count, pool_);
+          return lengthNulls_->asMutable<void>();
+        },
+        stringBuffers_,
+        /*scatterOutputBitmap=*/nullptr);
+    NIMBLE_CHECK_FILE_EQ(
+        numLengths,
+        count,
+        "Sliding window array lengths must not contain nulls");
+  }
+
+  // Sets 'elements' to the stripe elements ['firstRowStart', 'maxRowEnd'),
+  // which the windows of the batch's rows cover. Takes the part before
+  // 'elementsPosition_' from the tail and reads the rest. The new tail begins
+  // at 'lastRowStart', the window start of the last non-empty row, since no
+  // later row starts before it.
+  folly::coro::Task<void> loadElements(
+      uint64_t firstRowStart,
+      uint64_t lastRowStart,
+      uint64_t maxRowEnd,
+      velox::VectorPtr& elements) {
+    NIMBLE_CHECK_LE(
+        firstRowStart,
+        lastRowStart,
+        "The first row window must not start after the last one");
+    NIMBLE_CHECK_LT(
+        lastRowStart,
+        maxRowEnd,
+        "The last non-empty row window must end after its start");
+    NIMBLE_CHECK_LE(
+        maxRowEnd - firstRowStart,
+        static_cast<uint64_t>(std::numeric_limits<velox::vector_size_t>::max()),
+        "Array elements exceed the Velox vector row limit");
+    const auto numFromTail = static_cast<velox::vector_size_t>(
+        firstRowStart < elementsPosition_
+            ? std::min(maxRowEnd, elementsPosition_) - firstRowStart
+            : 0);
+    if (numFromTail > 0) {
+      NIMBLE_CHECK_FILE_GE(
+          firstRowStart,
+          tailStart_,
+          "Sliding window array offsets must not decrease");
+    }
+    const auto readStart = std::max(firstRowStart, elementsPosition_);
+    const auto numToRead = static_cast<velox::vector_size_t>(
+        maxRowEnd > readStart ? maxRowEnd - readStart : 0);
+    if (readStart > elementsPosition_) {
+      // Skips the elements before this batch that no row reads, including
+      // those of rows co_skip() passed over.
+      co_await elementsReader_->co_skip(
+          static_cast<uint32_t>(readStart - elementsPosition_));
+      elementsPosition_ = readStart;
+    }
+
+    if (numFromTail == 0) {
+      co_await elementsReader_->co_next(
+          numToRead, elements, /*scatterBitmap=*/nullptr);
+    } else {
+      if (numToRead > 0) {
+        co_await elementsReader_->co_next(
+            numToRead, readBuffer_, /*scatterBitmap=*/nullptr);
+      }
+      auto combined = velox::BaseVector::create(
+          type_->childAt(0), numFromTail + numToRead, pool_);
+      combined->copy(
+          tail_.get(),
+          /*targetIndex=*/0,
+          static_cast<velox::vector_size_t>(firstRowStart - tailStart_),
+          numFromTail);
+      if (numToRead > 0) {
+        combined->copy(
+            readBuffer_.get(), numFromTail, /*sourceIndex=*/0, numToRead);
+      }
+      elements = std::move(combined);
+    }
+
+    if (numToRead == 0) {
+      co_return;
+    }
+    elementsPosition_ = maxRowEnd;
+    const auto numTail =
+        static_cast<velox::vector_size_t>(maxRowEnd - lastRowStart);
+    tail_ = velox::BaseVector::create(type_->childAt(0), numTail, pool_);
+    tail_->copy(
+        elements.get(),
+        /*targetIndex=*/0,
+        static_cast<velox::vector_size_t>(lastRowStart - firstRowStart),
+        numTail);
+    tailStart_ = lastRowStart;
+  }
+
+  // Reads the window start of each row.
+  Decoder* const offsetDecoder_;
+  // Reads the elements stream that the windows of all rows share.
+  const std::unique_ptr<FieldReader> elementsReader_;
+
+  // --- State of co_read() ---
+  // Window start of each row in [0, end of the ranges) of the current
+  // co_read(). Kept across calls to reuse the allocation.
+  Vector<uint32_t> offsetsBuffer_;
+  // Nulls of the rows in 'offsetsBuffer_'. Kept across calls to reuse the
+  // allocation.
+  Vector<uint64_t> offsetNulls_;
+
+  // --- State of co_next() and co_skip() ---
+  // Stripe elements ['tailStart_', 'elementsPosition_') that a later row can
+  // still use. Rows never start before the last non-empty row, so the tail
+  // begins at that row's window start.
+  velox::VectorPtr tail_;
+  // Elements that co_next() reads past the tail, before it joins them with the
+  // elements it takes from the tail.
+  velox::VectorPtr readBuffer_;
+  // Stripe position of the first element of 'tail_'. tailStart_ <=
+  // elementsPosition_, so the tail holds 'elementsPosition_ - tailStart_'
+  // elements, none when the two are equal. No later row starts before it.
+  uint64_t tailStart_{0};
+  // Number of stripe elements 'elementsReader_' has read or skipped, which is
+  // the stripe position of the next element it returns. The tail ends here.
+  uint64_t elementsPosition_{0};
+};
+
+class SlidingWindowArrayFieldReaderFactory final : public FieldReaderFactory {
+ public:
+  SlidingWindowArrayFieldReaderFactory(
+      velox::TypePtr veloxType,
+      const Type* type,
+      std::unique_ptr<FieldReaderFactory> elements,
+      velox::memory::MemoryPool* pool)
+      : FieldReaderFactory{std::move(veloxType), type, pool},
+        elements_{std::move(elements)} {}
+
+  std::unique_ptr<FieldReader> createReader(
+      const folly::F14FastMap<offset_size, std::unique_ptr<Decoder>>& decoders)
+      final {
+    return createReaderImpl<SlidingWindowArrayFieldReader>(
+        decoders,
+        nimbleType_->asSlidingWindowArray().lengthsDescriptor(),
+        [&]() {
+          return getDecoder(
+              decoders,
+              nimbleType_->asSlidingWindowArray().offsetsDescriptor());
+        },
+        [&]() { return elements_->createReader(decoders); });
+  }
+
+ private:
+  const std::unique_ptr<FieldReaderFactory> elements_;
+};
+
 class SlidingWindowMapFieldReader final : public FieldReader {
  public:
   SlidingWindowMapFieldReader(
@@ -2881,7 +3349,7 @@ class SlidingWindowMapFieldReader final : public FieldReader {
           /* values */ std::move(child));
       dictionaryVector =
           output->as<velox::DictionaryVector<velox::ComplexType>>();
-      dictionaryVector->resize(rowCount);
+      dictionaryVector->resize(rowCount, /*setNotNull=*/false);
     }
 
     // Read the offsets which can be nullable
@@ -4165,14 +4633,21 @@ class RowFieldReaderFactory final : public FieldReaderFactory {
 template <typename T>
 class FlatMapKeyNode {
  public:
+  // 'keyIndex' is the index of the key among the keys of the factory, and
+  // 'streamDecoders' the decoders of the key's streams, as the factory lists
+  // them when it reuses key nodes, or empty otherwise.
   FlatMapKeyNode(
       velox::memory::MemoryPool& memoryPool,
       std::unique_ptr<FieldReader> valueReader,
       Decoder* inMapDecoder,
-      const velox::dwio::common::flatmap::KeyValue<T>& key)
+      const velox::dwio::common::flatmap::KeyValue<T>& key,
+      uint32_t keyIndex,
+      std::vector<const Decoder*> streamDecoders)
       : key_{key},
         valueReader_{std::move(valueReader)},
         inMapDecoder_{inMapDecoder},
+        keyIndex_{keyIndex},
+        streamDecoders_{std::move(streamDecoders)},
         inMapData_{&memoryPool},
         mergedNulls_{&memoryPool} {}
 
@@ -4298,6 +4773,62 @@ class FlatMapKeyNode {
     valueReader_->reset();
   }
 
+  uint32_t keyIndex() const {
+    return keyIndex_;
+  }
+
+  const std::vector<const Decoder*>& streamDecoders() const {
+    return streamDecoders_;
+  }
+
+  // Finds the rows of 'sourceRanges', placed at 'outputRanges', that hold
+  // this key, for a read that decodes the values of the key straight into
+  // the map values: leaves their value rows in presentSourceRanges() and their
+  // output rows in presentOutputRanges().
+  void findPresentRows(
+      std::span<const RowRange> sourceRanges,
+      std::span<const velox::BaseVector::CopyRange> outputRanges) {
+    NIMBLE_CHECK(!sourceRanges.empty(), "Source ranges must not be empty");
+    NIMBLE_CHECK_EQ(sourceRanges.size(), outputRanges.size());
+    if (inMapDecoder_ == nullptr) {
+      childSourceRanges_.assign(sourceRanges.begin(), sourceRanges.end());
+      childOutputRanges_.assign(outputRanges.begin(), outputRanges.end());
+      return;
+    }
+    const auto endRow = sourceRanges.back().endRow;
+    inMapData_.resize(endRow);
+    const std::array<RowRange, 1> inMapRange{{{0, endRow}}};
+    const auto numInMapRows = inMapDecoder_->read(
+        inMapRange,
+        DataType::Bool,
+        inMapData_.data(),
+        /*getOutputNulls=*/nullptr,
+        stringBuffers_);
+    NIMBLE_CHECK_EQ(
+        numInMapRows, endRow, "FlatMap in-map streams must not contain nulls");
+    mapPresentRows(
+        sourceRanges,
+        outputRanges,
+        inMapData_.data(),
+        /*rawOutputNulls=*/nullptr,
+        childSourceRanges_,
+        childOutputRanges_);
+  }
+
+  // Value rows that the last findPresentRows() found this key present in.
+  const std::vector<RowRange>& presentSourceRanges() const {
+    return childSourceRanges_;
+  }
+
+  // Decodes the values of this key at the value rows 'sourceRanges' into the
+  // rows 'outputRanges' of 'values'.
+  folly::coro::Task<void> co_readValues(
+      std::span<const RowRange> sourceRanges,
+      std::span<const velox::BaseVector::CopyRange> outputRanges,
+      velox::VectorPtr& values) {
+    co_await valueReader_->co_read(sourceRanges, outputRanges, values);
+  }
+
  private:
   // Merge the mapNulls and inMapData into mergedNulls
   uint32_t mergeNulls(
@@ -4329,6 +4860,15 @@ class FlatMapKeyNode {
   const velox::dwio::common::flatmap::KeyValue<T>& key_;
   const std::unique_ptr<FieldReader> valueReader_;
   Decoder* const inMapDecoder_;
+
+  // Index of the key among the keys of the factory, under which the factory
+  // keeps the node for reuse.
+  const uint32_t keyIndex_;
+
+  // Decoders of the streams of the key, which the readers of the node keep
+  // pointers to. The factory reuses the node only over the same decoders.
+  const std::vector<const Decoder*> streamDecoders_;
+
   Vector<bool> inMapData_;
   uint32_t numValues_;
   // nulls buffer used in parallel read cases.
@@ -4340,19 +4880,53 @@ class FlatMapKeyNode {
   std::vector<velox::BufferPtr> stringBuffers_;
 };
 
+// Key nodes of destroyed FlatMap readers, by key index, which their factory
+// reuses in the next reader it creates. The factory owns them, and its readers
+// return their key nodes here when they are destroyed, so every reader must be
+// destroyed before its factory.
+template <typename T>
+struct FlatMapKeyNodePool {
+  std::vector<std::unique_ptr<FlatMapKeyNode<T>>> nodes;
+};
+
 template <typename T, bool hasNull>
 class FlatMapFieldReaderBase : public FieldReader {
  public:
+  // 'keyNodePool' takes the key nodes when the reader is destroyed, for
+  // the next reader of the factory that owns it. Null destroys them.
   FlatMapFieldReaderBase(
       velox::memory::MemoryPool& pool,
       velox::TypePtr type,
       Decoder* decoder,
       std::vector<std::unique_ptr<FlatMapKeyNode<T>>> keyNodes,
       Vector<bool>& boolBuffer,
+      FlatMapKeyNodePool<T>* keyNodePool,
       const FieldReader::Options& options = {})
       : FieldReader{pool, std::move(type), decoder, options},
+        keyNodePool_{keyNodePool},
         keyNodes_{std::move(keyNodes)},
         boolBuffer_{boolBuffer} {}
+
+  FlatMapFieldReaderBase(const FlatMapFieldReaderBase&) = delete;
+  FlatMapFieldReaderBase& operator=(const FlatMapFieldReaderBase&) = delete;
+  FlatMapFieldReaderBase(FlatMapFieldReaderBase&&) = delete;
+  FlatMapFieldReaderBase& operator=(FlatMapFieldReaderBase&&) = delete;
+
+  // Returns the key nodes to keyNodePool_, if set.
+  ~FlatMapFieldReaderBase() override {
+    if (keyNodePool_ == nullptr) {
+      return;
+    }
+    for (auto& node : keyNodes_) {
+      if (node != nullptr) {
+        // The destructor must not throw, and the factory built the node for
+        // one of the keys that its pool has a slot for.
+        const auto keyIndex = node->keyIndex();
+        NIMBLE_DCHECK_LT(keyIndex, keyNodePool_->nodes.size());
+        keyNodePool_->nodes[keyIndex] = std::move(node);
+      }
+    }
+  }
 
   uint32_t loadNulls(uint32_t rowCount, velox::BaseVector* vector) {
     if constexpr (hasNull) {
@@ -4456,6 +5030,9 @@ class FlatMapFieldReaderBase : public FieldReader {
   }
 
  protected:
+  // Takes the key nodes when the reader is destroyed, or null.
+  FlatMapKeyNodePool<T>* const keyNodePool_;
+
   std::vector<std::unique_ptr<FlatMapKeyNode<T>>> keyNodes_;
   // Scratch presence flags, one byte per row, shared with the owning reader.
   Vector<bool>& boolBuffer_;
@@ -4478,14 +5055,18 @@ inline bool hasDecoderStream(
 template <typename T>
 class FlatMapFieldReaderFactoryBase : public FieldReaderFactory {
  public:
+  // Reuses the key nodes of destroyed readers when
+  // params.reuseFlatMapKeyNodes is set.
   FlatMapFieldReaderFactoryBase(
       velox::TypePtr veloxType,
       const Type* type,
       std::vector<const StreamDescriptor*> inMapDescriptors,
       std::vector<std::unique_ptr<FieldReaderFactory>> valueReaders,
       const std::vector<size_t>& selectedChildren,
+      const FieldReaderParams& params,
       velox::memory::MemoryPool* pool)
       : FieldReaderFactory{std::move(veloxType), type, pool},
+        stats_{params.stats},
         inMapDescriptors_{std::move(inMapDescriptors)},
         valueReaders_{std::move(valueReaders)},
         boolBuffer_{pool_} {
@@ -4509,6 +5090,20 @@ class FlatMapFieldReaderFactoryBase : public FieldReaderFactory {
           velox::dwio::common::flatmap::parseKeyValue<T>(
               flatMap.nameAt(childIdx)));
       valueTypes_.emplace_back(flatMap.childAt(childIdx).get());
+    }
+    if (!params.reuseFlatMapKeyNodes) {
+      return;
+    }
+
+    keyNodePool_ = std::make_unique<FlatMapKeyNodePool<T>>();
+    keyNodePool_->nodes.resize(valueTypes_.size());
+    valueStreamOffsets_.reserve(valueTypes_.size());
+    for (const auto* valueType : valueTypes_) {
+      // The value type is a subtree of the schema of the factory, so its
+      // descriptors carry the offsets under which the decoders map of
+      // createReader() holds the decoders of their streams.
+      valueStreamOffsets_.push_back(
+          projectionStreamOffsets(*valueType, /*stringStreams=*/nullptr));
     }
   }
 
@@ -4538,16 +5133,7 @@ class FlatMapFieldReaderFactoryBase : public FieldReaderFactory {
                 *valueTypes_[currentIdx], [&decoders](offset_size offset) {
                   return hasDecoderStream(offset, decoders);
                 })) {
-          keyNodes.emplace_back(
-              std::make_unique<FlatMapKeyNode<T>>(
-                  *pool_,
-                  // @lint-ignore CLANGTIDY
-                  // facebook-hte-MemberUncheckedArrayBounds
-                  valueReaders_[currentIdx]->createReader(decoders),
-                  decoder,
-                  // @lint-ignore CLANGTIDY
-                  // facebook-hte-MemberUncheckedArrayBounds
-                  keyValues_[currentIdx]));
+          keyNodes.emplace_back(makeKeyNode(currentIdx, decoder, decoders));
           continue;
         }
       }
@@ -4563,6 +5149,7 @@ class FlatMapFieldReaderFactoryBase : public FieldReaderFactory {
           nulls,
           std::move(keyNodes),
           boolBuffer_,
+          keyNodePool_.get(),
           pool_,
           std::forward<Args>(args)...);
     }
@@ -4572,11 +5159,72 @@ class FlatMapFieldReaderFactoryBase : public FieldReaderFactory {
         nulls,
         std::move(keyNodes),
         boolBuffer_,
+        keyNodePool_.get(),
         pool_,
         std::forward<Args>(args)...);
   }
 
  protected:
+  // Returns the key node of the key at 'keyIndex' over 'decoders': the node of
+  // an earlier reader when the factory kept one over the same decoders,
+  // otherwise a new node.
+  std::unique_ptr<FlatMapKeyNode<T>> makeKeyNode(
+      uint32_t keyIndex,
+      Decoder* inMapDecoder,
+      const folly::F14FastMap<offset_size, std::unique_ptr<Decoder>>&
+          decoders) {
+    if (keyNodePool_ == nullptr) {
+      return std::make_unique<FlatMapKeyNode<T>>(
+          *pool_,
+          valueReaders_.at(keyIndex)->createReader(decoders),
+          inMapDecoder,
+          keyValues_.at(keyIndex),
+          keyIndex,
+          /*streamDecoders=*/std::vector<const Decoder*>{});
+    }
+
+    // Lists the decoders of the key's streams: its in-map stream, then each
+    // stream of its values, null for a stream that 'decoders' lacks.
+    const auto& offsets = valueStreamOffsets_.at(keyIndex);
+    std::vector<const Decoder*> streamDecoders;
+    streamDecoders.reserve(offsets.size() + 1);
+    streamDecoders.push_back(inMapDecoder);
+    for (const auto offset : offsets) {
+      const auto it = decoders.find(offset);
+      streamDecoders.push_back(
+          it == decoders.end() ? nullptr : it->second.get());
+    }
+
+    // The readers of a node keep pointers to the decoders of the key's streams
+    // and read whatever stripe those decoders are bound to. A caller that
+    // reuses key nodes keeps one decoder per stream across readers and rebinds
+    // it to each stripe, as StreamReader does, so a node built for an earlier
+    // stripe reads a later one through the same pointers. The decoders differ
+    // when a stream of the key is present in only one of the two stripes, such
+    // as the nulls stream of its values: the node built without the stream
+    // has no reader for it, or a reader of a decoder that the stripe lacks, so
+    // the key gets a new node.
+    auto& reusable = keyNodePool_->nodes.at(keyIndex);
+    if (reusable != nullptr && reusable->streamDecoders() == streamDecoders) {
+      if (stats_ != nullptr) {
+        stats_->incNumReusedFlatMapKeyNodes();
+      }
+      auto node = std::move(reusable);
+      node->reset();
+      return node;
+    }
+    return std::make_unique<FlatMapKeyNode<T>>(
+        *pool_,
+        valueReaders_.at(keyIndex)->createReader(decoders),
+        inMapDecoder,
+        keyValues_.at(keyIndex),
+        keyIndex,
+        std::move(streamDecoders));
+  }
+
+  // Counters to update, or null.
+  FieldReader::Stats* const stats_;
+
   std::vector<const StreamDescriptor*> inMapDescriptors_;
   std::vector<std::unique_ptr<FieldReaderFactory>> valueReaders_;
   std::vector<velox::dwio::common::flatmap::KeyValue<T>> keyValues_;
@@ -4584,6 +5232,13 @@ class FlatMapFieldReaderFactoryBase : public FieldReaderFactory {
   // exist when the in-map decoder is missing.
   std::vector<const Type*> valueTypes_;
   Vector<bool> boolBuffer_;
+
+  // Key nodes of destroyed readers, for reuse. Null when the factory does not
+  // reuse key nodes.
+  std::unique_ptr<FlatMapKeyNodePool<T>> keyNodePool_;
+
+  // Stream offsets of the values of each key, set when keyNodePool_ is.
+  std::vector<std::vector<uint32_t>> valueStreamOffsets_;
 };
 
 template <typename T, bool hasNull>
@@ -4594,6 +5249,7 @@ class StructFlatMapFieldReader : public FlatMapFieldReaderBase<T, hasNull> {
       Decoder* decoder,
       std::vector<std::unique_ptr<FlatMapKeyNode<T>>> keyNodes,
       Vector<bool>& boolBuffer,
+      FlatMapKeyNodePool<T>* keyNodePool,
       velox::memory::MemoryPool* pool,
       Vector<char>& mergedNulls,
       const FieldReader::Options& options)
@@ -4603,6 +5259,7 @@ class StructFlatMapFieldReader : public FlatMapFieldReaderBase<T, hasNull> {
             decoder,
             std::move(keyNodes),
             boolBuffer,
+            keyNodePool,
             options),
         mergedNulls_{mergedNulls} {}
 
@@ -4776,6 +5433,7 @@ class StructFlatMapFieldReaderFactory final
             std::move(inMapDescriptors),
             std::move(valueReaders),
             selectedChildren,
+            params,
             pool),
         decodeExecutor_{params.decodeExecutor},
         decodeTaskPlan_{std::move(decodeTaskPlan)},
@@ -4818,13 +5476,15 @@ class MergedFlatMapFieldReader final
       Decoder* decoder,
       std::vector<std::unique_ptr<FlatMapKeyNode<T>>> keyNodes,
       Vector<bool>& boolBuffer,
+      FlatMapKeyNodePool<T>* keyNodePool,
       velox::memory::MemoryPool* pool)
       : FlatMapFieldReaderBase<T, hasNull>(
             *pool,
             std::move(type),
             decoder,
             std::move(keyNodes),
-            boolBuffer),
+            boolBuffer,
+            keyNodePool),
         nextElementOffsets_{pool} {}
 
   std::optional<std::pair<uint32_t, uint64_t>> estimatedRowSize() const final {
@@ -5104,22 +5764,14 @@ class MergedFlatMapFieldReader final
       co_return;
     }
 
-    this->nodeValues_.resize(this->keyNodes_.size());
+    // Finds the rows of each key before decoding any value, so that the values
+    // of each key decode straight into their map entries.
     for (size_t i{0}; i < this->keyNodes_.size(); ++i) {
       NIMBLE_CHECK_NOT_NULL(
           this->keyNodes_[i],
           "Merged FlatMap readers require existing key nodes");
-      auto& nodeValue = this->nodeValues_[i];
-      if (nodeValue == nullptr) {
-        nodeValue = velox::BaseVector::create(
-            this->keyNodes_[i]->valueReader()->type(),
-            output->size(),
-            this->pool_);
-      } else {
-        nodeValue->resize(output->size());
-      }
-      co_await this->keyNodes_[i]->co_readAsChild(
-          this->parentSourceRanges_, this->parentOutputRanges_, nodeValue);
+      this->keyNodes_[i]->findPresentRows(
+          this->parentSourceRanges_, this->parentOutputRanges_);
     }
 
     // Count each row's entries by walking the rows each key was found present
@@ -5155,22 +5807,36 @@ class MergedFlatMapFieldReader final
     auto* flatKeysVector =
         prepareElementVectors(nextOutputElement, keysVector, valuesVector);
 
+    // The entries of a row are not next to each other in the values, so each
+    // value row of a key is its own range.
     for (size_t i{0}; i < this->keyNodes_.size(); ++i) {
-      this->copyRanges_.clear();
-      for (const auto& range : this->keyNodes_[i]->presentOutputRanges()) {
-        for (velox::vector_size_t row{0}; row < range.count; ++row) {
-          const auto outputRow = range.targetIndex + row;
+      auto& node = *this->keyNodes_[i];
+      const auto& keySourceRanges = node.presentSourceRanges();
+      const auto& keyOutputRanges = node.presentOutputRanges();
+      NIMBLE_CHECK_EQ(keySourceRanges.size(), keyOutputRanges.size());
+      valueSourceRanges_.clear();
+      valueOutputRanges_.clear();
+      for (size_t range{0}; range < keySourceRanges.size(); ++range) {
+        for (velox::vector_size_t row{0}; row < keyOutputRanges[range].count;
+             ++row) {
+          const auto outputRow = keyOutputRanges[range].targetIndex + row;
           const auto outputElementOffset = nextElementOffsets_[outputRow]++;
-          flatKeysVector->set(
-              outputElementOffset, this->keyNodes_[i]->key().get());
-          this->copyRanges_.push_back({
-              .sourceIndex = outputRow,
+          flatKeysVector->set(outputElementOffset, node.key().get());
+          const auto valueRow =
+              keySourceRanges[range].startRow + static_cast<uint32_t>(row);
+          valueSourceRanges_.emplace_back(valueRow, valueRow + 1);
+          valueOutputRanges_.push_back({
+              .sourceIndex =
+                  static_cast<velox::vector_size_t>(valueOutputRanges_.size()),
               .targetIndex = outputElementOffset,
               .count = 1,
           });
         }
       }
-      valuesVector->copyRanges(this->nodeValues_[i].get(), this->copyRanges_);
+      if (!valueSourceRanges_.empty()) {
+        co_await node.co_readValues(
+            valueSourceRanges_, valueOutputRanges_, valuesVector);
+      }
     }
     vector->setKeysAndValues(std::move(keysVector), std::move(valuesVector));
     co_return;
@@ -5330,6 +5996,11 @@ class MergedFlatMapFieldReader final
 
   // Next output entry for each selected map row during key-wise transposition.
   Vector<velox::vector_size_t> nextElementOffsets_;
+
+  // Value rows of one key that a selected read decodes, one range per row,
+  // and the map entries they land in. Reused across keys and calls.
+  std::vector<RowRange> valueSourceRanges_;
+  std::vector<velox::BaseVector::CopyRange> valueOutputRanges_;
 };
 
 template <typename T>
@@ -5422,6 +6093,9 @@ class HybridFlatMapGroupReader {
           const auto rowCount = decoder->remainingRows();
           values.resize(rowCount);
           if (rowCount > 0) {
+            // Decoders take an empty vector and add the buffers that back the
+            // decoded strings.
+            std::vector<velox::BufferPtr> stringBuffers;
             decoder->next(
                 rowCount,
                 values.data(),
@@ -5430,8 +6104,12 @@ class HybridFlatMapGroupReader {
                       "Hybrid FlatMap {} stream must not contain nulls.",
                       streamName);
                 },
-                scratchBuffers_,
+                stringBuffers,
                 /*scatterOutputBitmap=*/nullptr);
+            scratchBuffers_.insert(
+                scratchBuffers_.end(),
+                std::make_move_iterator(stringBuffers.begin()),
+                std::make_move_iterator(stringBuffers.end()));
           }
           NIMBLE_CHECK_FILE_EQ(
               decoder->remainingRows(),
@@ -5459,92 +6137,76 @@ class HybridFlatMapGroupReader {
     }
 
     const bool hasValueStreams = hasValueStreams_();
+    const HybridFlatMapGroupMetadata metadata{
+        .numKeys = static_cast<uint32_t>(keys().size()),
+        .numAllKeyPresenceBits = keyPresenceBits_.empty()
+            ? std::nullopt
+            : std::optional<uint32_t>{static_cast<uint32_t>(
+                  keyPresenceBits_.size())},
+        .numSetKeyPresenceBits = static_cast<uint32_t>(
+            std::count(keyPresenceBits_.begin(), keyPresenceBits_.end(), true)),
+        .numInMap = static_cast<uint32_t>(inMap_.size()),
+        .listsKeys = hasKeyPresenceList(),
+        .hasValueStreams = hasValueStreams,
+    };
 
-    // The writer omits all-false in-map metadata. With no value streams, the
-    // group therefore has no entries in this batch, even if key presence was
-    // retained to preserve the schema prefix.
-    if (inMap_.empty() && !hasValueStreams) {
-      NIMBLE_CHECK_FILE(
-          keyPresenceList_.empty(),
-          "Hybrid FlatMap group lists keys without in-map rows.");
-      keyPresenceBits_.clear();
+    // Lays out the group in one pass over its present keys. Each selected key
+    // also maps its in-map cells to positions in the group's decoded values.
+    // Cells where the key is absent keep kAbsentHybridFlatMapValueIndex.
+    // Unselected keys are only counted, because their values still take
+    // positions in the value stream.
+    valueIndices_.assign(inMap_.size(), kAbsentHybridFlatMapValueIndex);
+    decodeHybridFlatMapGroupLayout(
+        metadata,
+        [&](uint32_t key) { return keyPresenceBits_[key]; },
+        [&](uint32_t key,
+            uint32_t presentKey,
+            uint32_t inMapBegin,
+            uint32_t inMapEnd,
+            uint32_t firstValue) {
+          // Reserves room for the selected keys at the first present key, so a
+          // group without entries reserves nothing. Include selects at most the
+          // listed keys. Exclude may select every present key.
+          if (presentKey == 0) {
+            selectedKeyIndices_.reserve(
+                selectionMode_ == SelectionMode::Include
+                    ? selectedKeys_.size()
+                    : metadata.numPresentKeys());
+          }
+          const auto* begin = inMap_.data() + inMapBegin;
+          const auto* end = inMap_.data() + inMapEnd;
+
+          // A key the selection drops is decoded but never emitted. It still
+          // returns its value count, because the next key's values start
+          // after its values in the shared value stream.
+          if (!isSelected(key)) {
+            return static_cast<uint32_t>(std::count(begin, end, true));
+          }
+
+          // A selected key is emitted, and each of its present rows gets the
+          // next value position, starting at firstValue.
+          selectedKeyIndices_.push_back(SelectedKeyIndex{key, presentKey});
+          auto value = static_cast<velox::vector_size_t>(firstValue);
+          for (const auto* cell = begin; cell < end; ++cell) {
+            if (*cell) {
+              valueIndices_[cell - inMap_.data()] = value++;
+            }
+          }
+
+          // The positions handed out are the key's value count.
+          return static_cast<uint32_t>(value) - firstValue;
+        },
+        [&](uint32_t key) { return keyNameAt(key); },
+        layout_);
+
+    // A group with no in-map rows and no value streams has no entries in this
+    // batch.
+    if (layout_.empty()) {
       co_return;
     }
-
-    if (keyPresenceBits_.empty()) {
-      // A key list carries no presence bits; every listed key is present. An
-      // omitted key-presence bitmap with in-map rows applies to all schema
-      // keys. All-false metadata is omitted only when the group is empty.
-      keyPresenceBits_.resize(keys().size(), true);
-    }
-
-    NIMBLE_CHECK_FILE_LE(
-        keyPresenceBits_.size(),
-        keys().size(),
-        "Hybrid FlatMap key-presence count exceeds schema key count.");
-    const auto numPresentKeys = static_cast<uint32_t>(
-        std::count(keyPresenceBits_.begin(), keyPresenceBits_.end(), true));
-    if (numPresentKeys == 0) {
-      NIMBLE_CHECK_FILE(
-          inMap_.empty(),
-          "Hybrid FlatMap group has in-map rows without present keys.");
-      NIMBLE_CHECK_FILE(
-          !hasValueStreams,
-          "Hybrid FlatMap group has value streams without present keys.");
-      keyPresenceBits_.clear();
-      co_return;
-    }
-    NIMBLE_CHECK_FILE(
-        !inMap_.empty(),
-        "Hybrid FlatMap group with present keys is missing in-map rows.");
-    const auto numInMap = static_cast<uint32_t>(inMap_.size());
-    NIMBLE_CHECK_FILE_EQ(
-        numInMap % numPresentKeys,
-        0,
-        "Hybrid FlatMap in-map count is not divisible by present key "
-        "count.");
-    nonNullRowCount_ = numInMap / numPresentKeys;
-
-    valueIndices_.assign(numInMap, kAbsentHybridFlatMapValueIndex);
-    selectedKeyIndices_.reserve(
-        selectionMode_ == SelectionMode::Include ? selectedKeys_.size()
-                                                 : numPresentKeys);
-    velox::vector_size_t numValues{0};
-    uint32_t presentKeyIndex{0};
-    for (uint32_t schemaKeyIndex = 0; schemaKeyIndex < keyPresenceBits_.size();
-         ++schemaKeyIndex) {
-      if (!keyPresenceBits_[schemaKeyIndex]) {
-        continue;
-      }
-      const bool selected = isSelected(schemaKeyIndex);
-      const auto keyOffset = presentKeyIndex * nonNullRowCount_;
-      bool hasPresentValue{false};
-      if (selected) {
-        selectedKeyIndices_.push_back(
-            SelectedKeyIndex{schemaKeyIndex, presentKeyIndex});
-        for (uint32_t row = 0; row < nonNullRowCount_; ++row) {
-          const auto cell = keyOffset + row;
-          if (inMap_[cell]) {
-            valueIndices_[cell] = numValues;
-            ++numValues;
-            hasPresentValue = true;
-          }
-        }
-      } else {
-        for (uint32_t row = 0; row < nonNullRowCount_; ++row) {
-          if (inMap_[keyOffset + row]) {
-            ++numValues;
-            hasPresentValue = true;
-          }
-        }
-      }
-      NIMBLE_CHECK_FILE(
-          hasPresentValue,
-          "Hybrid FlatMap key '{}' has no present rows.",
-          keyNameAt(schemaKeyIndex));
-      ++presentKeyIndex;
-    }
-    NIMBLE_CHECK_FILE_EQ(presentKeyIndex, numPresentKeys);
+    nonNullRowCount_ = layout_.numNonNullRows;
+    const auto numValues =
+        static_cast<velox::vector_size_t>(layout_.numValues());
 
     NIMBLE_CHECK_NOT_NULL(valueReader_, "Missing hybrid FlatMap value reader.");
     if (!hasValueStreams) {
@@ -5569,7 +6231,7 @@ class HybridFlatMapGroupReader {
       return;
     }
     // Missing key-presence and in-map streams represent an empty group.
-    if (keyPresenceBits_.empty()) {
+    if (layout_.empty()) {
       nextNonNullRow_ += count;
       return;
     }
@@ -5591,7 +6253,7 @@ class HybridFlatMapGroupReader {
     if (count == 0) {
       return;
     }
-    if (!keyPresenceBits_.empty()) {
+    if (!layout_.empty()) {
       NIMBLE_CHECK_LE(
           nextNonNullRow_ + count,
           nonNullRowCount_,
@@ -5622,6 +6284,7 @@ class HybridFlatMapGroupReader {
     scratchBuffers_.clear();
     keyPresenceBits_.clear();
     inMap_.clear();
+    layout_.clear();
   }
 
  private:
@@ -5641,14 +6304,11 @@ class HybridFlatMapGroupReader {
     Vector<DecodedKey> keys{pool};
     keys.reserve(group.groupKeys.size());
     for (const auto& key : group.groupKeys) {
-      if constexpr (std::is_same_v<T, velox::StringView>) {
-        keys.emplace_back(key);
-      } else {
-        // Callers that build a reader for every serialized value parse these
-        // keys for every batch, so canonical keys take the allocation-free
-        // path. Any other key throws an error that names its problem.
-        keys.push_back(HybridFlatMap::parseCanonicalIntegerKey<T>(key));
-      }
+      // Callers that build a reader for every serialized value parse these
+      // keys for every batch, so canonical integer keys take the
+      // allocation-free path. Any other integer key throws an error that names
+      // its problem.
+      keys.push_back(HybridFlatMap::parseKey<DecodedKey>(key));
     }
     return keys;
   }
@@ -5712,15 +6372,15 @@ class HybridFlatMapGroupReader {
   const Vector<DecodedKey> keys_;
   // Owns the reader for values shared by every key in this group.
   std::unique_ptr<FieldReader> valueReader_;
-  // One presence bit per key in keys(), or empty when the group has no keys in
-  // this batch. Decoded from the key-presence bitmap, where a shorter bitmap
-  // omits trailing keys that were added to the accumulated schema by later
-  // batches. All set over a key-presence list.
+  // The decoded key-presence bitmap, one bit per key in keys(). A shorter
+  // bitmap omits trailing keys that were added to the accumulated schema by
+  // later batches. Empty when the bitmap is omitted or the group lists its
+  // keys, in which case every key is present.
   Vector<bool> keyPresenceBits_;
   // The batch's present keys, listed only by a Default group with
   // HybridFlatMap::KeyPresenceMode::kKeyList; empty for bitmap groups. The
-  // list is the sole record of the group's keys: keys_ is empty and
-  // keyPresenceBits_ is all set. String keys view scratchBuffers_.
+  // list is the sole record of the group's keys: keys_ and keyPresenceBits_
+  // are empty. String keys view scratchBuffers_.
   Vector<DecodedKey> keyPresenceList_;
   // Decoded key-major row-presence bits. Cell (present key, row) is at
   // key * nonNullRowCount_ + row.
@@ -5732,6 +6392,9 @@ class HybridFlatMapGroupReader {
   uint32_t nextNonNullRow_{0};
   // Number of compact non-null parent rows represented by inMap_.
   uint32_t nonNullRowCount_{0};
+  // Present keys and their value ranges in the current batch. Empty when the
+  // group has no keys in this batch.
+  HybridFlatMapGroupLayout layout_;
   // Selected schema-key and compact present-key ordinals.
   std::vector<SelectedKeyIndex> selectedKeyIndices_;
   // Maps each key-major presence cell to values_, or the absent sentinel.
@@ -6099,11 +6762,12 @@ class HybridFlatMapFieldReaderFactory final : public FieldReaderFactory {
       auto hasValueStreams = std::move(parameters.hasValueStreams);
       if (!hasValueStreams) {
         // Standalone readers have a fixed decoder map, so infer stream
-        // presence from its offsets. Deserializer supplies the batch-aware
-        // callback because it reuses decoders across batches.
+        // presence from its non-null decoders. Deserializer supplies the
+        // batch-aware callback because it reuses decoders across batches.
         const bool valueStreamsPresent = visitPresenceStreamOffsets(
-            *group.valueType,
-            [&](offset_size offset) { return decoders.contains(offset); });
+            *group.valueType, [&decoders](offset_size offset) {
+              return hasDecoderStream(offset, decoders);
+            });
         hasValueStreams = [valueStreamsPresent]() {
           return valueStreamsPresent;
         };
@@ -6201,6 +6865,7 @@ std::unique_ptr<FieldReaderFactory> createFlatMapReaderFactory(
           std::move(inMapDescriptors),                                     \
           std::move(valueReaders),                                         \
           selectedChildren,                                                \
+          params,                                                          \
           pool);                                                           \
     }                                                                      \
   }
@@ -6365,7 +7030,8 @@ std::unique_ptr<FieldReaderFactory> createFieldReaderFactory(
     }
     case velox::TypeKind::ARRAY: {
       NIMBLE_CHECK(
-          nimbleType->isArray() || nimbleType->isArrayWithOffsets(),
+          nimbleType->isArray() || nimbleType->isArrayWithOffsets() ||
+              nimbleType->isSlidingWindowArray(),
           "Provided schema doesn't match file schema.");
       NIMBLE_CHECK_EQ(
           veloxType->size(),
@@ -6390,6 +7056,27 @@ std::unique_ptr<FieldReaderFactory> createFieldReaderFactory(
             : std::make_unique<NullFieldReaderFactory>(
                   elementType->type(), pool);
         return std::make_unique<ArrayFieldReaderFactory>(
+            veloxType->type(), nimbleType.get(), std::move(elements), pool);
+      } else if (nimbleType->isSlidingWindowArray()) {
+        const auto& nimbleArray = nimbleType->asSlidingWindowArray();
+        offsets.emplace_back(nimbleArray.lengthsDescriptor().offset());
+        offsets.emplace_back(nimbleArray.offsetsDescriptor().offset());
+        auto& elementType = veloxType->childAt(0);
+        auto elements = isSelected(elementType->id())
+            ? createFieldReaderFactory(
+                  parameters,
+                  decodePlanBuilder,
+                  getDecodePool,
+                  nimbleArray.elements(),
+                  elementType,
+                  offsets,
+                  isSelected,
+                  level + 1,
+                  /*name=*/nullptr,
+                  pool)
+            : std::make_unique<NullFieldReaderFactory>(
+                  elementType->type(), pool);
+        return std::make_unique<SlidingWindowArrayFieldReaderFactory>(
             veloxType->type(), nimbleType.get(), std::move(elements), pool);
       } else {
         auto& nimbleArrayWithOffsets = nimbleType->asArrayWithOffsets();
@@ -6778,32 +7465,26 @@ std::unique_ptr<FieldReaderFactory> createHybridFlatMapFieldReaderFactory(
   const auto& valueType = veloxType->childAt(1);
   std::vector<HybridFlatMapGroupReaderParams> hybridGroupParams;
   hybridGroupParams.reserve(hybridMap.groupCount());
-  const auto shouldReadGroup = [&](const auto& group) {
-    if (selectionMode == SelectionMode::Exclude) {
-      if (HybridFlatMap::isDefaultGroup(group.groupId)) {
-        return true;
-      }
-      return std::any_of(
-          group.groupKeys.begin(), group.groupKeys.end(), [&](const auto& key) {
-            return !selectedKeys.contains(key);
-          });
+  // Include mode lists the keys it reads, so the key index finds their groups
+  // with one lookup per included key.
+  const auto holdsIncludedKey = selectionMode == SelectionMode::Include
+      ? hybridMap.hybridFlatMap().groupsHoldingKeys(selectedKeys)
+      : std::vector<bool>{};
+  const auto shouldReadGroup = [&](size_t groupIndex, const auto& group) {
+    if (selectionMode == SelectionMode::Include) {
+      return static_cast<bool>(holdsIncludedKey[groupIndex]);
     }
-    // A Default group that lists its keys may hold any key in no configured
-    // group.
-    if (hybridMap.useKeyPresentList(group.groupId)) {
-      return std::any_of(
-          selectedKeys.begin(), selectedKeys.end(), [&](const auto& key) {
-            return !hybridMap.findGroup(key).has_value();
-          });
+    if (HybridFlatMap::isDefaultGroup(group.groupId)) {
+      return true;
     }
     return std::any_of(
         group.groupKeys.begin(), group.groupKeys.end(), [&](const auto& key) {
-          return selectedKeys.contains(key);
+          return !selectedKeys.contains(key);
         });
   };
   for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
     const auto& group = hybridMap.groupAt(i);
-    if (!shouldReadGroup(group)) {
+    if (!shouldReadGroup(i, group)) {
       continue;
     }
     offsets.push_back(group.keyPresenceDescriptor.offset());

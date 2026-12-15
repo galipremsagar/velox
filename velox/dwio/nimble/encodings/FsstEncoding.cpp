@@ -16,6 +16,7 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -129,10 +130,14 @@ size_t sumLengths(std::span<const size_t> lengths) {
 
 CompressionType readFsstCompressionType(
     std::string_view encoding,
-    size_t& offset) {
+    size_t& offset,
+    bool& hasDecodedLengths) {
   NIMBLE_CHECK_LT(offset, encoding.size(), "Truncated FSST compression type.");
-  const auto value = static_cast<uint8_t>(encoding[offset++]);
-  const auto compressionType = static_cast<CompressionType>(value);
+  const auto compressionTypeAndFlag = static_cast<uint8_t>(encoding[offset++]);
+  hasDecodedLengths =
+      (compressionTypeAndFlag & FsstEncoding::kDecodedLengthsFlag) != 0;
+  const auto compressionType = static_cast<CompressionType>(
+      compressionTypeAndFlag & ~FsstEncoding::kDecodedLengthsFlag);
   switch (compressionType) {
     case CompressionType::Uncompressed:
     case CompressionType::Zstd:
@@ -141,7 +146,28 @@ CompressionType readFsstCompressionType(
     case CompressionType::OpenZL:
       return compressionType;
   }
-  NIMBLE_FAIL("Unsupported FSST compression type: {}.", value);
+  NIMBLE_FAIL("Unsupported FSST compression type: {}.", compressionTypeAndFlag);
+}
+
+// Checks the prefix of the nested decoded lengths encoding, which says what the
+// encoding holds, before an encoding is created from it.
+void validateDecodedLengthsPrefix(
+    std::string_view encoded,
+    uint32_t rowCount,
+    bool useVarintRowCount) {
+  const auto prefix = EncodingPrefix::consume(encoded, useVarintRowCount);
+  NIMBLE_CHECK_FILE_EQ(
+      EncodingPrefix::dataType(prefix),
+      DataType::Uint32,
+      "FSST decoded lengths encoding must contain Uint32 values.");
+  NIMBLE_CHECK_FILE_NE(
+      EncodingPrefix::encodingType(prefix),
+      EncodingType::Nullable,
+      "FSST decoded lengths encoding must not be nullable.");
+  NIMBLE_CHECK_FILE_EQ(
+      EncodingPrefix::readRowCount(prefix, useVarintRowCount),
+      rowCount,
+      "FSST decoded lengths row count does not match the parent encoding.");
 }
 
 uint32_t readFsstHeaderVarint(std::string_view encoding, size_t& offset) {
@@ -182,6 +208,16 @@ uint32_t readFsstHeaderVarint(std::string_view encoding, size_t& offset) {
       reinterpret_cast<unsigned char*>(output));
 }
 
+// libfsst's scalar compressBulk() passes each input pointer to memcpy() even
+// for zero-length strings. Substitute a non-null address for empty views whose
+// data() is nullptr so UBSan nonnull checks pass.
+const unsigned char* nonNullInputData(std::string_view value) {
+  static constexpr unsigned char kEmptyByte{0};
+  return value.data() != nullptr
+      ? reinterpret_cast<const unsigned char*>(value.data())
+      : &kEmptyByte;
+}
+
 } // namespace
 
 FsstEncoding::CompressedValues::CompressedValues(
@@ -195,7 +231,9 @@ FsstEncoding::Header FsstEncoding::parseHeader(
       offset, encoding.size(), "FSST header offset exceeds encoding bounds.");
 
   Header header{};
-  header.compressionType = readFsstCompressionType(encoding, offset);
+  bool hasDecodedLengths{false};
+  header.compressionType =
+      readFsstCompressionType(encoding, offset, hasDecodedLengths);
   const auto symbolTableSize = readFsstHeaderVarint(encoding, offset);
   NIMBLE_CHECK_GT(
       symbolTableSize, 0, "FSST symbol table size must be positive.");
@@ -219,6 +257,20 @@ FsstEncoding::Header FsstEncoding::parseHeader(
       "FSST lengths encoding exceeds encoding bounds.");
   header.lengths = encoding.substr(offset, lengthsSize);
   offset += lengthsSize;
+
+  if (hasDecodedLengths) {
+    const auto decodedLengthsSize = readFsstHeaderVarint(encoding, offset);
+    NIMBLE_CHECK_GT(
+        decodedLengthsSize,
+        0,
+        "FSST decoded lengths encoding size must be positive.");
+    NIMBLE_CHECK_LE(
+        static_cast<size_t>(decodedLengthsSize),
+        encoding.size() - offset,
+        "FSST decoded lengths encoding exceeds encoding bounds.");
+    header.decodedLengths = encoding.substr(offset, decodedLengthsSize);
+    offset += decodedLengthsSize;
+  }
   header.blob = encoding.substr(offset);
   return header;
 }
@@ -328,7 +380,7 @@ FsstEncoding::CompressedValues FsstEncoding::compressValues(
   Vector<const unsigned char*> inputPtrs{pool, valueCount};
   for (uint32_t i = 0; i < valueCount; ++i) {
     inputLengths[i] = values[i].size();
-    inputPtrs[i] = reinterpret_cast<const unsigned char*>(values[i].data());
+    inputPtrs[i] = nonNullInputData(values[i]);
   }
   result.totalInputSize =
       sumLengths({inputLengths.data(), inputLengths.size()});
@@ -391,13 +443,29 @@ std::string_view FsstEncoding::encodeCompressedLengths(
     std::span<const size_t> compressedLengths,
     Buffer& buffer,
     const Encoding::Options& options) {
-  Vector<uint32_t> lengths{&buffer.getMemoryPool(), compressedLengths.size()};
+  ScopedVector<uint32_t> lengths{
+      compressedLengths.size(), &buffer.getMemoryPool(), options.bufferPool};
   for (size_t i = 0; i < compressedLengths.size(); ++i) {
     lengths[i] = static_cast<uint32_t>(compressedLengths[i]);
   }
 
   return selection.template encodeNested<uint32_t>(
       EncodingIdentifiers::Fsst::Lengths, {lengths}, buffer, options);
+}
+
+std::string_view FsstEncoding::encodeDecodedLengths(
+    EncodingSelection<physicalType>& selection,
+    std::span<const physicalType> values,
+    Buffer& buffer,
+    const Encoding::Options& options) {
+  ScopedVector<uint32_t> lengths{
+      values.size(), &buffer.getMemoryPool(), options.bufferPool};
+  for (size_t i = 0; i < values.size(); ++i) {
+    lengths[i] = static_cast<uint32_t>(values[i].size());
+  }
+
+  return selection.template encodeNested<uint32_t>(
+      EncodingIdentifiers::Fsst::DecodedLengths, {lengths}, buffer, options);
 }
 
 std::string_view FsstEncoding::encodeTrivialFallback(
@@ -428,6 +496,7 @@ FsstEncoding::FsstEncoding(
           std::
               string_view>{pool, validateEncodedPrefix(data, options), options},
       lengthBuffer_{&pool},
+      decodedLengthBuffer_{&pool},
       stringPages_{&pool, stringBufferFactory, kStringPageSize},
       decodeCacheEntries_{&pool},
       decodeCacheBuckets_{&pool},
@@ -456,6 +525,7 @@ FsstEncoding::FsstEncoding(
       lengths->rowCount(),
       this->rowCount(),
       "FSST lengths row count does not match the parent encoding.");
+  decodedLengthsData_ = header.decodedLengths;
   if (header.compressionType == CompressionType::Uncompressed) {
     blob_ = header.blob;
   } else {
@@ -480,20 +550,42 @@ std::string_view FsstEncoding::lengthsEncoding(
   return header.lengths;
 }
 
+std::string_view FsstEncoding::decodedLengthsEncoding(
+    std::string_view encoding,
+    const Encoding::Options& options) {
+  validateEncodedPrefix(encoding, options);
+  const auto prefixSize =
+      EncodingPrefix::prefixSize(encoding, options.useVarintRowCount);
+  return parseHeader(encoding, prefixSize).decodedLengths;
+}
+
 void FsstEncoding::captureNestedEncoding(
     std::string_view encoding,
     std::vector<std::optional<const EncodingLayout>>& children,
     const Encoding::Options& options) {
-  children.reserve(1);
+  children.reserve(2);
   children.emplace_back(
       EncodingLayoutCapture::capture(
           lengthsEncoding(encoding, options), options));
+  // A replay needs a slot for the decoded lengths even when this encoding has
+  // none to capture.
+  const auto decodedLengths = decodedLengthsEncoding(encoding, options);
+  if (decodedLengths.empty()) {
+    children.emplace_back(std::nullopt);
+  } else {
+    children.emplace_back(
+        EncodingLayoutCapture::capture(decodedLengths, options));
+  }
 }
 
 void FsstEncoding::reset() {
   row_ = 0;
   blobOffset_ = 0;
   lengths_->reset();
+  if (decodedLengths_ != nullptr) {
+    decodedLengths_->reset();
+  }
+  decodedLengthsRow_ = 0;
   stringPages_.reset();
 }
 
@@ -536,18 +628,102 @@ void FsstEncoding::materialize(uint32_t rowCount, void* buffer) {
 
   const std::span<std::string_view> output{
       velox::checkedNotNull(static_cast<std::string_view*>(buffer)), rowCount};
-  if (!options_.fsstDecodeCacheEnabled()) {
-    for (uint32_t i = 0; i < rowCount; ++i) {
-      const auto compressedLen = lengthBuffer_[i];
-      output[i] =
-          decompressToStringBuffer(blob_.substr(blobOffset_, compressedLen));
-      blobOffset_ += compressedLen;
-    }
-  } else {
+  if (options_.fsstDecodeCacheEnabled()) {
     materializeWithDecodeCache(rowCount, output);
+  } else if (!decodedLengthsData_.empty()) {
+    readDecodedLengths(rowCount);
+    decodeRows(
+        lengthBuffer_.data(),
+        decodedLengthBuffer_.data(),
+        rowCount,
+        output.data());
+  } else {
+    for (uint32_t i = 0; i < rowCount; ++i) {
+      const auto compressedLength = lengthBuffer_[i];
+      output[i] =
+          decompressToStringBuffer(blob_.substr(blobOffset_, compressedLength));
+      blobOffset_ += compressedLength;
+    }
   }
   row_ += rowCount;
   checkFinalBlobPosition();
+}
+
+void FsstEncoding::readDecodedLengths(uint32_t numRows) {
+  if (decodedLengths_ == nullptr) {
+    // Checks the prefix before the encoding is created: a string encoding would
+    // write through the factory below, which returns no buffer. Keeps the
+    // encoding only when every check passes, so that a read that fails fails
+    // the same way each time.
+    validateDecodedLengthsPrefix(
+        decodedLengthsData_, this->rowCount(), options_.useVarintRowCount);
+    auto decodedLengths = EncodingFactory().create(
+        *pool_,
+        decodedLengthsData_,
+        [](uint32_t /*totalLength*/) -> void* { return nullptr; },
+        options_);
+    NIMBLE_CHECK_FILE(
+        !velox::checkedNotNull(decodedLengths.get())->isNullable(),
+        "FSST decoded lengths encoding must not be nullable.");
+    decodedLengths_ = std::move(decodedLengths);
+  }
+  if (decodedLengthsRow_ < row_) {
+    decodedLengths_->skip(row_ - decodedLengthsRow_);
+  }
+  decodedLengthBuffer_.resize(numRows);
+  decodedLengths_->materialize(numRows, decodedLengthBuffer_.data());
+  decodedLengthsRow_ = row_ + numRows;
+}
+
+void FsstEncoding::decodeRows(
+    const uint32_t* compressedLengths,
+    const uint32_t* decodedLengths,
+    uint32_t numRows,
+    std::string_view* output) {
+  uint32_t firstRow{0};
+  while (firstRow < numRows) {
+    size_t compressedBytes{0};
+    size_t decodedBytes{0};
+    uint32_t numGroupRows{0};
+    // A group has at most kMaxRowsPerDecode rows and kMaxBytesPerDecode bytes.
+    // Its first row always joins, so a row over the byte limit stands alone.
+    while (firstRow + numGroupRows < numRows &&
+           numGroupRows < kMaxRowsPerDecode) {
+      const auto compressedLength = compressedLengths[firstRow + numGroupRows];
+      const auto decodedLength = decodedLengths[firstRow + numGroupRows];
+      if (numGroupRows > 0 &&
+          decodedBytes + decodedLength > kMaxBytesPerDecode) {
+        break;
+      }
+      validateDecodedLength(compressedLength, decodedLength);
+      compressedBytes += compressedLength;
+      decodedBytes += decodedLength;
+      ++numGroupRows;
+    }
+
+    std::string_view decoded;
+    if (decodedBytes > 0) {
+      const auto compressed = blob_.substr(blobOffset_, compressedBytes);
+      const auto capacity = decodedBytes + kDecoderSlack;
+      decoded = stringPages_.write(capacity, [&](char* decodedOutput) {
+        const auto decodedSize =
+            decompressValue(decoder_, compressed, capacity, decodedOutput);
+        NIMBLE_CHECK_FILE_EQ(
+            decodedSize,
+            decodedBytes,
+            "FSST decoded size does not match the decoded lengths.");
+        return decodedSize;
+      });
+    }
+    const char* position = decoded.data();
+    for (uint32_t i = 0; i < numGroupRows; ++i) {
+      const auto decodedLength = decodedLengths[firstRow + i];
+      output[firstRow + i] = {position, decodedLength};
+      position += decodedLength;
+    }
+    blobOffset_ += compressedBytes;
+    firstRow += numGroupRows;
+  }
 }
 
 FOLLY_NOINLINE void FsstEncoding::materializeWithDecodeCache(
@@ -853,6 +1029,9 @@ std::string_view FsstEncoding::encode(
         lengthsBuffer.get(),
         options);
 
+    const std::string_view serializedDecodedLengths =
+        encodeDecodedLengths(selection, values, lengthsBuffer.get(), options);
+
     const bool useVarint = options.useVarintRowCount;
     const auto valueCount = static_cast<uint32_t>(values.size());
     size_t encodingSize = Encoding::serializePrefixSize(valueCount, useVarint) +
@@ -860,7 +1039,9 @@ std::string_view FsstEncoding::encode(
         varint::varintSize(compressedValues.symbolTableSize) +
         compressedValues.symbolTableSize +
         varint::varintSize(serializedLengths.size()) +
-        serializedLengths.size() + compressedValues.totalCompressedSize;
+        serializedLengths.size() +
+        varint::varintSize(serializedDecodedLengths.size()) +
+        serializedDecodedLengths.size() + compressedValues.totalCompressedSize;
 
     auto compressionPolicy = selection.compressionPolicy();
     const auto* checkedCompressionPolicy =
@@ -883,12 +1064,16 @@ std::string_view FsstEncoding::encode(
       Encoding::serializePrefix(
           EncodingType::Fsst, DataType::String, valueCount, useVarint, pos);
       encoding::writeChar(
-          static_cast<char>(compressionEncoder.compressionType()), pos);
+          static_cast<char>(
+              static_cast<uint8_t>(compressionEncoder.compressionType()) |
+              kDecodedLengthsFlag),
+          pos);
       encoding::writeVarintString(
           {reinterpret_cast<const char*>(compressedValues.symbolTableData),
            compressedValues.symbolTableSize},
           pos);
       encoding::writeVarintString(serializedLengths, pos);
+      encoding::writeVarintString(serializedDecodedLengths, pos);
       compressionEncoder.write(pos);
 
       NIMBLE_CHECK_EQ(pos - reserved, encodingSize, "Encoding size mismatch.");
@@ -973,11 +1158,24 @@ std::string_view FsstEncoding::slice(
       slicedLengths.size(),
       std::numeric_limits<uint32_t>::max(),
       "Sliced FSST lengths encoding exceeds the supported size.");
+
+  const bool hasDecodedLengths = !header.decodedLengths.empty();
+  std::string_view slicedDecodedLengths;
+  uint64_t decodedLengthsSectionSize{0};
+  if (hasDecodedLengths) {
+    validateDecodedLengthsPrefix(
+        header.decodedLengths, sourceRowCount, options.useVarintRowCount);
+    slicedDecodedLengths = EncodingFactory::slice(
+        header.decodedLengths, offset, length, scopedBuffer.get(), options);
+    decodedLengthsSectionSize =
+        varint::varintSize(slicedDecodedLengths.size()) +
+        slicedDecodedLengths.size();
+  }
   const uint64_t fixedEncodingSize =
       EncodingPrefix::serializedSize(length, options.useVarintRowCount) +
       kCompressionTypeSize + varint::varintSize(header.symbolTable.size()) +
       header.symbolTable.size() + varint::varintSize(slicedLengths.size()) +
-      slicedLengths.size();
+      slicedLengths.size() + decodedLengthsSectionSize;
   constexpr auto kMaxEncodingSize =
       static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
   NIMBLE_CHECK_FILE_LE(
@@ -998,9 +1196,16 @@ std::string_view FsstEncoding::slice(
       length,
       options.useVarintRowCount,
       pos);
-  encoding::writeChar(static_cast<char>(CompressionType::Uncompressed), pos);
+  encoding::writeChar(
+      static_cast<char>(
+          static_cast<uint8_t>(CompressionType::Uncompressed) |
+          (hasDecodedLengths ? kDecodedLengthsFlag : 0)),
+      pos);
   encoding::writeVarintString(header.symbolTable, pos);
   encoding::writeVarintString(slicedLengths, pos);
+  if (hasDecodedLengths) {
+    encoding::writeVarintString(slicedDecodedLengths, pos);
+  }
   encoding::writeBytes(blob.substr(blobOffset, blobBytes), pos);
   NIMBLE_CHECK_EQ(
       static_cast<uint64_t>(pos - reserved),
@@ -1010,20 +1215,111 @@ std::string_view FsstEncoding::slice(
 }
 
 uint64_t FsstEncoding::estimateSize(
-    uint64_t rowCount,
+    std::span<const std::string_view> values,
     const Statistics<std::string_view>& statistics,
     const Encoding::Options& options) {
-  const uint64_t estimatedBlobSize = static_cast<uint64_t>(
-      statistics.totalStringsLength() * options.fsstCompressionTargetRatio);
-  const uint64_t estimatedMaxCompressedLength = static_cast<uint64_t>(
-      std::ceil(statistics.max().size() * options.fsstCompressionTargetRatio));
+  NIMBLE_USER_CHECK_LE(
+      values.size(),
+      std::numeric_limits<uint32_t>::max(),
+      "FSST row count exceeds the supported size.");
+  const auto rowCount = static_cast<uint32_t>(values.size());
+  if (values.empty()) {
+    return 0;
+  }
+  const auto numSamples = std::min(values.size(), kEstimateSampleRows);
+  std::array<size_t, kEstimateSampleRows> inputLengths{};
+  std::array<const unsigned char*, kEstimateSampleRows> inputPointers{};
+  std::array<size_t, kEstimateSampleRows> originalLengths{};
+  size_t totalSampleBytes{0};
+  for (size_t i = 0; i < numSamples; ++i) {
+    const auto row =
+        numSamples == 1 ? 0 : i * (values.size() - 1) / (numSamples - 1);
+    const auto value = values[row];
+    const auto length = std::min(value.size(), kEstimateSampleStringBytes);
+
+    // Spread windows across long strings to avoid sampling only their prefixes.
+    const auto offset = numSamples == 1
+        ? (value.size() - length) / 2
+        : i * (value.size() - length) / (numSamples - 1);
+    inputLengths[i] = length;
+    originalLengths[i] = value.size();
+    inputPointers[i] = nonNullInputData(value.substr(offset, length));
+    totalSampleBytes += length;
+  }
+  if (totalSampleBytes == 0) {
+    // Use Trivial's size when the sample has no bytes to measure compression.
+    return TrivialEncoding<std::string_view>::estimateSize(
+        rowCount, statistics, options);
+  }
+
+  std::unique_ptr<fsst_encoder_t, decltype(&nimble_fsst_destroy)> encoder{
+      nimble_fsst_create(
+          numSamples,
+          inputLengths.data(),
+          inputPointers.data(),
+          /*zeroTerminated=*/0),
+      &nimble_fsst_destroy};
+  NIMBLE_CHECK_NOT_NULL(encoder, "FSST sample encoder creation failed.");
+  std::array<unsigned char, FSST_MAXHEADER> symbolTable{};
+  const auto symbolTableSize =
+      nimble_fsst_export(encoder.get(), symbolTable.data());
+  NIMBLE_CHECK_LE(symbolTableSize, symbolTable.size());
+
+  // Reuse the output buffer across batches to bound stack space. FSST needs at
+  // most two bytes per input byte plus seven bytes of SIMD tail space.
+  constexpr size_t kCompressionBatchRows = 32;
+  std::array<
+      unsigned char,
+      7 + 2 * kCompressionBatchRows * kEstimateSampleStringBytes>
+      compressedBuffer{};
+  std::array<size_t, kEstimateSampleRows> compressedLengths{};
+  std::array<unsigned char*, kCompressionBatchRows> compressedPointers{};
+  size_t totalCompressedBytes{0};
+  uint64_t estimatedMaxCompressedLength{0};
+  for (size_t offset = 0; offset < numSamples;
+       offset += kCompressionBatchRows) {
+    const auto numRows = std::min(kCompressionBatchRows, numSamples - offset);
+    const auto numCompressed = nimble_fsst_compress(
+        encoder.get(),
+        numRows,
+        inputLengths.data() + offset,
+        inputPointers.data() + offset,
+        compressedBuffer.size(),
+        compressedBuffer.data(),
+        compressedLengths.data() + offset,
+        compressedPointers.data());
+    NIMBLE_CHECK_EQ(
+        numCompressed, numRows, "FSST sample compression missed strings.");
+    for (size_t i = offset; i < offset + numRows; ++i) {
+      totalCompressedBytes += compressedLengths[i];
+      if (inputLengths[i] != 0) {
+        estimatedMaxCompressedLength = std::max(
+            estimatedMaxCompressedLength,
+            static_cast<uint64_t>(std::ceil(
+                static_cast<long double>(compressedLengths[i]) *
+                originalLengths[i] / inputLengths[i])));
+      }
+    }
+  }
+  const auto compressionRatio =
+      static_cast<long double>(totalCompressedBytes) / totalSampleBytes;
+  const auto estimatedBlobSize = static_cast<uint64_t>(
+      std::ceil(statistics.totalStringsLength() * compressionRatio));
+  estimatedMaxCompressedLength = std::max(
+      estimatedMaxCompressedLength,
+      static_cast<uint64_t>(
+          std::ceil(statistics.max().size() * compressionRatio)));
   const uint64_t estimatedLengthsSize =
       FixedBitWidthEncoding<uint32_t>::estimateSize(
           rowCount, 0, estimatedMaxCompressedLength, options);
+  const uint64_t estimatedDecodedLengthsSize =
+      FixedBitWidthEncoding<uint32_t>::estimateSize(
+          rowCount, 0, statistics.max().size(), options);
   return Encoding::serializePrefixSize(rowCount, options.useVarintRowCount) +
-      kCompressionTypeSize + varint::varintSize(kSymbolTableOverhead) +
-      kSymbolTableOverhead + varint::varintSize(estimatedLengthsSize) +
-      estimatedLengthsSize + estimatedBlobSize;
+      kCompressionTypeSize + varint::varintSize(symbolTableSize) +
+      symbolTableSize + varint::varintSize(estimatedLengthsSize) +
+      estimatedLengthsSize + varint::varintSize(estimatedDecodedLengthsSize) +
+      estimatedDecodedLengthsSize + estimatedBlobSize;
 }
 
 std::string FsstEncoding::debugString(int offset) const {

@@ -27,6 +27,9 @@ add_library(
   CudfHashJoin.cpp
   CudfJoin.cpp
   CudfJoinBuild.cpp
+  CudfJoinIndices.cpp
+  CudfJoinMatchTracker.cpp
+  CudfJoinReadTracker.cpp
   CudfLimit.cpp
   CudfLocalMerge.cpp
   CudfLocalPartition.cpp
@@ -35,6 +38,7 @@ add_library(
   CudfOrderBy.cpp
   CudfPrestoOutput.cpp
   CudfReduce.cpp
+  CudfRowNumber.cpp
   CudfTopN.cpp
   CudfTopNRowNumber.cpp
   CudfWindow.cpp

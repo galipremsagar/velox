@@ -22,7 +22,7 @@
 
 DEFINE_string(
     nimble_selection_read_factors,
-    "Constant=1.0;Trivial=0.5;FixedBitWidth=0.8;MainlyConstant=1.0;SparseBool=1.0;Dictionary=1.0;RLE=1.0",
+    "Constant=1.0;Trivial=0.5;FixedBitWidth=0.8;MainlyConstant=1.0;SparseBool=1.0;Dictionary=1.0;RLE=1.0;Fsst=1.0",
     "Encoding selection read factors, in the format: "
     "<EncodingName>=<FactorFloatValue>;<EncodingName>=<FactorFloatValue>;...");
 
@@ -287,6 +287,12 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     "nimble.chunk.stats.version",
     "v2");
 
+// Keep the default equal to ChunkStatsWriter::Options::
+// kDefaultMaxChunkStringStatSize so an unset key leaves the writer default.
+/* static */ Config::Entry<uint32_t> Config::CHUNK_STATS_MAX_STRING_SIZE(
+    "nimble.chunk.stats.max_string_size",
+    64);
+
 /// Threshold to trigger chunking to relieve memory pressure.
 /* static */ Config::Entry<uint64_t>
     Config::CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD(
@@ -337,14 +343,6 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     Config::CHUNKING_WRITER_WIDE_SCHEMA_MAX_CHUNK_SIZE(
         "nimble.chunking.writer.wide.schema.max.chunk.size",
         kChunkingWriterWideSchemaMaxChunkSize);
-
-/* static */ Config::Entry<const std::vector<std::string>> Config::FSST_COLUMNS(
-    "nimble.fsst.columns",
-    {},
-    [](const std::vector<std::string>& val) { return folly::join(",", val); },
-    [](const std::string& /* key */, const std::string& val) {
-      return parseVector<std::string>(val);
-    });
 
 /* static */ Config::Entry<const std::vector<std::string>>
     Config::SUBINTSPLIT_COLUMNS(
@@ -474,6 +472,30 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     "nimble.stripe_group.sparse_layout",
     false);
 
+/* static */ Config::Entry<const std::vector<std::pair<EncodingType, float>>>
+    Config::STRIPE_GROUP_ENCODING_LAYOUT_READ_FACTORS(
+        "nimble.stripe_group.encoding_layout_read_factors",
+        {},
+        [](const std::vector<std::pair<EncodingType, float>>& readFactors) {
+          std::vector<std::string> parts;
+          std::transform(
+              readFactors.cbegin(),
+              readFactors.cend(),
+              std::back_inserter(parts),
+              [](const auto& readFactor) {
+                return fmt::format(
+                    "{}={}", toString(readFactor.first), readFactor.second);
+              });
+          return folly::join(";", parts);
+        },
+        [](const std::string& /* key */, const std::string& readFactorsConfig) {
+          if (readFactorsConfig.empty()) {
+            return std::vector<std::pair<EncodingType, float>>{};
+          }
+          return ManualEncodingSelectionPolicyFactory::parseEncodingReadFactors(
+              readFactorsConfig);
+        });
+
 /* static */ Config::Entry<double> Config::CHUNK_STATS_MIN_AVG_CHUNKS(
     "nimble.chunk.stats.min_avg_chunks",
     0);
@@ -502,6 +524,24 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
 /* static */ Config::Entry<bool> Config::SORT_DICTIONARY_ALPHABET(
     "nimble.dictionary.sort_alphabet",
     false);
+
+/* static */ Config::Entry<bool> Config::MAINLY_CONSTANT_NESTED_ESTIMATE(
+    "nimble.mainlyconstant.nested_estimate",
+    false);
+
+/* static */ Config::Entry<bool> Config::FIXED_BIT_WIDTH_TYPED_LANES(
+    "nimble.fixedbitwidth.typed_lanes",
+    false);
+
+/* static */ Config::Entry<uint64_t>
+    Config::FIXED_BIT_WIDTH_TYPED_LANES_MIN_VALUES(
+        "nimble.fixedbitwidth.typed_lanes_min_values",
+        256);
+
+/* static */ Config::Entry<uint32_t>
+    Config::FIXED_BIT_WIDTH_TYPED_LANES_OPENZL_LEVEL_OVERRIDE(
+        "nimble.fixedbitwidth.typed_lanes_openzl_level",
+        0);
 
 /* static */ Config::Entry<bool> Config::SKIP_CONSTANT_FLATMAP_IN_MAP_STREAMS(
     "nimble.flatmap.skip_constant_in_map_streams",

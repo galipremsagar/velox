@@ -230,11 +230,12 @@ int32_t indicesOfSetBits(
     const uint64_t* bits,
     int32_t begin,
     int32_t end,
-    int32_t* result,
+    Padded<int32_t> paddedResult,
     const A&) {
   if (end <= begin) {
     return 0;
   }
+  int32_t* result = paddedResult.get();
   int32_t row = begin & ~63;
   auto originalResult = result;
   int32_t endWord = bits::roundUp(end, 64) / 64;
@@ -1061,11 +1062,12 @@ xsimd::batch<int16_t, A> gather(
     const int32_t* indices,
     int numIndices,
     const A& arch) {
+  // Loads only the 'numIndices' indices, so that 'indices' needs no padding.
   auto first = maskGather<int32_t, int32_t, kScale>(
       xsimd::batch<int32_t, A>::broadcast(0),
       leadingMask<int32_t>(numIndices, arch),
       reinterpret_cast<const int32_t*>(base),
-      indices,
+      loadGatherIndices<int32_t, int32_t>(indices, numIndices, arch),
       arch);
   xsimd::batch<int32_t, A> second;
   constexpr int kIndicesBatchSize = xsimd::batch<int32_t, A>::size;
@@ -1074,7 +1076,8 @@ xsimd::batch<int16_t, A> gather(
         xsimd::batch<int32_t, A>::broadcast(0),
         leadingMask<int32_t>(numIndices - kIndicesBatchSize, arch),
         reinterpret_cast<const int32_t*>(base),
-        indices + kIndicesBatchSize,
+        loadGatherIndices<int32_t, int32_t>(
+            indices + kIndicesBatchSize, numIndices - kIndicesBatchSize, arch),
         arch);
   } else {
     second = xsimd::batch<int32_t, A>::broadcast(0);
@@ -1108,23 +1111,20 @@ uint8_t gather8BitsImpl(
     xsimd::batch<int32_t, A> vindex,
     int32_t numIndices,
     const xsimd::avx2&) {
-  // Computes 8 byte addresses, and 8 bit masks.  The low bits of the
-  // row select the bit mask, the rest of the bits are the byte
-  // offset.  There is an AND which will be zero if the bit is not set.
-  // This is finally converted to a mask with a negated SIMD
-  // comparison with 0.
+  // Gathers the aligned 32-bit word that holds each bit and tests the bit with
+  // a mask. The AND is zero if the bit is not set, and a negated SIMD
+  // comparison with 0 turns that into the result mask.
   //
-  // A plain local, not a function-local static: a static's initialization
-  // guard is checked on every call, and it keeps this function from inlining
-  // into gatherBits(), which calls it once per 8 bits.
-  const xsimd::batch<int32_t, A> byteBits = {1, 2, 4, 8, 16, 32, 64, 128};
-  auto maskV = detail::Permute<int32_t, A>::apply(byteBits, vindex & 7, A{});
+  // A bitmap spans whole words (see Buffer), so the aligned word that holds an
+  // indexed bit is inside the bitmap, even when the bitmap ends right before an
+  // unmapped page.
+  auto maskV = xsimd::batch<int32_t, A>::broadcast(1) << (vindex & 31);
   auto zero = xsimd::batch<int32_t, A>::broadcast(0);
-  auto data = detail::Gather<int32_t, int32_t, A>::template maskApply<1>(
+  auto data = detail::Gather<int32_t, int32_t, A>::template maskApply<4>(
       zero,
       leadingMask<int32_t>(numIndices, A{}),
       reinterpret_cast<const int32_t*>(bits),
-      vindex >> 3,
+      vindex >> 5,
       A{});
   return allSetBitMask<int32_t>(A{}) ^ toBitMask((data & maskV) == zero, A{});
 }
@@ -1805,28 +1805,6 @@ struct ReinterpretBatch<uint32_t, uint64_t, A> {
 template <typename T, typename U, typename A>
 xsimd::batch<T, A> reinterpretBatch(xsimd::batch<U, A> data, const A& arch) {
   return detail::ReinterpretBatch<T, U, A>::apply(data, arch);
-}
-
-template <typename A>
-inline bool memEqualUnsafe(const void* x, const void* y, int32_t size) {
-  constexpr int32_t kBatch = xsimd::batch<uint8_t, A>::size;
-
-  auto left = reinterpret_cast<const uint8_t*>(x);
-  auto right = reinterpret_cast<const uint8_t*>(y);
-  while (size > 0) {
-    auto bits = toBitMask(
-        xsimd::batch<uint8_t, A>::load_unaligned(left) ==
-        xsimd::batch<uint8_t, A>::load_unaligned(right));
-    if (bits == allSetBitMask<uint8_t, A>()) {
-      left += kBatch;
-      right += kBatch;
-      size -= kBatch;
-      continue;
-    }
-    auto leading = __builtin_ctz(~bits);
-    return leading >= size;
-  }
-  return true;
 }
 
 namespace detail {

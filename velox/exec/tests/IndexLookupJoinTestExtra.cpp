@@ -364,27 +364,24 @@ DEBUG_ONLY_TEST_P(IndexLookupJoinTest, runtimeStats) {
 
   // Check runtime stats are present on IndexSource.
   ASSERT_EQ(
-      indexSourceStats
-          .customStat(IndexLookupJoinStatNames::kConnectorLookupWallTime)
-          .count,
+      indexSourceStats.customCount(
+          IndexLookupJoinStatNames::kConnectorLookupWallTime),
       numProbeBatches);
   ASSERT_GT(
       indexSourceStats.customSum(
           IndexLookupJoinStatNames::kConnectorLookupWallTime),
       0);
   ASSERT_EQ(
-      indexSourceStats
-          .customStat(IndexLookupJoinStatNames::kClientLookupWaitWallTime)
-          .count,
+      indexSourceStats.customCount(
+          IndexLookupJoinStatNames::kClientLookupWaitWallTime),
       numProbeBatches);
   ASSERT_GT(
       indexSourceStats.customSum(
           IndexLookupJoinStatNames::kClientLookupWaitWallTime),
       0);
   ASSERT_EQ(
-      indexSourceStats
-          .customStat(IndexLookupJoinStatNames::kConnectorResultPrepareTime)
-          .count,
+      indexSourceStats.customCount(
+          IndexLookupJoinStatNames::kConnectorResultPrepareTime),
       numProbeBatches);
   ASSERT_GT(
       indexSourceStats.customSum(
@@ -1946,7 +1943,7 @@ TEST_P(IndexLookupJoinTest, groupedExecution) {
                     .joinType(joinType)
                     .endIndexLookupJoin()
                     .capturePlanNodeId(joinNodeId_)
-                    .partitionedOutput({}, 1, outputLayout)
+                    .gather(outputLayout)
                     .planFragment();
 
     plan.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -2062,7 +2059,7 @@ TEST_P(IndexLookupJoinTest, groupedExecutionWithEmptyIndexSplits) {
                     .joinType(joinType)
                     .endIndexLookupJoin()
                     .capturePlanNodeId(joinNodeId_)
-                    .partitionedOutput({}, 1, outputLayout)
+                    .gather(outputLayout)
                     .planFragment();
 
     plan.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -2152,7 +2149,7 @@ TEST_P(IndexLookupJoinTest, groupedExecutionLeafValidation) {
                   .joinType(core::JoinType::kInner)
                   .endIndexLookupJoin()
                   .capturePlanNodeId(joinNodeId_)
-                  .partitionedOutput({}, 1, outputLayout)
+                  .gather(outputLayout)
                   .planFragment();
 
   plan.executionStrategy = core::ExecutionStrategy::kGrouped;

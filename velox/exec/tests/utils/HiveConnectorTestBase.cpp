@@ -69,6 +69,10 @@ void HiveConnectorTestBase::TearDown() {
   dwrf::unregisterDwrfWriterFactory();
   connector::ConnectorRegistry::global().erase(kHiveConnectorId);
   text::unregisterTextReaderFactory();
+  // Injection hooks capture test-local state, so they must not outlive the
+  // test that set them.
+  tests::utils::faultyFileSystem()->clearFileFaultInjections();
+  tests::utils::faultyFileSystem()->clearFileSystemInjections();
   OperatorTestBase::TearDown();
 }
 
@@ -103,6 +107,13 @@ std::vector<std::shared_ptr<TempFilePath>> HiveConnectorTestBase::writeToFiles(
     files.push_back(writeToFile(vector));
   }
   return files;
+}
+
+std::shared_ptr<TempFilePath> HiveConnectorTestBase::writeToFileAndDuckDb(
+    std::string_view name,
+    const RowVectorPtr& data) {
+  createDuckDbTable(std::string(name), {data});
+  return writeToFile(data);
 }
 
 void HiveConnectorTestBase::writeToFile(

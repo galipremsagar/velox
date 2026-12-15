@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
   std::string filePath{argv[1]};
   auto dataIoStats = std::make_shared<io::IoStatistics>();
   auto metadataIoStats = std::make_shared<io::IoStatistics>();
-  dwio::common::ReaderOptions readerOpts(pool.get());
+  dwio::common::ReaderOptions readerOpts(pool.get(), nullptr);
   readerOpts.setDataIoStats(dataIoStats);
   readerOpts.setMetadataIoStats(metadataIoStats);
   // To make DwrfReader reads ORC file, setFileFormat to FileFormat::ORC
@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
                     ->createReader(
                         std::make_unique<BufferedInput>(
                             std::make_shared<LocalReadFile>(filePath),
-                            readerOpts.memoryPool()),
+                            FileIoContext{.pool = &readerOpts.memoryPool()}),
                         readerOpts);
 
   VectorPtr batch;

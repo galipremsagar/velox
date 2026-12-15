@@ -47,6 +47,13 @@ class Config : public velox::config::ConfigBase {
   static Entry<bool> ENABLE_DEFAULT_ENCODING_EXECUTOR;
   static Entry<bool> ENABLE_STREAM_DEDUPLICATION;
   static Entry<bool> DISABLE_SHARED_STRING_BUFFERS;
+
+  /// Configures writer candidates through alpha.encodingselection.read.factors,
+  /// in "<Encoding>=<factor>;..." format. An explicit list replaces the
+  /// defaults; ENCODING_SELECTION_CONFIG with read_factors takes precedence.
+  /// The compiled default includes FSST at factor 1.0 for eligible string
+  /// streams. Omitting FSST from an explicit list disables automatic FSST
+  /// selection.
   static Entry<const std::vector<std::pair<EncodingType, float>>>
       MANUAL_ENCODING_SELECTION_READ_FACTORS;
   static Entry<float> ENCODING_SELECTION_COMPRESSION_ACCEPT_RATIO;
@@ -81,6 +88,11 @@ class Config : public velox::config::ConfigBase {
   // Selects the enabled chunk stats representation; defaults to "v2".
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<std::string> CHUNK_STATS_VERSION;
+  /// Limits the length in bytes of string or binary values kept as chunk
+  /// bounds. A chunk whose minimum or maximum is longer stores no bounds, so
+  /// filters cannot skip it. Defaults to 64.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<uint32_t> CHUNK_STATS_MAX_STRING_SIZE;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_LOW_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_TARGET_STRIPE_STORAGE_SIZE;
@@ -90,26 +102,17 @@ class Config : public velox::config::ConfigBase {
   static Entry<uint64_t> CHUNKING_WRITER_WIDE_SCHEMA_MAX_CHUNK_SIZE;
   static Entry<bool> CHUNKING_WRITER_EAGER_CHUNKING;
 
-  /// VARCHAR subfield paths whose value streams prefer FSST, falling back to
-  /// Trivial when FSST misses its compression target. FSST and its fallback use
-  /// the normal encoding compression policy. Paths use Velox subfield syntax:
-  /// nested ROW fields use '.', while ARRAY elements and MAP values use '[*]'.
-  /// Examples: top_level, nested.target, items[*], properties[*], and
-  /// metadata[*].label. Targeting a cluster-index key is rejected; non-key
-  /// paths are resolved against the stored schema. Targeting the same value
-  /// stream with shared dictionary encoding is rejected. This option does not
-  /// change other streams.
-  /// A field whose literal name contains Velox subfield separators such as
-  /// '.', or any path containing ',', cannot be expressed by this
-  /// comma-delimited SerDe option.
-  /// EXPERIMENTAL: Do not enable for production tables without consulting the
-  /// Nimble team (oncall: dwios).
-  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
-  static Entry<const std::vector<std::string>> FSST_COLUMNS;
-
   /// Subfield paths whose INTEGER, BIGINT, REAL or DOUBLE value streams use
-  /// SubIntSplit. Uses the same path syntax and schema filtering as
-  /// FSST_COLUMNS. Explicit encoding layouts take precedence.
+  /// SubIntSplit. Paths use Velox subfield syntax: nested ROW fields use '.',
+  /// while ARRAY elements and MAP values use '[*]'. Examples: top_level,
+  /// nested.target, items[*], properties[*], and metadata[*].label. Paths
+  /// absent from the file's schema are dropped, so delete files and other
+  /// narrower schemas inherit the table's columns. Targeting a cluster-index
+  /// key is rejected; non-key paths are resolved against the stored schema.
+  /// Targeting the same value stream with shared dictionary encoding is
+  /// rejected. A field whose literal name contains Velox subfield separators
+  /// such as '.', or any path containing ',', cannot be expressed by this
+  /// comma-delimited SerDe option. Explicit encoding layouts take precedence.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<const std::vector<std::string>> SUBINTSPLIT_COLUMNS;
 
@@ -296,6 +299,16 @@ class Config : public velox::config::ConfigBase {
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<bool> STRIPE_GROUP_SPARSE_LAYOUT;
 
+  /// Candidate encodings for "stream_major" stripe-group offsets, sizes and
+  /// stripe lists, in the "<EncodingName>=<factor>;..." format of
+  /// alpha.encodingselection.read.factors. Empty (default) keeps the writer's
+  /// own candidates.
+  /// EXPERIMENTAL: see
+  /// WriterOptions::experimentalStripeGroupEncodingLayoutReadFactors.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<const std::vector<std::pair<EncodingType, float>>>
+      STRIPE_GROUP_ENCODING_LAYOUT_READ_FACTORS;
+
   /// Minimum average chunks per stripe before chunk stats are written.
   /// Only consulted when nimble.chunk.index.enabled is true.
   static Entry<double> CHUNK_STATS_MIN_AVG_CHUNKS;
@@ -323,6 +336,28 @@ class Config : public velox::config::ConfigBase {
   /// Sorts integer dictionary alphabets by value so they can be stored by
   /// their gaps. See WriterOptions::sortDictionaryAlphabet.
   static Entry<bool> SORT_DICTIONARY_ALPHABET;
+
+  /// Prices the children of MainlyConstant size estimates with the nested
+  /// candidates. See WriterOptions::mainlyConstantNestedEstimate.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> MAINLY_CONSTANT_NESTED_ESTIMATE;
+
+  /// Stores eligible FixedBitWidth chunks as typed lanes. Maps to
+  /// WriterOptions::fixedBitWidthTypedLanes. Off by default.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> FIXED_BIT_WIDTH_TYPED_LANES;
+
+  /// Minimum number of values in a chunk for typed lanes, at least 1. Maps to
+  /// WriterOptions::fixedBitWidthTypedLanesMinValues; default 256.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<uint64_t> FIXED_BIT_WIDTH_TYPED_LANES_MIN_VALUES;
+
+  /// MetaInternal compression level for FixedBitWidth chunks that take typed
+  /// lanes, in [1, 9]; 0 (default) keeps the table's level. Requires
+  /// MetaInternal compression. Maps to
+  /// WriterOptions::fixedBitWidthTypedLanesOpenzlLevel.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<uint32_t> FIXED_BIT_WIDTH_TYPED_LANES_OPENZL_LEVEL_OVERRIDE;
 
   /// Omits in-map streams for FlatMap features whose in-map flag is constant,
   /// which is the common case for dense feature sets.
