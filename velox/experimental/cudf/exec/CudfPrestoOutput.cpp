@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfPrestoOutput.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/serializers/PrestoPageDevice.h"
 
@@ -60,6 +61,8 @@ using serializer::presto::detail::kHeaderSize;
 // Header fields set on the host when the pages are checksummed.
 constexpr int32_t kCodecMarkerOffset = sizeof(int32_t);
 constexpr int32_t kChecksumOffset = kHeaderSize - sizeof(int64_t);
+// Match PartitionedOutput's nominal row target for narrow streaming results.
+constexpr int64_t kFirstPageRows = 10'000;
 // A wave of pages is laid out on the device at once and copied to the host in
 // batches. Both are a number of pages, bounded in bytes.
 constexpr int64_t kPagesPerWave = 32;
@@ -261,7 +264,7 @@ CudfPrestoOutput::CudfPrestoOutput(
   VELOX_CHECK_NOT_NULL(
       bufferManager, "CudfPrestoOutput requires an output buffer manager");
   VELOX_CHECK_EQ(planNode->numPartitions(), 1);
-  // cpuFallbackReason() keeps the CPU operator for any other listener, whose
+  // canRunOnGPU() keeps the CPU operator for any other listener, whose
   // bytes this operator would not report.
   VELOX_CHECK_EQ(
       listener_ == nullptr,
@@ -293,30 +296,39 @@ void CudfPrestoOutput::checkPageBytes(int64_t pageBytes) {
 }
 
 // static
-std::optional<std::string> CudfPrestoOutput::cpuFallbackReason(
+bool CudfPrestoOutput::canRunOnGPU(
     const core::PartitionedOutputNode& node,
     const core::QueryCtx& queryCtx,
     const exec::DefaultOutputBufferManager& bufferManager) {
   const auto& config = queryCtx.queryConfig();
   if (!isEnabled(config)) {
-    return fmt::format("disabled by {}", CudfConfig::kCudfPrestoOutputEnabled);
+    return false;
   }
   // A node with one partition has no partition keys.
   if (node.numPartitions() != 1) {
-    return fmt::format(
-        "output partitioned across {} destinations", node.numPartitions());
+    VLOG(1) << "PartitionedOutput " << node.id() << " stays on the CPU for "
+            << node.numPartitions() << " destinations";
+    return false;
   }
   if (node.serdeKind() != VectorSerde::kindName(VectorSerde::Kind::kPresto)) {
-    return fmt::format("{} serde", node.serdeKind());
+    VLOG(1) << "PartitionedOutput " << node.id() << " stays on the CPU for "
+            << node.serdeKind() << " serde";
+    return false;
   }
   const auto compression = config.shuffleCompressionKind();
   if (common::stringToCompressionKind(compression) !=
       common::CompressionKind::CompressionKind_NONE) {
-    return fmt::format("shuffle compression {}", compression);
+    VLOG(1) << "PartitionedOutput " << node.id()
+            << " stays on the CPU for shuffle compression " << compression;
+    return false;
   }
   for (const auto& type : node.outputType()->children()) {
     if (!flatWidth(type).has_value()) {
-      return fmt::format("{} has no flat Presto encoding", type->toString());
+      LOG_FALLBACK(
+          "PartitionedOutput {} stays on the CPU: {} has no flat Presto encoding",
+          node.id(),
+          type->toString());
+      return false;
     }
   }
   // exec::PartitionedOutput reports every byte it writes to the listener. Of
@@ -325,9 +337,11 @@ std::optional<std::string> CudfPrestoOutput::cpuFallbackReason(
   const auto listener = bufferManager.newListener();
   if (listener != nullptr &&
       dynamic_cast<PrestoOutputStreamListener*>(listener.get()) == nullptr) {
-    return "output stream listener other than PrestoOutputStreamListener";
+    VLOG(1) << "PartitionedOutput " << node.id()
+            << " stays on the CPU for a non-Presto output stream listener";
+    return false;
   }
-  return std::nullopt;
+  return true;
 }
 
 void CudfPrestoOutput::doAddInput(RowVectorPtr input) {
@@ -886,6 +900,7 @@ bool CudfPrestoOutput::enqueueReadyPages(
         std::move(iobuf), nullptr, page.numRows);
     const bool blocked =
         bufferManager.enqueue(taskId(), 0, std::move(serialized), &future_);
+    hasEnqueuedPage_ = true;
     {
       auto lockedStats = stats_.wlock();
       lockedStats->addOutputVector(page.size, page.numRows);
@@ -928,11 +943,13 @@ void CudfPrestoOutput::drain() {
       serializer_.reset();
       continue;
     }
-    // Gather a wave of pages before serializing, unless the output is flushed
-    // eagerly or complete.
+    // Let the consumer start after one page or the first row target. Once
+    // the first page is enqueued, amortize layout over a wave of pages.
+    const bool firstPageReady = !hasEnqueuedPage_ &&
+        (pendingBytes_ >= pageBytes_ || pendingRows_ >= kFirstPageRows);
     if (!pendingInputs_.empty() &&
-        (noMoreInput_ || eagerFlush_ || pendingBytes_ >= gatherBytes_ ||
-         pendingRows_ >= kMaxPageRows ||
+        (noMoreInput_ || eagerFlush_ || firstPageReady ||
+         pendingBytes_ >= gatherBytes_ || pendingRows_ >= kMaxPageRows ||
          pendingInputBytes_ >= maxPendingInputBytes_)) {
       NanosecondTimer timer(&layoutNanos_);
       startSerializer();

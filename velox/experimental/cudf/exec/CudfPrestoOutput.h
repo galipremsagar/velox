@@ -30,7 +30,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace facebook::velox::serializer::presto {
@@ -54,9 +53,10 @@ namespace facebook::velox::cudf_velox {
 /// checksum when the buffer manager has the Presto output stream listener, as
 /// the pages of exec::PartitionedOutput do.
 ///
-/// Input is gathered until the columns of the output fill a wave of pages of
-/// cudf.presto_output_page_bytes, or kMaxPageRows rows, unless the output
-/// flushes eagerly. The pages are laid out on the device a wave at a time.
+/// The first batch is serialized once the output columns reach one page or
+/// 10,000 rows. Subsequent batches gather up to a wave of pages or
+/// kMaxPageRows rows. Eager flush serializes every input as it arrives.
+/// The pages are laid out on the device a wave at a time.
 /// Besides the batch being serialized, the device holds the pages of one wave
 /// and, while that wave is laid out, the compacted and converted values of
 /// its rows.
@@ -88,10 +88,10 @@ class CudfPrestoOutput : public CudfOperatorBase {
 
   ~CudfPrestoOutput() override;
 
-  /// Returns why 'node' cannot be served by this operator under the query's
-  /// configuration and with the output stream listener of 'bufferManager', or
-  /// nullopt when it can.
-  static std::optional<std::string> cpuFallbackReason(
+  /// Whether this operator can serve 'node' with the query's configuration
+  /// and the output stream listener of 'bufferManager'. Only unsupported
+  /// column types are logged as fallbacks.
+  static bool canRunOnGPU(
       const core::PartitionedOutputNode& node,
       const core::QueryCtx& queryCtx,
       const exec::DefaultOutputBufferManager& bufferManager);
@@ -207,9 +207,8 @@ class CudfPrestoOutput : public CudfOperatorBase {
   const int64_t pageBytes_;
   // Device bytes laid out per wave: a bounded number of pages.
   const int64_t waveBytes_;
-  // Bytes of output columns to gather before they are serialized: a wave, so
-  // that the layout, which waits for the device a fixed number of times, runs
-  // once per wave rather than once per page.
+  // After the first page, gather a wave of output columns to amortize
+  // the fixed cost of synchronizing with the device during layout.
   const int64_t gatherBytes_;
   // Device bytes of gathered inputs, the columns the output drops included,
   // at which the inputs are serialized although the columns of the output
@@ -245,6 +244,7 @@ class CudfPrestoOutput : public CudfOperatorBase {
 
   exec::BlockingReason blockingReason_{exec::BlockingReason::kNotBlocked};
   ContinueFuture future_;
+  bool hasEnqueuedPage_{false};
   bool finished_{false};
 
   uint64_t layoutNanos_{0};

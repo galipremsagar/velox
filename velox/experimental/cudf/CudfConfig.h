@@ -137,8 +137,9 @@ struct CudfConfig {
 
   /// Serialized bytes per Presto page built on the GPU, the page cap of
   /// PartitionedOutput by default; a page exceeds it by less than one row
-  /// plus its headers. CudfPrestoOutput gathers input until it fills 32
-  /// pages, unless the output flushes eagerly. Also a query config key.
+  /// plus its headers. Unless flushing eagerly, CudfPrestoOutput first
+  /// gathers one page or 10,000 rows, then batches up to 32 pages at a time.
+  /// Also a query config key.
   int64_t prestoOutputPageBytes{int64_t{1} << 20};
 
   /// Memory resource for cuDF.

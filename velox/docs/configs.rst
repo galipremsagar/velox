@@ -1761,7 +1761,7 @@ Note: These configurations are experimental and subject to change.
    * - cudf.presto_output_page_bytes
      - integer
      - 1048576
-     - Serialized bytes per Presto page built on the GPU, the page cap of PartitionedOutput by default; a page exceeds it by less than one row plus its headers and holds at most 1048576 rows. CudfPrestoOutput gathers input until it fills 32 pages, unless the output flushes eagerly. Also a query config key.
+     - Serialized bytes per Presto page built on the GPU. The default matches the page cap of PartitionedOutput. A page exceeds it by less than one row plus its headers and holds at most 1048576 rows. Unless flushing eagerly, CudfPrestoOutput first gathers one page or 10000 rows, then batches up to 32 pages at a time. Also a query config key.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------

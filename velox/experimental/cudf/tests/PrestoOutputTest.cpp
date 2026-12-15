@@ -137,14 +137,6 @@ class CountingPinnedResource {
     return counts_->peak.load();
   }
 
-  friend void get_property(
-      const CountingPinnedResource&,
-      cuda::mr::device_accessible) noexcept {}
-
-  friend void get_property(
-      const CountingPinnedResource&,
-      cuda::mr::host_accessible) noexcept {}
-
  private:
   struct Counts {
     void add(size_t bytes) {
@@ -161,6 +153,14 @@ class CountingPinnedResource {
   rmm::host_device_async_resource_ref upstream_;
   std::shared_ptr<Counts> counts_;
 };
+
+void get_property(
+    const CountingPinnedResource&,
+    cuda::mr::device_accessible) noexcept {}
+
+void get_property(
+    const CountingPinnedResource&,
+    cuda::mr::host_accessible) noexcept {}
 
 /// An output stream listener other than the Presto one, which counts the
 /// bytes written to the stream.
@@ -427,15 +427,14 @@ class PrestoOutputTest
 
   /// Runs 'plan' as a task with 'numDrivers' drivers, then drains the pages
   /// of every destination and deserializes them when the node uses the Presto
-  /// serde. A broadcast output gets 'numDestinations' destinations. Draining
-  /// starts after 'drainDelay_'. 'addSplits' adds the splits of a scan once
-  /// the task runs.
+  /// serde. A broadcast output gets 'numDestinations' destinations. 'onStart'
+  /// runs after the task starts and before the consumer drains any pages.
   Run execute(
       const core::PlanNodePtr& plan,
       std::unordered_map<std::string, std::string> config = {},
       int numDestinations = 1,
       int numDrivers = 1,
-      const std::function<void(Task&)>& addSplits = nullptr) {
+      const std::function<void(Task&)>& onStart = nullptr) {
     const auto compression = common::stringToCompressionKind(
         config.count(core::QueryConfig::kShuffleCompressionKind)
             ? config.at(core::QueryConfig::kShuffleCompressionKind)
@@ -444,8 +443,8 @@ class PrestoOutputTest
     run.task = makeTask(plan, std::move(config));
     const auto& taskId = run.task->taskId();
     run.task->start(numDrivers);
-    if (addSplits) {
-      addSplits(*run.task);
+    if (onStart) {
+      onStart(*run.task);
     }
     const auto outputNode =
         std::dynamic_pointer_cast<const core::PartitionedOutputNode>(plan);
@@ -454,7 +453,6 @@ class PrestoOutputTest
     }
     const bool isPresto = outputNode->serdeKind() ==
         VectorSerde::kindName(VectorSerde::Kind::kPresto);
-    std::this_thread::sleep_for(drainDelay_);
 
     serializer::presto::PrestoVectorSerde::PrestoOptions options;
     options.compressionKind = compression;
@@ -793,7 +791,6 @@ class PrestoOutputTest
   const std::shared_ptr<DefaultOutputBufferManager> bufferManager_{
       DefaultOutputBufferManager::getInstanceRef()};
   std::string stringBuffer_;
-  std::chrono::milliseconds drainDelay_{0};
   uint64_t maxBytesPerFetch_{1 << 20};
   bool savedCpuFallback_{true};
   cudf::type_id savedTimestampUnit_{cudf::type_id::TIMESTAMP_NANOSECONDS};
@@ -871,10 +868,59 @@ TEST_F(PrestoOutputTest, multiplePages) {
   EXPECT_EQ(stats.at("CudfPrestoOutput")->outputRows, pages.numRows());
 }
 
+// A one-byte buffer blocks the producer as soon as it enqueues a page.
+// Withhold noMoreSplits() until then to catch a wait for a full wave.
+TEST_F(PrestoOutputTest, firstPageBeforeEndOfInput) {
+  struct TestCase {
+    vector_size_t rows;
+    int64_t pageBytes;
+  };
+  for (const auto& [rows, pageBytes] : {
+           TestCase{8'192, 64 << 10}, // One page, below the row target.
+           TestCase{10'000, 1 << 20}, // Narrow rows, well below one page.
+       }) {
+    SCOPED_TRACE(fmt::format("rows={}, pageBytes={}", rows, pageBytes));
+    auto input =
+        makeRowVector({makeFlatVector<int64_t>(rows, folly::identity)});
+    auto file = writeParquet(input);
+    const auto rowType = input->rowType();
+    core::PlanNodeId scanId;
+    core::PlanNodeId outputId;
+    auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .connectorId(cudf_velox::exec::test::kCudfHiveConnectorId)
+            .outputType(rowType)
+            .dataColumns(rowType)
+            .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+            .endTableScan()
+            .capturePlanNodeId(scanId)
+            .partitionedOutput({}, 1)
+            .capturePlanNodeId(outputId)
+            .planNode();
+    auto run = execute(
+        plan,
+        {{cudf_velox::CudfConfig::kCudfPrestoOutputPageBytes,
+          std::to_string(pageBytes)},
+         {core::QueryConfig::kMaxOutputBufferSize, "1"}},
+        /*numDestinations=*/1,
+        /*numDrivers=*/1,
+        [&](Task& task) {
+          task.addSplit(
+              scanId, Split(makeCudfHiveConnectorSplit(file->getPath())));
+          waitForConsumerBlock(task);
+          task.noMoreSplits(scanId);
+        });
+    EXPECT_EQ(
+        operatorTypes(*run.task, outputId),
+        std::set<std::string>{"CudfPrestoOutput"});
+    assertEqualVectors(input, concat(run.pages()));
+  }
+}
+
 TEST_F(PrestoOutputTest, smallInputsFillPages) {
-  // Inputs of about 0.6 page each are gathered for a wave of 32 pages before
-  // they are serialized, so the layout runs once per wave rather than once per
-  // page, and only the last page of each gathered table comes out short.
+  // Each input fills about 0.6 page. After the initial page, gather inputs
+  // for a wave of 32 pages so only the tail of each batch can be short.
   constexpr int64_t kPageBytes = 64 << 10;
   constexpr int32_t kNumInputs = 100;
   std::vector<RowVectorPtr> inputs;
@@ -903,7 +949,10 @@ TEST_F(PrestoOutputTest, smallInputsFillPages) {
       std::set<std::string>{"CudfPrestoOutput"});
   const auto& pages = run.destinations[0];
   assertEqualVectors(concat(inputs), concat(pages.pages));
-  // The inputs are serialized as two tables, each with a short last page.
+  // The first page should be full. The rest of the inputs still batch
+  // together, with at most two short pages across the two waves.
+  ASSERT_FALSE(pages.pageBytes.empty());
+  EXPECT_GE(pages.pageBytes.front().size(), kPageBytes);
   int32_t numShortPages = 0;
   for (const auto& bytes : pages.pageBytes) {
     numShortPages += bytes.size() < kPageBytes / 2;
@@ -1229,21 +1278,22 @@ TEST_F(PrestoOutputTest, eagerFlushConfig) {
 }
 
 TEST_F(PrestoOutputTest, zeroColumns) {
-  // Pages of row counts only. The row cap splits them and bounds how much
-  // input is gathered before a page is serialized.
-  auto input =
-      makeRowVector({makeFlatVector<int64_t>(300'000, folly::identity)});
+  // With no output columns, the first batch reaches the initial row target.
+  // The next four batches accumulate until they hit the hard row cap.
+  constexpr vector_size_t kRows = 300'000;
+  auto input = makeRowVector({makeFlatVector<int64_t>(kRows, folly::identity)});
   core::PlanNodeId outputId;
   auto plan = PlanBuilder()
-                  .values({input}, false, 4)
+                  .values({input}, false, 5)
                   .project({})
                   .partitionedOutput({}, 1)
                   .capturePlanNodeId(outputId)
                   .planNode();
-  auto run = assertSameRowsAsCpuPath(plan, outputId);
-  EXPECT_EQ(run.numRows(), 4 * 300'000);
-  ASSERT_EQ(run.pages().size(), 2);
-  EXPECT_EQ(run.pages()[0]->size(), cudf_velox::CudfPrestoOutput::kMaxPageRows);
+  auto run = assertSameRowsAsCpuPath(plan, outputId, kPerBatchGpuInput);
+  EXPECT_EQ(run.numRows(), 5 * kRows);
+  ASSERT_EQ(run.pages().size(), 3);
+  EXPECT_EQ(run.pages()[0]->size(), kRows);
+  EXPECT_EQ(run.pages()[1]->size(), cudf_velox::CudfPrestoOutput::kMaxPageRows);
   for (const auto& page : run.pages()) {
     EXPECT_EQ(page->childrenSize(), 0);
   }
@@ -1322,15 +1372,14 @@ TEST_F(PrestoOutputTest, multipleDrivers) {
 }
 
 TEST_F(PrestoOutputTest, consumerBackpressure) {
-  // The output buffer holds 256 KiB and the consumer starts late, so the
-  // operator blocks on the consumer and resumes as pages are fetched. The
+  // Wait for the producer to fill the 256 KiB output buffer before fetching
+  // any pages. The operator then resumes as pages are fetched. The
   // pages are memory of the operator's pool, as the pages of
   // exec::PartitionedOutput are, so the query's memory limit covers them. At
   // most, the pool holds the output buffer plus the page that crossed its
   // limit, one host batch, which max_page_partitioning_buffer_size caps below
   // 8 pages here, and the pages of a fetch that are acknowledged but not
   // freed yet.
-  drainDelay_ = std::chrono::milliseconds(500);
   constexpr int64_t kPageBytes = 64 << 10;
   constexpr int64_t kOutputBufferBytes = 256 << 10;
   maxBytesPerFetch_ = kPageBytes;
@@ -1350,7 +1399,10 @@ TEST_F(PrestoOutputTest, consumerBackpressure) {
        {core::QueryConfig::kMaxOutputBufferSize,
         std::to_string(kOutputBufferBytes)},
        {core::QueryConfig::kMaxPartitionedOutputBufferSize,
-        std::to_string(kOutputBufferBytes)}});
+        std::to_string(kOutputBufferBytes)}},
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      [&](Task& task) { waitForConsumerBlock(task); });
   assertEqualVectors(concat(inputs), concat(run.pages()));
   const auto planStats = toPlanStats(run.task->taskStats());
   const auto& nodeStats = planStats.at(outputId);

@@ -1427,18 +1427,8 @@ class PartitionedOutputAdapter : public OperatorAdapter {
     if (bufferManager == nullptr) {
       return false;
     }
-    const auto& queryCtx = *ctx->task->queryCtx();
-    const auto reason =
-        CudfPrestoOutput::cpuFallbackReason(*node, queryCtx, *bufferManager);
-    if (!reason.has_value()) {
-      return true;
-    }
-    // A disabled operator is not an unsupported case, so it logs no fallback.
-    if (CudfPrestoOutput::isEnabled(queryCtx.queryConfig())) {
-      LOG_FALLBACK(
-          "PartitionedOutput {} stays on the CPU: {}", node->id(), *reason);
-    }
-    return false;
+    return CudfPrestoOutput::canRunOnGPU(
+        *node, *ctx->task->queryCtx(), *bufferManager);
   }
 
   bool acceptsGpuInput() const override {
