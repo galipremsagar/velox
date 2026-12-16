@@ -43,6 +43,16 @@ bool isAnyOf(const Base* p) {
   return ((dynamic_cast<const Deriveds*>(p) != nullptr) || ...);
 }
 
+bool feedsHashJoinBuild(
+    const core::PlanNode& root,
+    const core::LocalPartitionNode* partition) {
+  return core::PlanNode::findFirstNode(&root, [&](const core::PlanNode* node) {
+           const auto* join = node->as<core::HashJoinNode>();
+           return join &&
+               CudfLocalPartition::hashJoinBuildPartition(*join) == partition;
+         }) != nullptr;
+}
+
 int64_t retainedBytes(const CudfVector& vector) {
   const auto bytes = vector.retainedSize();
   VELOX_CHECK_LE(
@@ -52,6 +62,24 @@ int64_t retainedBytes(const CudfVector& vector) {
   return static_cast<int64_t>(bytes);
 }
 } // namespace
+
+const core::LocalPartitionNode* CudfLocalPartition::hashJoinBuildPartition(
+    const core::HashJoinNode& join) {
+  // All build drivers combine their inputs. Intervening filters and
+  // projections do not need the batches to be partitioned by key.
+  const auto* build = join.sources()[1].get();
+  while (build->is<core::ProjectNode>() || build->is<core::FilterNode>()) {
+    build = build->sources()[0].get();
+  }
+  const auto* partition = build->as<core::LocalPartitionNode>();
+  if (partition &&
+      partition->type() == core::LocalPartitionNode::Type::kRepartition &&
+      dynamic_cast<const exec::HashPartitionFunctionSpec*>(
+          &partition->partitionFunctionSpec())) {
+    return partition;
+  }
+  return nullptr;
+}
 
 bool CudfLocalPartition::shouldReplace(
     const std::shared_ptr<const core::LocalPartitionNode>& planNode) {
@@ -105,8 +133,12 @@ CudfLocalPartition::CudfLocalPartition(
   auto* hashFunctionSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
       &planNode->partitionFunctionSpec());
 
-  // Only parse keys if it's a hash function
-  if (hashFunctionSpec) {
+  if (hashFunctionSpec && numPartitions_ > 1 &&
+      feedsHashJoinBuild(*ctx->task->planFragment().planNode, planNode.get())) {
+    // Distribute whole batches instead of hashing and copying each batch
+    // into one batch per driver.
+    partitionFunctionType_ = PartitionFunctionType::kRoundRobin;
+  } else if (hashFunctionSpec) {
     // Extract keys between HASH( and )
     size_t start = spec.find("HASH(") + 5;
     size_t end = spec.find(")", start);

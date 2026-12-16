@@ -55,17 +55,23 @@ class CudfExpression;
  */
 class CudfHashJoinBuild : public CudfJoinBuild {
  public:
+  static constexpr const char* kDropNullBuildKeys =
+      "velox.cudf.drop_null_build_keys";
+
   CudfHashJoinBuild(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
       std::shared_ptr<const core::HashJoinNode> joinNode);
 
  protected:
-  void recordInputStats(const CudfVector& input) override;
+  CudfVectorPtr prepareInput(CudfVectorPtr input) override;
   void buildAndPublish(std::vector<CudfVectorPtr> inputs) override;
 
  private:
   std::shared_ptr<const core::HashJoinNode> joinNode_;
+  std::vector<cudf::size_type> buildKeyIndices_;
+  bool dropAllNullBatches_{false};
+  bool compactNullKeys_{false};
 };
 
 /**

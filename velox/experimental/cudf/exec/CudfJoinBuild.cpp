@@ -20,6 +20,8 @@
 #include "velox/common/testutil/TestValue.h"
 #include "velox/exec/Task.h"
 
+#include <cudf/copying.hpp>
+
 #include <folly/Demangle.h>
 #include <folly/ScopeGuard.h>
 
@@ -67,10 +69,22 @@ void CudfJoinBuild::doAddInput(RowVectorPtr input) {
     return;
   }
 
-  auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input);
+  auto cudfInput = std::dynamic_pointer_cast<CudfVector>(std::move(input));
   VELOX_CHECK_NOT_NULL(cudfInput);
-  recordInputStats(*cudfInput);
-  inputs_.push_back(std::move(cudfInput));
+  if (auto batch = prepareInput(cudfInput)) {
+    inputs_.push_back(std::move(batch));
+  } else if (inputs_.empty()) {
+    // If every row is filtered out, cuDF still checks the build key types
+    // against the probe. Preserve the physical schema without retaining the
+    // input buffers. A logical TIMESTAMP, for example, loses the scan's unit.
+    inputs_.push_back(
+        std::make_shared<CudfVector>(
+            cudfInput->pool(),
+            cudfInput->type(),
+            0,
+            cudf::empty_like(cudfInput->getTableView()),
+            cudfInput->stream()));
+  }
 }
 
 RowVectorPtr CudfJoinBuild::doGetOutput() {

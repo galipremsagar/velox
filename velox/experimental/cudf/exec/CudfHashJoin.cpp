@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfJoinIndices.h"
+#include "velox/experimental/cudf/exec/CudfLocalPartition.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -62,6 +63,38 @@
 namespace facebook::velox::cudf_velox {
 
 namespace {
+
+// A null-aware join needs to know whether the build contained nulls. Joins
+// with null-safe equality can match them, and outer joins may emit them.
+bool canDropNullBuildKeys(const core::HashJoinNode& join) {
+  return !join.isNullAware() && !join.isNullAsValue() &&
+      (join.isInnerJoin() || join.isLeftJoin() || join.isLeftSemiFilterJoin() ||
+       join.isLeftSemiProjectJoin() || join.isRightSemiFilterJoin() ||
+       join.isAntiJoin());
+}
+
+// Count a row once even if multiple keys are null. Use the column metadata
+// directly unless we need to combine multiple validity masks.
+cudf::size_type countNullKeys(
+    const CudfVector& input,
+    const std::vector<cudf::size_type>& keys) {
+  const auto table = input.getTableView();
+  cudf::size_type nullCount = 0;
+  for (const auto key : keys) {
+    const auto count = table.column(key).null_count();
+    if (count == table.num_rows()) {
+      return count;
+    }
+    if (count > 0) {
+      if (nullCount > 0) {
+        return cudf::bitmask_and(table.select(keys), input.stream(), tempMrs())
+            .second;
+      }
+      nullCount = count;
+    }
+  }
+  return nullCount;
+}
 
 vector_size_t filteredOutputNumRows(
     bool zeroColumnOutput,
@@ -117,15 +150,63 @@ CudfHashJoinBuild::CudfHashJoinBuild(
           joinNode,
           "CudfHashJoinBuild",
           NvtxMethodFlag::kAll),
-      joinNode_(joinNode) {}
-
-void CudfHashJoinBuild::recordInputStats(const CudfVector& input) {
-  auto [_, nullCount] =
-      cudf::bitmask_and(input.getTableView(), input.stream(), tempMrs());
-  {
-    auto lockedStats = stats_.wlock();
-    lockedStats->numNullKeys += nullCount;
+      joinNode_(std::move(joinNode)) {
+  const auto& buildType = joinNode_->sources()[1]->outputType();
+  for (const auto& key : joinNode_->rightKeys()) {
+    buildKeyIndices_.push_back(buildType->getChildIdx(key->name()));
   }
+  if (!canDropNullBuildKeys(*joinNode_)) {
+    return;
+  }
+
+  const auto drop = driverCtx->queryConfig().get<bool>(kDropNullBuildKeys);
+  dropAllNullBatches_ = drop.value_or(true);
+  if (drop.has_value()) {
+    compactNullKeys_ = *drop;
+  } else if (
+      const auto* partition =
+          CudfLocalPartition::hashJoinBuildPartition(*joinNode_)) {
+    // Compaction copies the survivors. Pay that cost by default only when
+    // sending whole batches avoided a per-driver hash split and copy.
+    compactNullKeys_ =
+        driverCtx->task
+            ->getLocalExchangeQueues(driverCtx->splitGroupId, partition->id())
+            .size() > 1;
+  }
+}
+
+CudfVectorPtr CudfHashJoinBuild::prepareInput(CudfVectorPtr input) {
+  const auto nullCount = countNullKeys(*input, buildKeyIndices_);
+  if (nullCount == 0) {
+    return input;
+  }
+  const bool allNull = nullCount == input->size();
+  const bool drop = allNull ? dropAllNullBatches_ : compactNullKeys_;
+  {
+    auto stats = stats_.wlock();
+    stats->numNullKeys += nullCount;
+    if (drop) {
+      stats->addRuntimeStat("droppedNullKeyRows", RuntimeCounter(nullCount));
+    }
+  }
+  if (!drop) {
+    return input;
+  }
+  if (allNull) {
+    return nullptr;
+  }
+
+  // Filter on the input stream so the original buffers can be released as
+  // soon as the copy finishes, before the build drivers combine their inputs.
+  const auto stream = input->stream();
+  auto kept = cudf::drop_nulls(
+      input->getTableView(),
+      buildKeyIndices_,
+      stream,
+      withTempMr(get_output_mr()));
+  const auto size = kept->num_rows();
+  return std::make_shared<CudfVector>(
+      input->pool(), input->type(), size, std::move(kept), stream);
 }
 
 void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
@@ -160,15 +241,6 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
     }
   }
 
-  auto rightKeys = joinNode_->rightKeys();
-
-  auto buildKeyIndices = std::vector<cudf::size_type>(rightKeys.size());
-  auto buildType = joinNode_->sources()[1]->outputType();
-  for (size_t i = 0; i < buildKeyIndices.size(); i++) {
-    buildKeyIndices[i] = static_cast<cudf::size_type>(
-        buildType->getChildIdx(rightKeys[i]->name()));
-  }
-
   // Construct hash_join object for join types that use hb->inner_join() or
   // hb->left_join(). Semi filter and anti joins use standalone cudf functions
   // (e.g., mixed_left_semi_join, filtered_join) that build hash tables
@@ -182,7 +254,7 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
   for (auto i = 0; i < tbls.size(); i++) {
     hashObjects.push_back(
         (buildHashJoin) ? std::make_shared<cudf::hash_join>(
-                              tbls[i]->view().select(buildKeyIndices),
+                              tbls[i]->view().select(buildKeyIndices_),
                               cudf::null_equality::UNEQUAL,
                               stream,
                               get_temp_mr())
@@ -394,13 +466,10 @@ void CudfHashJoinProbe::doAddInput(RowVectorPtr input) {
   }
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input);
   VELOX_CHECK_NOT_NULL(cudfInput);
-  // Count nulls in join key columns
-  auto [_, null_count] = cudf::bitmask_and(
-      cudfInput->getTableView(), cudfInput->stream(), tempMrs());
-  {
-    // Update statistics for null keys in join operator.
-    auto lockedStats = stats_.wlock();
-    lockedStats->numNullKeys += null_count;
+  if (cudfInput->size() > 0) {
+    if (const auto nullCount = countNullKeys(*cudfInput, leftKeyIndices_)) {
+      stats_.wlock()->numNullKeys += nullCount;
+    }
   }
   if (joinNode_->isRightSemiFilterJoin()) {
     // Queue inputs and process all at once

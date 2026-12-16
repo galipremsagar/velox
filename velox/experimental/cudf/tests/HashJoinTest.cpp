@@ -105,6 +105,99 @@ core::PlanNodePtr countStarOverZeroColumnHashJoinPlan(
       .planNode();
 }
 
+TEST_F(HashJoinTest, nullKeysExcludePayload) {
+  // Both keys are null on one row. The null payload on a matching row must
+  // neither contribute to numNullKeys nor cause the row to be discarded.
+  auto probe = makeRowVector(
+      {"p", "p1", "p2"},
+      {makeNullableFlatVector<int32_t>({std::nullopt, 2, 3, 4, 5, 6}),
+       makeNullableFlatVector<int32_t>(
+           {1, 2, std::nullopt, 3, std::nullopt, 4}),
+       makeNullableFlatVector<int32_t>(
+           {10, 20, 30, std::nullopt, std::nullopt, 40})});
+  auto build = makeRowVector(
+      {"b", "b1", "b2"},
+      {makeNullableFlatVector<int32_t>({11, std::nullopt, 13, 14, 15, 16}),
+       makeNullableFlatVector<int32_t>(
+           {1, 2, std::nullopt, 3, std::nullopt, 7}),
+       makeNullableFlatVector<int32_t>(
+           {10, 20, 30, std::nullopt, std::nullopt, 70})});
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {build});
+  for (const auto& [type, sql, dropped] :
+       std::vector<std::tuple<core::JoinType, std::string, int>>{
+           {core::JoinType::kInner, "INNER", 3},
+           {core::JoinType::kLeft, "LEFT", 3},
+           {core::JoinType::kRight, "RIGHT", 0},
+           {core::JoinType::kFull, "FULL", 0}}) {
+    SCOPED_TRACE(sql);
+    PlanBuilder builder;
+    auto plan = builder.values({probe})
+                    .hashJoin(
+                        {"p1", "p2"},
+                        {"b1", "b2"},
+                        builder.newPlan().values({build}).planNode(),
+                        "",
+                        {"p", "b"},
+                        type)
+                    .planNode();
+    for (const bool forceCompaction : {false, true}) {
+      SCOPED_TRACE(forceCompaction);
+      AssertQueryBuilder query(plan, duckDbQueryRunner_);
+      if (forceCompaction) {
+        query.config("velox.cudf.drop_null_build_keys", "true");
+      }
+      const auto task = query.assertResults(
+          fmt::format(
+              "SELECT p, b FROM t {} JOIN u ON p1 = b1 AND p2 = b2", sql));
+      int64_t probeNulls = 0;
+      int64_t buildNulls = 0;
+      int64_t droppedRows = 0;
+      for (const auto& pipeline : task->taskStats().pipelineStats) {
+        for (const auto& op : pipeline.operatorStats) {
+          if (op.operatorType == "CudfHashJoinProbe") {
+            probeNulls += op.numNullKeys;
+          } else if (op.operatorType == "CudfHashJoinBuild") {
+            buildNulls += op.numNullKeys;
+            auto it = op.runtimeStats.find("droppedNullKeyRows");
+            if (it != op.runtimeStats.end()) {
+              droppedRows += it->second.sum;
+            }
+          }
+        }
+      }
+      EXPECT_EQ(probeNulls, 3);
+      EXPECT_EQ(buildNulls, 3);
+      EXPECT_EQ(droppedRows, forceCompaction ? dropped : 0);
+    }
+  }
+}
+
+TEST_F(HashJoinTest, dropEntireNullBuildBatch) {
+  const auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2}));
+  const auto build = makeNamedRowVector(
+      "u_k", makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt}));
+  for (bool nullAware : {false, true}) {
+    SCOPED_TRACE(nullAware);
+    PlanBuilder builder;
+    auto plan = builder.values({probe})
+                    .hashJoin(
+                        {"k"},
+                        {"u_k"},
+                        builder.newPlan().values({build}).planNode(),
+                        "",
+                        {"k"},
+                        core::JoinType::kAnti,
+                        nullAware)
+                    .planNode();
+    if (nullAware) {
+      AssertQueryBuilder(plan).assertEmptyResults();
+    } else {
+      AssertQueryBuilder(plan).assertResults(probe);
+    }
+  }
+}
+
 TEST_F(HashJoinTest, countStarOverInnerJoinWithZeroColumnOutput) {
   auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2, 2, 3}));
   auto build = makeNamedRowVector("u_k", makeFlatVector<int32_t>({2, 2, 4}));

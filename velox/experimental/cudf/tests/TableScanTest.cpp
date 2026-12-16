@@ -2255,6 +2255,74 @@ TEST_F(TableScanTest, remainingFilterExtraction) {
       << "Expected no remaining filter time when filter is fully extracted";
 }
 
+// Both Parquet readers use milliseconds while the default for a synthesized
+// Velox TIMESTAMP column is nanoseconds. Even an empty cuDF build must keep
+// the reader's key type when the join probes it for unmatched rows.
+TEST_F(TableScanTest, allNullTimestampJoinBuild) {
+  auto& config = CudfConfig::getInstance();
+  const auto savedUnit = config.timestampUnit;
+  SCOPE_EXIT {
+    config.timestampUnit = savedUnit;
+  };
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+
+  auto probe = makeRowVector(
+      {"pk", "p"},
+      {makeFlatVector<Timestamp>({Timestamp(1, 0), Timestamp(2, 0)}),
+       makeFlatVector<int32_t>({1, 2})});
+  auto build = makeRowVector(
+      {"bk", "b"},
+      {makeNullConstant(TypeKind::TIMESTAMP, 2),
+       makeFlatVector<int32_t>({10, 20})});
+  const auto check = [&](core::JoinType type) {
+    SCOPED_TRACE(core::JoinTypeName::toName(type));
+    auto files = makeFilePaths(2);
+    writeToFile(files[0]->getPath(), probe);
+    writeToFile(files[1]->getPath(), build);
+    PlanBuilder builder(pool_.get());
+    auto scan = [&](PlanBuilder& input, const RowTypePtr& rowType) {
+      return input.startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle("parquet_table", rowType))
+          .endTableScan()
+          .planNode();
+    };
+    const auto left = scan(builder, probe->rowType());
+    auto rightBuilder = builder.newPlan();
+    const auto right = scan(rightBuilder, build->rowType());
+    std::vector<std::string> output{"p"};
+    std::vector<VectorPtr> expected{probe->childAt(1)};
+    if (type == core::JoinType::kLeft) {
+      output.push_back("b");
+      expected.push_back(makeNullConstant(TypeKind::INTEGER, 2));
+    } else if (type == core::JoinType::kLeftSemiProject) {
+      output.push_back("match");
+      expected.push_back(makeFlatVector<bool>({false, false}));
+    }
+    auto plan =
+        builder.hashJoin({"pk"}, {"bk"}, right, "", output, type).planNode();
+    const auto task =
+        AssertQueryBuilder(plan)
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                cudf_velox::connector::hive::CudfHiveConfig::
+                    kTimestampTypeSession,
+                std::to_string(
+                    static_cast<int32_t>(
+                        cudf::type_id::TIMESTAMP_MILLISECONDS)))
+            .split(left->id(), makeCudfHiveSplit(files[0]->getPath()))
+            .split(right->id(), makeCudfHiveSplit(files[1]->getPath()))
+            .assertResults(makeRowVector(expected));
+    EXPECT_EQ(
+        PlanNodeStats::extract(task->taskStats(), plan->id())
+            .customSum("droppedNullKeyRows"),
+        2);
+  };
+  EXPECT_NO_THROW(check(core::JoinType::kLeft));
+  EXPECT_NO_THROW(check(core::JoinType::kLeftSemiProject));
+  EXPECT_NO_THROW(check(core::JoinType::kAnti));
+}
+
 // A TIMESTAMP range filter, pushed down or extracted from the remaining
 // filter, keeps the rows the CPU scan keeps for each reader timestamp unit,
 // including sub-tick file values, pre-epoch bounds and nulls.

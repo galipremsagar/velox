@@ -53,8 +53,10 @@ class CudfJoinBuild : public CudfOperatorBase {
   void doNoMoreInput() final;
   void doClose() final;
 
-  // Records per-input statistics before accumulation; no-op by default.
-  virtual void recordInputStats(const CudfVector& input) {}
+  // Returns the batch to accumulate, or nullptr if no rows are needed.
+  virtual CudfVectorPtr prepareInput(CudfVectorPtr input) {
+    return input;
+  }
 
   // Consumes accumulated inputs and publishes the build result to the bridge.
   // Called exactly once per split group, on the driver elected by
