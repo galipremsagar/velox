@@ -84,7 +84,8 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
       facebook::velox::FileHandleFactory* fileHandleFactory,
       folly::Executor* executor,
       const ConnectorQueryCtx* connectorQueryCtx,
-      const std::shared_ptr<CudfHiveConfig>& CudfHiveConfig);
+      const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
+      std::shared_ptr<ParquetFooterCache> footerCache = nullptr);
 
   void addSplit(std::shared_ptr<ConnectorSplit> split) override;
 
@@ -155,6 +156,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
       tableHandle_;
 
   const std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
+  std::shared_ptr<ParquetFooterCache> footerCache_;
   facebook::velox::FileHandleFactory* const fileHandleFactory_;
   folly::Executor* const executor_;
   const ConnectorQueryCtx* const connectorQueryCtx_;

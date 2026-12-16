@@ -96,6 +96,11 @@ class CudfHiveConfig {
   static constexpr const char* kSerializeIoRequestsSession =
       "cudf.hive.serialize_io_requests";
 
+  /// Maximum estimated host bytes retained by the parsed Parquet footer
+  /// cache for this connector. Zero (the default) disables the cache.
+  static constexpr const char* kParsedFooterCacheBytes =
+      "cudf.hive.parsed-footer-cache-bytes";
+
   // Writer config options
 
   /// Whether new data can be inserted into a CudfHive file
@@ -168,6 +173,8 @@ class CudfHiveConfig {
 
   bool serializeIoRequests() const;
   bool serializeIoRequestsSession(const config::ConfigBase* session) const;
+
+  std::size_t parsedFooterCacheBytes() const;
 
   bool immutableFiles() const;
 

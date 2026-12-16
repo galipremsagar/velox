@@ -45,6 +45,8 @@ namespace facebook::velox::cudf_velox::connector::hive {
 
 using namespace facebook::velox::connector;
 
+class ParquetFooterCache;
+
 using CudfParquetReader =
     cudf::io::parquet::experimental::hybrid_scan_multifile;
 using CudfParquetReaderPtr = std::unique_ptr<CudfParquetReader>;
@@ -84,6 +86,11 @@ class CudfSplitReader : public NvtxHelper {
 
   virtual ~CudfSplitReader();
 
+  /// Enables caching for this split. Call before reading the footer.
+  void setFooterCache(std::shared_ptr<ParquetFooterCache> cache) {
+    footerCache_ = std::move(cache);
+  }
+
   /// Reads and returns the Parquet file metadatas, cached until prepareSplit()
   /// hands them to the cuDF reader. Returns no metadata when the split is
   /// empty.
@@ -107,8 +114,7 @@ class CudfSplitReader : public NvtxHelper {
   /// @param runtimeStats Reference to the DataSource's runtime statistics
   void prepareSplit(dwio::common::RuntimeStats& runtimeStats);
 
-  /// Returns whether the split is empty because its missing data file is
-  /// ignored.
+  /// True for an ignored missing file or a split covering no rows.
   bool emptySplit() const {
     return emptySplit_;
   }
@@ -173,8 +179,7 @@ class CudfSplitReader : public NvtxHelper {
   // Returns whether the session ignores missing files.
   bool ignoreMissingFiles() const;
 
-  // Marks the split empty after an ignored missing data file, dropping its
-  // data source and footer metadata.
+  // Marks the split empty, dropping its data source and footer metadata.
   void markSplitEmpty();
 
   // Create the parquet reader and select the row group passes to read.
@@ -185,7 +190,8 @@ class CudfSplitReader : public NvtxHelper {
   void cacheSchemaFromMetadata();
 
   // Returns the {start row, row count} covered by the split.
-  std::pair<std::size_t, std::size_t> computeSplitRowRange() const;
+  std::pair<std::size_t, std::size_t> computeSplitRowRange(
+      const cudf::io::parquet::FileMetaData& metadata) const;
 
   // Return the logical subfield filter AST used after reading.
   const cudf::ast::expression* subfieldFilterAst() const;
@@ -304,7 +310,10 @@ class CudfSplitReader : public NvtxHelper {
   const cudf::ast::expression* subfieldFilterAst_;
   cudf::ast::expression const* pushdownFilterExpr_;
   bool hasSplitSpecificPushdownFilter_{false};
-  // Set when an ignored missing data file leaves nothing to read.
+  // Hold immutable metadata until a reader needs its own mutable copy.
+  std::shared_ptr<ParquetFooterCache> footerCache_;
+  std::shared_ptr<const std::vector<cudf::io::parquet::FileMetaData>>
+      cachedMetadata_;
   bool emptySplit_{false};
 
   struct TotalScanTimeCallbackData {

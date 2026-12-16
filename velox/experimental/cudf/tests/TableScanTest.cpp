@@ -2006,6 +2006,148 @@ TEST_F(TableScanTest, timestampStatsFilterIoPruning) {
   }
 }
 
+TEST_F(TableScanTest, parsedFooterCache) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  auto vectors = makeVectors(1, 100);
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), vectors);
+  createDuckDbTable(vectors);
+  auto plan = tableScanNode();
+  const auto size = file->fileSize();
+  auto read = [&](int64_t mtime, bool ignoreMissing = false) {
+    return AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            hive::HiveConfig::kIgnoreMissingFilesSession,
+            ignoreMissing ? "true" : "false")
+        .split(
+            makeCudfHiveConnectorSplit(file->getPath(), size, mtime, 0, size))
+        .assertResults("SELECT * FROM tmp");
+  };
+
+  auto expectCache = [&](const std::shared_ptr<Task>& task,
+                         int hits,
+                         int misses) {
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanFooterCacheHits"), hits);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanFooterCacheMisses"), misses);
+  };
+  expectCache(read(7), 0, 0);
+  auto options = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kParsedFooterCacheBytes, "1048576"}});
+  resetCudfHiveConnector(options);
+  expectCache(read(7), 0, 1);
+  expectCache(read(7), 1, 0);
+  expectCache(read(8), 0, 1);
+  expectCache(read(8, true), 0, 0);
+  expectCache(read(-1), 0, 0);
+  auto uncacheable =
+      hive::HiveConnectorSplitBuilder(file->getPath())
+          .connectorId(kCudfHiveConnectorId)
+          .fileFormat(dwio::common::FileFormat::PARQUET)
+          .fileProperties(
+              FileProperties{.fileSize = size, .modificationTime = 8})
+          .cacheable(false)
+          .build();
+  expectCache(
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .split(uncacheable)
+          .assertResults("SELECT * FROM tmp"),
+      0,
+      0);
+
+  // The direct reader must not reuse an entry from the buffered path.
+  expectCache(
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .connectorSessionProperty(
+              kCudfHiveConnectorId,
+              CudfHiveConfig::kUseBufferedInputSession,
+              "false")
+          .split(makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size))
+          .assertResults("SELECT * FROM tmp"),
+      0,
+      0);
+  auto withOptions = hive::HiveConnectorSplitBuilder(file->getPath())
+                         .connectorId(kCudfHiveConnectorId)
+                         .fileFormat(dwio::common::FileFormat::PARQUET)
+                         .fileProperties(
+                             FileProperties{
+                                 .fileSize = size,
+                                 .modificationTime = 8,
+                                 .fileReadOps = {{"tableName", "other"}}})
+                         .build();
+  expectCache(
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .split(withOptions)
+          .assertResults("SELECT * FROM tmp"),
+      0,
+      0);
+
+  // A split past the last row group can reuse the footer without
+  // constructing a cuDF reader or reading column chunks.
+  auto task =
+      AssertQueryBuilder(plan)
+          .split(makeCudfHiveConnectorSplit(file->getPath(), size, 8, size, 1))
+          .assertEmptyResults();
+  expectCache(task, 1, 0);
+  EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanSplitsWithoutRowGroups"), 1);
+
+  // Prepared splits transfer their counters to the reading driver.
+  task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .config(QueryConfig::kMaxSplitPreloadPerDriver, "4")
+          .maxDrivers(1)
+          .splits(
+              {makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size),
+               makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size)})
+          .assertResults("SELECT * FROM tmp UNION ALL SELECT * FROM tmp");
+  expectCache(task, 2, 0);
+
+  resetCudfHiveConnector(options);
+  expectCache(read(8), 0, 1);
+}
+
+TEST_F(TableScanTest, deletedFileWithCachedFooter) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  // Force a new open for each split. A cached local descriptor can still
+  // refer to an unlinked file independently of the footer cache.
+  resetCudfHiveConnector(
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{
+              {CudfHiveConfig::kParsedFooterCacheBytes, "1048576"},
+              {hive::HiveConfig::kEnableFileHandleCache, "false"}}));
+  auto directory = TempDirectoryPath::create();
+  const auto path = directory->getPath() + "/cached.parquet";
+  writeToFile(path, makeVectors(1, 100));
+  const auto size = fs::file_size(path);
+  const auto plan = PlanBuilder(pool_.get())
+                        .startTableScan()
+                        .outputType(ROW({}, {}))
+                        .tableHandle(makeTableHandle())
+                        .endTableScan()
+                        .singleAggregation({}, {"count(1)"})
+                        .planNode();
+  const auto scan = [&](bool ignoreMissing, int64_t expected) {
+    return AssertQueryBuilder(plan)
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            hive::HiveConfig::kIgnoreMissingFilesSession,
+            ignoreMissing ? "true" : "false")
+        .split(makeCudfHiveConnectorSplit(path, size, 7, 0, size))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({expected})}));
+  };
+  EXPECT_EQ(
+      getTableScanRuntimeStat(scan(false, 100), "cudfScanFooterCacheMisses"),
+      1);
+  EXPECT_EQ(
+      getTableScanRuntimeStat(scan(false, 100), "cudfScanFooterCacheHits"), 1);
+  ASSERT_TRUE(fs::remove(path));
+  EXPECT_THROW(scan(false, 100), std::exception);
+  EXPECT_EQ(
+      getTableScanRuntimeStat(scan(true, 0), "cudfScanFooterCacheHits"), 0);
+}
+
 TEST_F(TableScanTest, splitOffsetAndLength) {
   auto vectors = makeVectors(10, 1'000);
   auto filePath = TempFilePath::create();
