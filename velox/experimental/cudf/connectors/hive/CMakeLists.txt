@@ -21,6 +21,7 @@ add_library(
   CudfHiveDataSink.cpp
   CudfHiveDataSource.cpp
   CudfHiveTableHandle.cpp
+  CudfSmallSplitReader.cpp
   CudfSplitReader.cpp
   CudfSplitReaderByteFetch.cpp
 )

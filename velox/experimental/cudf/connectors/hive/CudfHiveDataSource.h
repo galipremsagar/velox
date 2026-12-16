@@ -185,6 +185,31 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   bool hasTimestampSubfieldFilter_{false};
 
  private:
+  // Optional CPU reader for small Hive splits. Its output is converted
+  // back to a CudfVector before leaving this data source.
+  struct SmallSplitState {
+    uint64_t maxRows;
+    uint64_t maxBytes;
+    ColumnHandleMap assignments;
+    RowTypePtr outputType;
+    // Maps scan channels to the CPU reader, which emits file columns first.
+    std::vector<column_index_t> outputChannels;
+    std::unique_ptr<DataSource> source;
+    std::vector<RowVectorPtr> batches;
+    vector_size_t numRows{0};
+    bool atEnd{false};
+  };
+
+  void initializeSmallSplitReader(const ColumnHandleMap& assignments);
+  bool canReadSmallSplit(const ConnectorSplit& split);
+  bool startSmallSplit(const std::shared_ptr<ConnectorSplit>& split);
+  void ensureSmallSplitReader();
+  std::optional<RowVectorPtr> nextSmallSplit(velox::ContinueFuture& future);
+  void accountSplitBytes();
+
+  std::unique_ptr<SmallSplitState> smallSplit_;
+  bool readingSmallSplit_{false};
+
   // A partition key the data source resolves from the split.
   struct PartitionKey {
     TypePtr type;

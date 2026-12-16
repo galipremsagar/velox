@@ -141,9 +141,10 @@ std::unique_ptr<cudf::table> toCudfTable(
     facebook::velox::memory::MemoryPool* pool,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
-    std::optional<std::string> timestampTimeZone) {
+    std::optional<std::string> timestampTimeZone,
+    std::optional<cudf::type_id> timestampType) {
   TimestampUnit unit;
-  switch (CudfConfig::getInstance().timestampUnit) {
+  switch (timestampType.value_or(CudfConfig::getInstance().timestampUnit)) {
     case cudf::type_id::TIMESTAMP_NANOSECONDS:
       unit = TimestampUnit::kNano;
       break;

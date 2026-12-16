@@ -305,6 +305,14 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
     return it == runtimeStats.end() ? 0 : it->second.sum;
   }
 
+  void enableSmallSplitCpuRead() {
+    using cudf_velox::connector::hive::CudfHiveConfig;
+    resetCudfHiveConnector(
+        std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{
+                {CudfHiveConfig::kSmallSplitMaxRows, "131072"}}));
+  }
+
   // Verifies I/O is bounded by one footer and one data read of the unique file.
   static void assertStorageReadStats(
       const std::unordered_map<std::string, RuntimeMetric>& runtimeStats,
@@ -725,6 +733,601 @@ TEST_F(TableScanTest, preloadingSplitClose) {
     baton.post();
   }
   latch.wait();
+}
+
+TEST_F(TableScanTest, smallSplitsAreReadByTheVeloxReader) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  enableSmallSplitCpuRead();
+
+  constexpr int32_t kFiles = 12;
+  constexpr int32_t kRows = 1'000;
+  // Rows of a file with c3 = 5: 5, 18, ..., 993.
+  constexpr int32_t kKeptRowsPerFile = 77;
+  const auto rowType = ROW(
+      {{"c0", BIGINT()},
+       {"c1", VARCHAR()},
+       {"c2", DOUBLE()},
+       {"c3", BIGINT()}});
+  auto filePaths = makeFilePaths(kFiles);
+  std::vector<RowVectorPtr> vectors;
+  for (int32_t file = 0; file < kFiles; ++file) {
+    vectors.push_back(makeRowVector(
+        {"c0", "c1", "c2", "c3"},
+        {makeFlatVector<int64_t>(
+             kRows, [file](auto row) { return file * kRows + row; }),
+         makeFlatVector<std::string>(
+             kRows,
+             [file](auto row) { return fmt::format("f{}r{}", file, row); }),
+         makeFlatVector<double>(
+             kRows, [](auto row) { return row * 0.5; }, nullEvery(7)),
+         // Every value in every file, so that no row group is pruned.
+         makeFlatVector<int64_t>(kRows, [](auto row) { return row % 13; })}));
+    writeToFile(filePaths[file]->getPath(), vectors.back());
+  }
+  createDuckDbTable(vectors);
+
+  common::SubfieldFilters subfieldFilters =
+      common::test::SubfieldFiltersBuilder()
+          .add("c3", std::make_unique<common::BigintRange>(5, 5, false))
+          .build();
+  const auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(
+              ROW({{"c1", VARCHAR()}, {"c2", DOUBLE()}, {"c0", BIGINT()}}))
+          .tableHandle(makeTableHandle(
+              "parquet_table", rowType, std::move(subfieldFilters), nullptr))
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  const std::string sql = "SELECT c1, c2, c0 FROM tmp WHERE c3 = 5";
+  for (bool cpu : {false, true}) {
+    const auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                          .connectorSessionProperty(
+                              kCudfHiveConnectorId,
+                              CudfHiveConfig::kSmallSplitMaxRowsSession,
+                              cpu ? "1000" : "0")
+                          .splits(makeCudfHiveConnectorSplits(filePaths))
+                          .assertResults(sql);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"),
+        cpu ? kFiles : 0);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadRows"),
+        cpu ? kFiles * kKeptRowsPerFile : 0);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadBatches"),
+        cpu ? kFiles : 0);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadRefusedSplits"), 0);
+  }
+}
+
+TEST_F(TableScanTest, smallSplitReaderRestrictions) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  enableSmallSplitCpuRead();
+  const auto file = TempFilePath::create();
+  const auto input =
+      makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  writeToFile(file->getPath(), input);
+  const auto rowType = asRowType(input->type());
+  const auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle("parquet_table", rowType))
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  for (const bool buffered : {false, true}) {
+    const auto task = AssertQueryBuilder(plan)
+                          .connectorSessionProperty(
+                              kCudfHiveConnectorId,
+                              CudfHiveConfig::kUseBufferedInputSession,
+                              buffered ? "true" : "false")
+                          .splits(makeCudfHiveConnectorSplits({file}))
+                          .assertResults(input);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"),
+        buffered ? 1 : 0);
+  }
+
+  for (const auto* maxRows : {"0", "3"}) {
+    auto split = makeCudfHiveConnectorSplit(file->getPath());
+    split->splitRowRange =
+        dwio::common::SplitRowRange{.firstRow = 1, .numRows = 1};
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                CudfHiveConfig::kSmallSplitMaxRowsSession,
+                maxRows)
+            .split(split)
+            .copyResults(pool_.get()),
+        "does not support split row ranges");
+  }
+}
+
+TEST_F(TableScanTest, smallSplitFloatingPointFilters) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  enableSmallSplitCpuRead();
+  const auto file = TempFilePath::create();
+  auto input = makeRowVector(
+      {"x", "y"},
+      {makeFlatVector<float>(
+           {-1, 0, 1, std::numeric_limits<float>::quiet_NaN()}),
+       makeFlatVector<double>(
+           {-1, 0, 1, std::numeric_limits<double>::quiet_NaN()})});
+  writeToFile(file->getPath(), input);
+  const auto rowType = asRowType(input->type());
+  for (const bool multi : {false, true}) {
+    common::SubfieldFilters filters;
+    if (multi) {
+      std::vector<std::unique_ptr<common::Filter>> ranges;
+      ranges.push_back(
+          std::make_unique<common::DoubleRange>(
+              0, true, false, 0, false, true, false));
+      ranges.push_back(
+          std::make_unique<common::DoubleRange>(
+              0, false, true, 0, true, false, false));
+      filters.emplace(
+          common::Subfield("y"),
+          std::make_unique<common::MultiRange>(std::move(ranges), false));
+    } else {
+      filters.emplace(
+          common::Subfield("x"),
+          std::make_unique<common::FloatRange>(
+              0, false, true, 0, true, false, false));
+    }
+    const auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .outputType(rowType)
+            .tableHandle(
+                makeTableHandle("parquet_table", rowType, std::move(filters)))
+            .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+            .endTableScan()
+            .planNode();
+    // Compare with the cuDF-only result without fixing a NaN ordering
+    // expectation here. The choice of a row threshold must not change it.
+    const auto expected = AssertQueryBuilder(plan)
+                              .connectorSessionProperty(
+                                  kCudfHiveConnectorId,
+                                  CudfHiveConfig::kSmallSplitMaxRowsSession,
+                                  "0")
+                              .splits(makeCudfHiveConnectorSplits({file}))
+                              .copyResults(pool_.get());
+    const auto task = AssertQueryBuilder(plan)
+                          .splits(makeCudfHiveConnectorSplits({file}))
+                          .assertResults(expected);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), 0);
+  }
+}
+
+TEST_F(TableScanTest, nativeSmallSplitByteRanges) {
+  using cudf_velox::connector::hive::CudfHiveConnectorSplitBuilder;
+  enableSmallSplitCpuRead();
+  const auto file = TempFilePath::create();
+  auto input = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  writeToFile(file->getPath(), input);
+  const auto rowType = asRowType(input->type());
+  const auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle("parquet_table", rowType))
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  const auto size = file->fileSize();
+  const auto split = [&](uint64_t start, uint64_t length) {
+    return CudfHiveConnectorSplitBuilder(file->getPath())
+        .connectorId(kCudfHiveConnectorId)
+        .fileFormat(dwio::common::FileFormat::PARQUET)
+        .start(start)
+        .length(length)
+        .build();
+  };
+  // A single row group starts in the first byte range. Its rows must be
+  // returned exactly once even when the second range contains no groups.
+  auto task =
+      AssertQueryBuilder(plan)
+          .splits({split(0, size / 2), split(size / 2, size - size / 2)})
+          .assertResults(input);
+  EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), 1);
+  EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadRows"), 3);
+}
+
+TEST_F(TableScanTest, smallSplitsReturnTheCudfReadersRows) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  enableSmallSplitCpuRead();
+
+  constexpr vector_size_t kRows = 2'000;
+  const auto rowType = ROW(
+      {{"tiny", TINYINT()},
+       {"small", SMALLINT()},
+       {"int", INTEGER()},
+       {"big", BIGINT()},
+       {"real", REAL()},
+       {"dbl", DOUBLE()},
+       {"bool", BOOLEAN()},
+       {"str", VARCHAR()},
+       {"day", DATE()},
+       {"ts", TIMESTAMP()}});
+  const auto vector = makeRowVector(
+      rowType->names(),
+      {makeFlatVector<int8_t>(
+           kRows, [](auto row) { return row % 100 - 50; }, nullEvery(11)),
+       makeFlatVector<int16_t>(
+           kRows, [](auto row) { return row * 7 - 5'000; }, nullEvery(13)),
+       makeFlatVector<int32_t>(
+           kRows,
+           [](auto row) { return row * 1'000 - 500'000; },
+           nullEvery(17)),
+       makeFlatVector<int64_t>(
+           kRows,
+           [](auto row) { return row * 1'000'000'007LL - 9'000'000'000LL; },
+           nullEvery(19)),
+       makeFlatVector<float>(
+           kRows, [](auto row) { return row * 0.25f - 100; }, nullEvery(23)),
+       makeFlatVector<double>(
+           kRows, [](auto row) { return row * 1e-3 - 1; }, nullEvery(29)),
+       makeFlatVector<bool>(
+           kRows, [](auto row) { return row % 3 == 0; }, nullEvery(31)),
+       makeFlatVector<std::string>(
+           kRows,
+           [](auto row) { return std::string(row % 40, 'a' + row % 26); },
+           nullEvery(37)),
+       makeFlatVector<int32_t>(
+           kRows, [](auto row) { return 19'000 + row; }, nullEvery(41), DATE()),
+       // Before and after the epoch, to the millisecond.
+       makeFlatVector<Timestamp>(
+           kRows,
+           [](auto row) {
+             return Timestamp(
+                 row * 86'400 - 1'000'000, (row % 1'000) * 1'000'000);
+           },
+           nullEvery(43))});
+  const auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), vector);
+
+  const auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(rowType)
+          .tableHandle(makeTableHandle("parquet_table", rowType))
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .planNode();
+  const auto run = [&](bool cpuRead) {
+    std::shared_ptr<Task> task;
+    auto result = AssertQueryBuilder(plan)
+                      .connectorSessionProperty(
+                          kCudfHiveConnectorId,
+                          CudfHiveConfig::kSmallSplitMaxRowsSession,
+                          cpuRead ? "2000" : "0")
+                      .splits(makeCudfHiveConnectorSplits({filePath}))
+                      .copyResults(pool_.get(), task);
+    return std::make_pair(std::move(result), std::move(task));
+  };
+  const auto [cudfRows, cudfTask] = run(false);
+  const auto [veloxRows, veloxTask] = run(true);
+  EXPECT_EQ(getTableScanRuntimeStat(cudfTask, "cudfScanCpuReadSplits"), 0);
+  EXPECT_EQ(getTableScanRuntimeStat(veloxTask, "cudfScanCpuReadSplits"), 1);
+  EXPECT_EQ(getTableScanRuntimeStat(veloxTask, "cudfScanCpuReadRows"), kRows);
+  ASSERT_EQ(cudfRows->size(), kRows);
+  facebook::velox::test::assertEqualVectors(cudfRows, veloxRows);
+}
+
+TEST_F(TableScanTest, smallAndLargeSplitsShareAScan) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  enableSmallSplitCpuRead();
+
+  constexpr int32_t kSmallFiles = 5;
+  constexpr int32_t kSmallRows = 500;
+  constexpr int32_t kLargeRows = 20'000;
+  const auto rowType =
+      ROW({{"c0", BIGINT()}, {"c1", VARCHAR()}, {"c2", INTEGER()}});
+  const auto makeFile = [&](int32_t file, int32_t numRows) {
+    return makeRowVector(
+        {"c0", "c1", "c2"},
+        {makeFlatVector<int64_t>(
+             numRows, [file](auto row) { return file * 100'000 + row; }),
+         makeFlatVector<std::string>(
+             numRows,
+             [file](auto row) { return fmt::format("f{}r{}", file, row); },
+             nullEvery(11)),
+         makeFlatVector<int32_t>(numRows, [](auto row) { return row % 7; })});
+  };
+  auto filePaths = makeFilePaths(kSmallFiles + 1);
+  std::vector<RowVectorPtr> vectors;
+  for (int32_t file = 0; file <= kSmallFiles; ++file) {
+    // The large file sits between the small ones.
+    vectors.push_back(makeFile(file, file == 2 ? kLargeRows : kSmallRows));
+    writeToFile(filePaths[file]->getPath(), vectors.back());
+  }
+  createDuckDbTable(vectors);
+
+  const auto scan = [&](bool aggregate) {
+    PlanBuilder builder;
+    builder.startTableScan()
+        .outputType(rowType)
+        .tableHandle(makeTableHandle("parquet_table", rowType))
+        .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+        .endTableScan();
+    if (aggregate) {
+      builder.singleAggregation({"c2"}, {"count(1)", "sum(c0)"});
+    }
+    return builder.planNode();
+  };
+  // Between the rows of a small file and those of the large one.
+  const std::string maxRows = "2000";
+
+  for (const auto preload : {0, 4}) {
+    SCOPED_TRACE(preload);
+    const auto plan = scan(false);
+    const auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                          .maxDrivers(1)
+                          .connectorSessionProperty(
+                              kCudfHiveConnectorId,
+                              CudfHiveConfig::kSmallSplitMaxRowsSession,
+                              maxRows)
+                          .config(
+                              core::QueryConfig::kMaxSplitPreloadPerDriver,
+                              std::to_string(preload))
+                          .splits(makeCudfHiveConnectorSplits(filePaths))
+                          .assertResults("SELECT * FROM tmp");
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), kSmallFiles);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadRows"),
+        kSmallFiles * kSmallRows);
+    if (preload) {
+      EXPECT_GT(
+          getTableScanStats(task).customSum(
+              std::string(TableScanStatNames::kPreloadedSplits)),
+          0);
+    }
+  }
+
+  {
+    SCOPED_TRACE("an aggregation over the batches of both readers");
+    const auto task =
+        AssertQueryBuilder(scan(true), duckDbQueryRunner_)
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                CudfHiveConfig::kSmallSplitMaxRowsSession,
+                maxRows)
+            .splits(makeCudfHiveConnectorSplits(filePaths))
+            .assertResults("SELECT c2, count(1), sum(c0) FROM tmp GROUP BY c2");
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), kSmallFiles);
+  }
+
+  {
+    SCOPED_TRACE("no split within the byte bound");
+    const auto task = AssertQueryBuilder(scan(false), duckDbQueryRunner_)
+                          .connectorSessionProperty(
+                              kCudfHiveConnectorId,
+                              CudfHiveConfig::kSmallSplitMaxBytesSession,
+                              "1")
+                          .splits(makeCudfHiveConnectorSplits(filePaths))
+                          .assertResults("SELECT * FROM tmp");
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), 0);
+  }
+}
+
+TEST_F(TableScanTest, smallSplitsWithPartitionKeys) {
+  enableSmallSplitCpuRead();
+
+  constexpr int32_t kFiles = 4;
+  constexpr int32_t kRows = 300;
+  const auto fileType = ROW({{"c0", BIGINT()}, {"c1", DOUBLE()}});
+  auto filePaths = makeFilePaths(kFiles);
+  // The table as DuckDB sees it: the file columns and the keys.
+  std::vector<RowVectorPtr> tableVectors;
+  // A split is consumed by the task it is added to, so each scan gets fresh
+  // ones.
+  const auto makeSplits = [&]() {
+    std::vector<std::shared_ptr<facebook::velox::connector::ConnectorSplit>>
+        splits;
+    for (int32_t file = 0; file < kFiles; ++file) {
+      splits.push_back(makePartitionedSplit(
+          filePaths[file]->getPath(),
+          {{"pkey", std::to_string(file + 1)},
+           {"region",
+            file % 2 == 0 ? std::optional<std::string>("east")
+                          : std::nullopt}}));
+    }
+    return splits;
+  };
+  for (int32_t file = 0; file < kFiles; ++file) {
+    auto c0 = makeFlatVector<int64_t>(
+        kRows, [file](auto row) { return file * 1'000 + row; });
+    auto c1 = makeFlatVector<double>(
+        kRows, [](auto row) { return row * 1.5; }, nullEvery(5));
+    writeToFile(
+        filePaths[file]->getPath(), makeRowVector({"c0", "c1"}, {c0, c1}));
+    tableVectors.push_back(makeRowVector(
+        {"c0", "c1", "pkey", "region"},
+        {c0,
+         c1,
+         makeFlatVector<int64_t>(kRows, [file](auto) { return file + 1; }),
+         makeFlatVector<std::string>(
+             kRows,
+             [](auto) { return std::string("east"); },
+             [file](auto) { return file % 2 != 0; })}));
+  }
+  createDuckDbTable(tableVectors);
+
+  const facebook::velox::connector::ColumnHandleMap assignments = {
+      {"pkey", HiveConnectorTestBase::partitionKey("pkey", BIGINT())},
+      {"region", HiveConnectorTestBase::partitionKey("region", VARCHAR())},
+      {"c0", HiveConnectorTestBase::regularColumn("c0", BIGINT())},
+      {"c1", HiveConnectorTestBase::regularColumn("c1", DOUBLE())}};
+  const auto outputType = ROW(
+      {{"c0", BIGINT()},
+       {"pkey", BIGINT()},
+       {"c1", DOUBLE()},
+       {"region", VARCHAR()}});
+
+  {
+    SCOPED_TRACE("every partition");
+    const auto task =
+        AssertQueryBuilder(
+            PlanBuilder(pool_.get())
+                .startTableScan()
+                .outputType(outputType)
+                .tableHandle(makeTableHandle("parquet_table", fileType))
+                .assignments(assignments)
+                .endTableScan()
+                .planNode(),
+            duckDbQueryRunner_)
+            .splits(makeSplits())
+            .assertResults("SELECT c0, pkey, c1, region FROM tmp");
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), kFiles);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadRows"), kFiles * kRows);
+  }
+
+  {
+    SCOPED_TRACE("a filter on the key and one on a file column");
+    const auto task =
+        AssertQueryBuilder(
+            PlanBuilder(pool_.get())
+                .startTableScan()
+                .outputType(outputType)
+                .tableHandle(makeTableHandle(
+                    "parquet_table",
+                    fileType,
+                    common::test::SubfieldFiltersBuilder()
+                        .add(
+                            "pkey",
+                            std::make_unique<common::BigintRange>(2, 3, false))
+                        .add(
+                            "c0",
+                            std::make_unique<common::BigintRange>(
+                                1'000, 2'009, false))
+                        .build()))
+                .assignments(assignments)
+                .endTableScan()
+                .planNode(),
+            duckDbQueryRunner_)
+            .splits(makeSplits())
+            .assertResults(
+                "SELECT c0, pkey, c1, region FROM tmp "
+                "WHERE pkey BETWEEN 2 AND 3 AND c0 BETWEEN 1000 AND 2009");
+    // The splits of the keys 1 and 4 are skipped before any footer is read.
+    EXPECT_EQ(getTableScanRuntimeStat(task, "skippedSplits"), 2);
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), 2);
+    // Every row of the key 2 and the first ten of the key 3.
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadRows"), kRows + 10);
+  }
+
+  {
+    // The Velox reader is asked for the file columns ahead of the keys and
+    // the batch is put back in the order of the scan, whatever that is.
+    SCOPED_TRACE("keys ahead of the file columns");
+    const auto task =
+        AssertQueryBuilder(
+            PlanBuilder(pool_.get())
+                .startTableScan()
+                .outputType(ROW(
+                    {{"region", VARCHAR()},
+                     {"c1", DOUBLE()},
+                     {"pkey", BIGINT()},
+                     {"c0", BIGINT()}}))
+                .tableHandle(makeTableHandle("parquet_table", fileType))
+                .assignments(assignments)
+                .endTableScan()
+                .planNode(),
+            duckDbQueryRunner_)
+            .splits(makeSplits())
+            .assertResults("SELECT region, c1, pkey, c0 FROM tmp");
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), kFiles);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanCpuReadRows"), kFiles * kRows);
+  }
+
+  {
+    SCOPED_TRACE("the keys alone, with a filter on a file column");
+    const auto task =
+        AssertQueryBuilder(
+            PlanBuilder(pool_.get())
+                .startTableScan()
+                .outputType(ROW({{"pkey", BIGINT()}, {"region", VARCHAR()}}))
+                .tableHandle(makeTableHandle(
+                    "parquet_table",
+                    fileType,
+                    common::test::SubfieldFiltersBuilder()
+                        .add(
+                            "c0",
+                            std::make_unique<common::BigintRange>(
+                                1'000, 2'009, false))
+                        .build()))
+                .assignments(assignments)
+                .endTableScan()
+                .planNode(),
+            duckDbQueryRunner_)
+            .splits(makeSplits())
+            .assertResults(
+                "SELECT pkey, region FROM tmp WHERE c0 BETWEEN 1000 AND 2009");
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadRows"), kRows + 10);
+  }
+
+  // Parse the remaining filter against a schema that includes the key.
+  const auto filterColumns =
+      ROW({{"c0", BIGINT()}, {"c1", DOUBLE()}, {"region", VARCHAR()}});
+  const std::string remainingFilter = "region = 'east' OR c0 > 3100";
+
+  {
+    // The Velox data source reads a column of its remaining filter that the
+    // scan does not output after the output columns and the keys. Its Parquet
+    // reader, mapping by position, takes a column that far out for one the
+    // file lacks: the filter would see c0 as NULL and drop the rows of the
+    // key 4. Such a split keeps the cuDF reader.
+    SCOPED_TRACE("a remaining filter over a file column that is not output");
+    const auto task =
+        AssertQueryBuilder(
+            PlanBuilder(pool_.get())
+                .startTableScan()
+                .connectorId(kCudfHiveConnectorId)
+                .outputType(ROW("c1", DOUBLE()))
+                .dataColumns(filterColumns)
+                .assignments(assignments)
+                .remainingFilter(remainingFilter)
+                .endTableScan()
+                .planNode(),
+            duckDbQueryRunner_)
+            .splits(makeSplits())
+            .assertResults(
+                "SELECT c1 FROM tmp WHERE region = 'east' OR c0 > 3100");
+    EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), 0);
+  }
+}
+
+TEST_F(TableScanTest, nestedColumnsKeepTheCudfReader) {
+  enableSmallSplitCpuRead();
+
+  const auto rowType = ROW({{"c0", BIGINT()}, {"a", ARRAY(BIGINT())}});
+  const auto vector = makeRowVector(
+      {"c0", "a"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeArrayVector<int64_t>({{1, 2}, {}, {3, 4, 5}})});
+  const auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), vector);
+
+  const auto task =
+      AssertQueryBuilder(
+          PlanBuilder()
+              .startTableScan()
+              .outputType(rowType)
+              .tableHandle(makeTableHandle("parquet_table", rowType))
+              .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+              .endTableScan()
+              .planNode())
+          .splits(makeCudfHiveConnectorSplits({filePath}))
+          .assertResults(vector);
+  EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), 0);
 }
 
 // A query that stops early leaves the splits the preloader has already prepared

@@ -38,12 +38,15 @@ bool isTypeSupportedByCudf(const TypePtr& type);
 
 namespace with_arrow {
 
+/// Use timestampType for a scan returning batches in the Parquet reader's
+/// unit. Other conversions use the adapter's configured unit.
 std::unique_ptr<cudf::table> toCudfTable(
     const facebook::velox::RowVectorPtr& veloxTable,
     facebook::velox::memory::MemoryPool* pool,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
-    std::optional<std::string> timestampTimeZone = std::nullopt);
+    std::optional<std::string> timestampTimeZone = std::nullopt,
+    std::optional<cudf::type_id> timestampType = std::nullopt);
 
 facebook::velox::RowVectorPtr toVeloxColumn(
     const cudf::table_view& table,

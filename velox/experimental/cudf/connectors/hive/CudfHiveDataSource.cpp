@@ -708,6 +708,9 @@ CudfHiveDataSource::CudfHiveDataSource(
   // Create empty IOStats and FsStats for later use
   ioStatistics_ = std::make_shared<io::IoStatistics>();
   ioStats_ = std::make_shared<facebook::velox::IoStats>();
+  if (partitionKeySource_ == PartitionKeySource::kDataSource) {
+    initializeSmallSplitReader(columnHandles);
+  }
 }
 
 std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
@@ -732,6 +735,14 @@ void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
   } else {
     // Convert `HiveConnectorSplit` to `CudfHiveConnectorSplit`
     auto hiveSplit = checkedPointerCast<hive::HiveConnectorSplit>(split);
+    // Hive applies a row range within the split before filtering. cuDF
+    // has only a byte range, so never silently drop a row restriction or
+    // change its meaning when a split crosses the CPU size threshold.
+    if (hiveSplit->splitRowRange &&
+        *hiveSplit->splitRowRange != dwio::common::SplitRowRange{}) {
+      VELOX_UNSUPPORTED(
+          "The cuDF Hive reader does not support split row ranges");
+    }
 
     // Remove "file:" prefix from the file path if present
     std::string cleanedPath = hiveSplit->filePath;
@@ -777,6 +788,7 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   // Virtual method for class-specific conversion of the split
   convertSplit(split);
   partitionKeyScalars_.clear();
+  readingSmallSplit_ = false;
 
   // A partition key filter the split fails rejects every row of it, so open
   // nothing.
@@ -792,6 +804,13 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
   // No row of the split can pass the filter, so open nothing.
   if (remainingFilterRejectsAllRows_) {
     recordSkippedSplit();
+    return;
+  }
+
+  if (smallSplit_ && canReadSmallSplit(*split) && startSmallSplit(split)) {
+    readingSmallSplit_ = true;
+    cudfSplitReader_.reset();
+    accountSplitBytes();
     return;
   }
 
@@ -868,6 +887,10 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
     cudfSplitReader_->startColumnChunkFetch();
   }
 
+  accountSplitBytes();
+}
+
+void CudfHiveDataSource::accountSplitBytes() {
   // TODO: `completedBytes_` should be updated in `next()` as we read more and
   // more table bytes
   if (const auto fileSize = split_->fileSize()) {
@@ -908,6 +931,16 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
   completedBytes_ += preparedSource->completedBytes_;
   completedRows_ += preparedSource->completedRows_;
 
+  readingSmallSplit_ = preparedSource->readingSmallSplit_;
+  if (readingSmallSplit_) {
+    // The preloader's query context goes away with the prepared source.
+    // Adopt the split through the CPU reader so it rebinds its context.
+    ensureSmallSplitReader();
+    smallSplit_->source->setFromDataSource(
+        std::move(preparedSource->smallSplit_->source));
+    smallSplit_->atEnd = false;
+  }
+
   // Drop the reader of the previous split before replacing the AST storage it
   // references below.
   cudfSplitReader_.reset();
@@ -925,8 +958,7 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
   cudfSplitReader_ = std::move(preparedSource->cudfSplitReader_);
   partitionKeyScalars_ = std::move(preparedSource->partitionKeyScalars_);
 
-  // A split a partition key filter rejected has no reader.
-  if (!splitSkipped_) {
+  if (!splitSkipped_ && !readingSmallSplit_) {
     VELOX_CHECK_NOT_NULL(cudfSplitReader_);
 
     // 'source' owns the query context the reader was prepared with and is
@@ -947,10 +979,13 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
 
 std::optional<RowVectorPtr> CudfHiveDataSource::next(
     uint64_t size,
-    velox::ContinueFuture& /* future */) {
+    velox::ContinueFuture& future) {
   VELOX_CHECK_NOT_NULL(split_, "No split present. Call addSplit() first.");
   if (splitSkipped_) {
     return nullptr;
+  }
+  if (readingSmallSplit_) {
+    return nextSmallSplit(future);
   }
   VELOX_CHECK_NOT_NULL(cudfSplitReader_, "No split to process.");
   if (remainingFilterRejectsAllRows_ or cudfSplitReader_->emptySplit()) {
@@ -1112,6 +1147,14 @@ CudfHiveDataSource::getRuntimeStats() {
       result[std::string(key)] = value;
     } else {
       result.emplace(key, value);
+    }
+  }
+  if (smallSplit_ && smallSplit_->source) {
+    for (const auto& [key, metric] : smallSplit_->source->getRuntimeStats()) {
+      auto [it, inserted] = result.try_emplace(key, metric);
+      if (!inserted && it->second.unit == metric.unit) {
+        it->second.merge(metric);
+      }
     }
   }
   return result;

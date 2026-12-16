@@ -334,28 +334,13 @@ void CudfSplitReader::cacheSchemaFromMetadata() {
 
 std::pair<std::size_t, std::size_t> CudfSplitReader::computeSplitRowRange()
     const {
-  // Note: This function implements the same logic as cuDF's hybrid scan
-  // reader's `filter_row_groups_with_byte_range()` API
-  const auto rowGroupOffset = [](const auto& rowGroup) {
-    if (rowGroup.file_offset.has_value()) {
-      return rowGroup.file_offset.value();
-    }
-    if (rowGroup.columns.front().file_offset != 0) {
-      return rowGroup.columns.front().file_offset;
-    }
-    const auto& column = rowGroup.columns.front().meta_data;
-    return column.dictionary_page_offset != 0
-        ? std::min(column.dictionary_page_offset, column.data_page_offset)
-        : column.data_page_offset;
-  };
-
   std::size_t startRow{0};
   std::size_t numRows{0};
   for (const auto& rowGroup : fileMetaDatas_.front().row_groups) {
     VELOX_CHECK(
         not rowGroup.columns.empty(),
         "Parquet footer reports a row group with no column chunks");
-    const auto offset = rowGroupOffset(rowGroup);
+    const auto offset = parquetRowGroupOffset(rowGroup);
     if (std::cmp_less(offset, split_->start)) {
       startRow += rowGroup.num_rows;
     } else if (offset - split_->start < split_->size()) {
@@ -363,6 +348,19 @@ std::pair<std::size_t, std::size_t> CudfSplitReader::computeSplitRowRange()
     }
   }
   return {startRow, numRows};
+}
+
+int64_t parquetRowGroupOffset(const cudf::io::parquet::RowGroup& rowGroup) {
+  if (rowGroup.file_offset.has_value()) {
+    return rowGroup.file_offset.value();
+  }
+  if (rowGroup.columns.front().file_offset != 0) {
+    return rowGroup.columns.front().file_offset;
+  }
+  const auto& column = rowGroup.columns.front().meta_data;
+  return column.dictionary_page_offset != 0
+      ? std::min(column.dictionary_page_offset, column.data_page_offset)
+      : column.data_page_offset;
 }
 
 void CudfSplitReader::setPushdownFilter(const cudf::ast::expression* filter) {
@@ -735,6 +733,10 @@ void CudfSplitReader::setupCudfDataSource() {
   }
   dataSource_ =
       std::make_unique<BufferedInputDataSource>(std::move(bufferedInput));
+}
+
+bool CudfSplitReader::usingBufferedInput() const {
+  return dynamic_cast<BufferedInputDataSource*>(dataSource_.get()) != nullptr;
 }
 
 void CudfSplitReader::setupReaderOptions() {

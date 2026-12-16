@@ -66,6 +66,10 @@ cudf::type_id constantTimestampType(
     const CudfHiveConfig& config,
     const config::ConfigBase* session);
 
+/// The file offset used by cuDF to assign a row group to a byte range.
+/// The row group must contain at least one column chunk.
+int64_t parquetRowGroupOffset(const cudf::io::parquet::RowGroup& rowGroup);
+
 class CudfSplitReader : public NvtxHelper {
  public:
   CudfSplitReader(
@@ -88,6 +92,10 @@ class CudfSplitReader : public NvtxHelper {
   /// hands them to the cuDF reader. Returns no metadata when the split is
   /// empty.
   const std::vector<cudf::io::parquet::FileMetaData>& fileMetaDatas();
+
+  /// True after the footer is opened through Velox BufferedInput. Even a
+  /// buffered scan may fall back to KvikIO when opening the file.
+  bool usingBufferedInput() const;
 
   /// Sets the split-specific pushdown filter. The expression must remain alive
   /// while the split is being read.

@@ -90,6 +90,20 @@ class CudfHiveConfig {
   static constexpr const char* kPreloadColumnChunksSession =
       "cudf.hive.preload_column_chunks";
 
+  /// Enables CPU decoding of eligible Parquet splits up to this many
+  /// input rows. Zero (the default) keeps every split on the cuDF reader.
+  static constexpr const char* kSmallSplitMaxRows =
+      "cudf.hive.small-split-max-rows";
+  static constexpr const char* kSmallSplitMaxRowsSession =
+      "cudf.hive.small_split_max_rows";
+
+  /// Maximum uncompressed bytes of projected and filter column chunks
+  /// across a CPU-read split. Defaults to 32 MiB.
+  static constexpr const char* kSmallSplitMaxBytes =
+      "cudf.hive.small-split-max-bytes";
+  static constexpr const char* kSmallSplitMaxBytesSession =
+      "cudf.hive.small_split_max_bytes";
+
   // Whether to serialize concurrent I/O request submission batches.
   static constexpr const char* kSerializeIoRequests =
       "cudf.hive.serialize-io-requests";
@@ -165,6 +179,9 @@ class CudfHiveConfig {
 
   bool preloadColumnChunks() const;
   bool preloadColumnChunksSession(const config::ConfigBase* session) const;
+
+  uint64_t smallSplitMaxRowsSession(const config::ConfigBase* session) const;
+  uint64_t smallSplitMaxBytesSession(const config::ConfigBase* session) const;
 
   bool serializeIoRequests() const;
   bool serializeIoRequestsSession(const config::ConfigBase* session) const;

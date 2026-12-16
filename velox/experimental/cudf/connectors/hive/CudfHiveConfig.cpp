@@ -145,6 +145,19 @@ bool CudfHiveConfig::preloadColumnChunksSession(
       config_->get<bool>(kPreloadColumnChunks, false));
 }
 
+uint64_t CudfHiveConfig::smallSplitMaxRowsSession(
+    const config::ConfigBase* session) const {
+  return session->get<uint64_t>(
+      kSmallSplitMaxRowsSession, config_->get<uint64_t>(kSmallSplitMaxRows, 0));
+}
+
+uint64_t CudfHiveConfig::smallSplitMaxBytesSession(
+    const config::ConfigBase* session) const {
+  return session->get<uint64_t>(
+      kSmallSplitMaxBytesSession,
+      config_->get<uint64_t>(kSmallSplitMaxBytes, 32ULL << 20));
+}
+
 bool CudfHiveConfig::serializeIoRequests() const {
   return config_->get<bool>(kSerializeIoRequests, false);
 }
