@@ -454,8 +454,10 @@ bool CudfHiveDataSource::canReadSmallSplit(const ConnectorSplit& split) {
   return true;
 }
 
-void CudfHiveDataSource::ensureSmallSplitReader() {
+void CudfHiveDataSource::ensureCpuHiveDataSource() {
   if (!smallSplit_->source) {
+    // Let Hive configure the native ParquetRowReader with the scan's
+    // projection, pushed filters and partition keys, just as for a CPU scan.
     smallSplit_->source = std::make_unique<HiveDataSource>(
         smallSplit_->outputType,
         tableHandle_,
@@ -470,7 +472,7 @@ void CudfHiveDataSource::ensureSmallSplitReader() {
 bool CudfHiveDataSource::startSmallSplit(
     const std::shared_ptr<ConnectorSplit>& split) {
   try {
-    ensureSmallSplitReader();
+    ensureCpuHiveDataSource();
     if (dynamic_cast<const HiveConnectorSplit*>(split.get())) {
       smallSplit_->source->addSplit(split);
     } else {

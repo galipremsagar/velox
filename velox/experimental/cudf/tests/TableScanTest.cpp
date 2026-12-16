@@ -41,6 +41,7 @@
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/HiveDataSource.h"
 #include "velox/dwio/common/FileSink.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/dwio/parquet/RegisterParquetReader.h"
 #include "velox/dwio/parquet/writer/Writer.h"
@@ -782,6 +783,7 @@ TEST_F(TableScanTest, smallSplitsAreReadByTheVeloxReader) {
           .planNode();
   const std::string sql = "SELECT c1, c2, c0 FROM tmp WHERE c3 = 5";
   for (bool cpu : {false, true}) {
+    SCOPED_TRACE(cpu);
     const auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
                           .connectorSessionProperty(
                               kCudfHiveConnectorId,
@@ -789,6 +791,13 @@ TEST_F(TableScanTest, smallSplitsAreReadByTheVeloxReader) {
                               cpu ? "1000" : "0")
                           .splits(makeCudfHiveConnectorSplits(filePaths))
                           .assertResults(sql);
+    if (cpu) {
+      // Each file has one row group. Check the native ParquetRowReader's
+      // own statistics in addition to the cuDF routing counters.
+      EXPECT_EQ(
+          getTableScanRuntimeStat(task, dwio::common::kProcessedStrides),
+          kFiles);
+    }
     EXPECT_EQ(
         getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"),
         cpu ? kFiles : 0);
@@ -1076,6 +1085,9 @@ TEST_F(TableScanTest, smallAndLargeSplitsShareAScan) {
                               std::to_string(preload))
                           .splits(makeCudfHiveConnectorSplits(filePaths))
                           .assertResults("SELECT * FROM tmp");
+    // Only the small splits reach the CPU HiveDataSource, including when
+    // the scan adopts a preloaded split.
+    EXPECT_EQ(getTableScanRuntimeStat(task, "fileFormat.parquet"), kSmallFiles);
     EXPECT_EQ(
         getTableScanRuntimeStat(task, "cudfScanCpuReadSplits"), kSmallFiles);
     EXPECT_EQ(

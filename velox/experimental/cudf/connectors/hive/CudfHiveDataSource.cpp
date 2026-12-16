@@ -807,6 +807,8 @@ void CudfHiveDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
     return;
   }
 
+  // The connector chooses the data source for the whole scan. Choose the
+  // reader here, once the split's row groups and column sizes are known.
   if (smallSplit_ && canReadSmallSplit(*split) && startSmallSplit(split)) {
     readingSmallSplit_ = true;
     cudfSplitReader_.reset();
@@ -935,7 +937,7 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
   if (readingSmallSplit_) {
     // The preloader's query context goes away with the prepared source.
     // Adopt the split through the CPU reader so it rebinds its context.
-    ensureSmallSplitReader();
+    ensureCpuHiveDataSource();
     smallSplit_->source->setFromDataSource(
         std::move(preparedSource->smallSplit_->source));
     smallSplit_->atEnd = false;

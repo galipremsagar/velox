@@ -185,8 +185,8 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   bool hasTimestampSubfieldFilter_{false};
 
  private:
-  // Optional CPU reader for small Hive splits. Its output is converted
-  // back to a CudfVector before leaving this data source.
+  // Reuse one CPU HiveDataSource across eligible splits. It creates the
+  // ParquetRowReader for each split and we convert its output to CudfVector.
   struct SmallSplitState {
     uint64_t maxRows;
     uint64_t maxBytes;
@@ -203,7 +203,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   void initializeSmallSplitReader(const ColumnHandleMap& assignments);
   bool canReadSmallSplit(const ConnectorSplit& split);
   bool startSmallSplit(const std::shared_ptr<ConnectorSplit>& split);
-  void ensureSmallSplitReader();
+  void ensureCpuHiveDataSource();
   std::optional<RowVectorPtr> nextSmallSplit(velox::ContinueFuture& future);
   void accountSplitBytes();
 
