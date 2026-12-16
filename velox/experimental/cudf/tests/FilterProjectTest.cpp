@@ -1910,6 +1910,112 @@ TEST_F(CudfFilterProjectTest, mixedInOperation) {
   testMixedInOperation(vectors);
 }
 
+TEST_F(CudfFilterProjectTest, mixedNullInList) {
+  // Only the second array is the list. In particular, a probe of 5 must
+  // miss and return NULL because the list contains a NULL.
+  const auto makeIn = [&](const std::string& name, const VectorPtr& elements) {
+    auto list = std::make_shared<core::ConstantTypedExpr>(
+        BaseVector::wrapInConstant(1, 1, makeArrayVector({0, 1}, elements)));
+    auto field =
+        std::make_shared<core::FieldAccessTypedExpr>(elements->type(), name);
+    return std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(), std::vector<core::TypedExprPtr>{field, list}, "in");
+  };
+  auto input = makeRowVector(
+      {"c0", "c1", "c2"},
+      {makeNullableFlatVector<int64_t>({1, 5, std::nullopt, 2}),
+       makeNullableFlatVector<std::string>({"a", "e", std::nullopt, "b"}),
+       makeNullableFlatVector<double>({1.0, 5.0, std::nullopt, 2.0})});
+  const auto numbers =
+      makeIn("c0", makeNullableFlatVector<int64_t>({5, 1, std::nullopt, 2}));
+  const auto strings = makeIn(
+      "c1",
+      makeNullableFlatVector<std::string>(
+          {"e", "a", "b", "a", std::nullopt, "d"}));
+  // Floating-point lists use the AST equality chain.
+  const auto doubles = makeIn(
+      "c2", makeNullableFlatVector<double>({5.0, 1.0, std::nullopt, 2.0}));
+  for (const auto& in : {numbers, strings, doubles}) {
+    const auto negated = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(), std::vector<core::TypedExprPtr>{in}, "not");
+    auto plan = PlanBuilder(pool())
+                    .values({input})
+                    .addNode([&](auto id, auto source) {
+                      return std::make_shared<core::ProjectNode>(
+                          id,
+                          std::vector<std::string>{"matches", "negated"},
+                          std::vector<core::TypedExprPtr>{in, negated},
+                          source);
+                    })
+                    .planNode();
+    AssertQueryBuilder(plan).assertResults(makeRowVector(
+        {"matches", "negated"},
+        {makeNullableFlatVector<bool>({true, std::nullopt, std::nullopt, true}),
+         makeNullableFlatVector<bool>(
+             {false, std::nullopt, std::nullopt, false})}));
+    for (const auto& predicate : {in, negated}) {
+      assertPlanMatchesVelox(PlanBuilder(pool())
+                                 .values({input})
+                                 .addNode([&](auto id, auto source) {
+                                   return std::make_shared<core::FilterNode>(
+                                       id, predicate, source);
+                                 })
+                                 .planNode());
+    }
+  }
+}
+
+TEST_F(CudfFilterProjectTest, constantInList) {
+  // The first batch contains hits, misses and NULL probes. The second
+  // batch is entirely rejected by IN and entirely retained by NOT IN.
+  // The third verifies that processing resumes after an empty result.
+  const std::vector<RowVectorPtr> batches{
+      makeRowVector(
+          {"c0", "c1"},
+          {makeNullableFlatVector<int64_t>({3, 149, 152, std::nullopt}),
+           makeNullableFlatVector<std::string>(
+               {"id-3", "id-149", "absent", std::nullopt})}),
+      makeRowVector(
+          {"c0", "c1"},
+          {makeFlatVector<int64_t>({400, 401}),
+           makeFlatVector<std::string>({"id-400", "id-401"})}),
+      makeRowVector(
+          {"c0", "c1"},
+          {makeFlatVector<int64_t>({4, 5}),
+           makeFlatVector<std::string>({"id-4", "id-5"})})};
+  createDuckDbTable(batches);
+  std::string numbers{"3"};
+  std::string ids{"'id-3'"};
+  for (int i = 0; i < 150; ++i) {
+    numbers += fmt::format(", {}", i);
+    ids += fmt::format(", 'id-{}'", i);
+  }
+  const std::string numIn = "c0 IN (" + numbers + ")";
+  const std::string idIn = "c1 IN (" + ids + ")";
+  for (const std::string& predicate :
+       {numIn,
+        idIn,
+        "NOT (" + numIn + ")",
+        "NOT (" + idIn + ")",
+        "c0 < 100 AND (" + idIn + ")",
+        "(c0 + 1) IN (4, 150, 151, 200) OR " + idIn}) {
+    SCOPED_TRACE(predicate);
+    runTest(
+        PlanBuilder(pool())
+            .values(batches)
+            .project({"c0", predicate})
+            .planNode(),
+        "SELECT c0, " + predicate + " FROM tmp");
+    runTest(
+        PlanBuilder(pool())
+            .values(batches)
+            .filter(predicate)
+            .project({"c1"})
+            .planNode(),
+        "SELECT c1 FROM tmp WHERE " + predicate);
+  }
+}
+
 TEST_F(CudfFilterProjectTest, nullOnlyInList) {
   auto vectors = makeVectors(rowType_, 2, 1000);
   auto elements = makeNullableFlatVector<int32_t>(

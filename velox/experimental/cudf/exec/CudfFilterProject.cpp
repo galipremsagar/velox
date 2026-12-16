@@ -263,10 +263,11 @@ RowVectorPtr CudfFilterProject::doGetOutput() {
   auto outputSize = input_->size();
 
   if (hasFilter_) {
-    filter(inputTableColumns, stream);
-  }
-  if (!inputTableColumns.empty()) {
-    outputSize = inputTableColumns.front()->size();
+    outputSize = filter(inputTableColumns, stream);
+    if (outputSize == 0) {
+      input_.reset();
+      return nullptr;
+    }
   }
   auto outputColumns = project(inputTableColumns, outputSize, stream);
 
@@ -287,7 +288,7 @@ RowVectorPtr CudfFilterProject::doGetOutput() {
   return cudfOutput;
 }
 
-void CudfFilterProject::filter(
+cudf::size_type CudfFilterProject::filter(
     std::vector<std::unique_ptr<cudf::column>>& inputTableColumns,
     cuda::stream_ref stream) {
   // Evaluate the Filter
@@ -299,29 +300,31 @@ void CudfFilterProject::filter(
   auto filterColumn =
       filterEvaluator_->eval(inputViews, stream, get_temp_mr(), true);
   auto filterColumnView = asView(filterColumn);
-  bool shouldApplyFilter = [&]() {
-    if (filterColumnView.has_nulls()) {
-      return true;
+  if (!filterColumnView.has_nulls()) {
+    // One reduction identifies both cases that need no compaction. A valid
+    // non-empty mask always has a valid sum.
+    if (filterColumnView.is_empty()) {
+      return 0;
     }
-    // check if all values in filterColumnView are true
-    auto isAllTrue = cudf::reduce(
+    auto sum = cudf::reduce(
         filterColumnView,
-        *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
-        cudf::data_type(cudf::type_id::BOOL8),
+        *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+        cudf::data_type{cudf::type_id::INT32},
         stream,
         tempMrs());
-    using ScalarType = cudf::scalar_type_t<bool>;
-    auto result = static_cast<ScalarType*>(isAllTrue.get());
-    // If filter is not all true, apply the filter
-    return !(result->is_valid(stream) && result->value(stream));
-  }();
-  if (shouldApplyFilter) {
-    auto filterTable =
-        std::make_unique<cudf::table>(std::move(inputTableColumns));
-    auto filteredTable = cudf::apply_retention_mask(
-        *filterTable, filterColumnView, stream, withTempMr(get_output_mr()));
-    inputTableColumns = filteredTable->release();
+    const auto count =
+        static_cast<cudf::numeric_scalar<int32_t>*>(sum.get())->value(stream);
+    if (count == 0 || count == filterColumnView.size()) {
+      return count;
+    }
   }
+  auto filterTable =
+      std::make_unique<cudf::table>(std::move(inputTableColumns));
+  auto filteredTable = cudf::apply_retention_mask(
+      *filterTable, filterColumnView, stream, withTempMr(get_output_mr()));
+  const auto numRows = filteredTable->num_rows();
+  inputTableColumns = filteredTable->release();
+  return numRows;
 }
 
 std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(

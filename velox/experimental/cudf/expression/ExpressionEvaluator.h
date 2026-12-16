@@ -141,6 +141,10 @@ std::shared_ptr<CudfFunction> createCudfFunction(
     memory::MemoryPool* pool,
     const core::QueryConfig& config);
 
+/// Whether the registered IN function can probe this list as a set.
+/// AST and JIT use the equality chain for other lists.
+bool useInListFunction(const core::CallTypedExpr& call);
+
 bool registerBuiltinFunctions(const std::string& prefix);
 
 void unregisterFunctions();

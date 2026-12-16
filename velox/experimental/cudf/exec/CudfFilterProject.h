@@ -43,7 +43,9 @@ class CudfFilterProject : public CudfOperatorBase {
     return !input_;
   }
 
-  void filter(
+  /// Returns the number of rows kept. Updates the columns only when the
+  /// filter retains a non-empty subset of the input.
+  cudf::size_type filter(
       std::vector<std::unique_ptr<cudf::column>>& inputTableColumns,
       cuda::stream_ref stream);
 

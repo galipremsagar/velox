@@ -60,34 +60,15 @@ cudf::ast::literal createLiteral(
       scalars);
 }
 
-// Helper function to extract literals from array elements based on type
-void extractArrayLiterals(
-    const ArrayVector* arrayVector,
-    std::vector<cudf::ast::literal>& literals,
-    std::vector<std::unique_ptr<cudf::scalar>>& scalars,
-    vector_size_t offset,
-    vector_size_t size) {
-  auto elements = arrayVector->elements();
+struct InListLiterals {
+  std::vector<cudf::ast::literal> values;
+  bool hasNull{false};
+};
 
-  // TODO: When the in-list contains both non-null and null elements,
-  // non-matching rows should return NULL (not false) per Presto
-  // three-valued IN semantics. Currently null elements are skipped
-  // by extractArrayLiterals, so the null contribution is lost.
-  // Tracked in https://github.com/facebookincubator/velox/issues/18560.
-  for (auto i = offset; i < offset + size; ++i) {
-    if (elements->isNullAt(i)) {
-      continue;
-    } else {
-      literals.emplace_back(createLiteral(elements, scalars, i));
-    }
-  }
-}
-
-// Function to create literals from an array vector
-std::vector<cudf::ast::literal> createLiteralsFromArray(
+InListLiterals createLiteralsFromArray(
     const VectorPtr& vector,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars) {
-  std::vector<cudf::ast::literal> literals;
+  InListLiterals literals;
 
   // Check if it's a constant vector containing an array
   if (vector->isConstantEncoding()) {
@@ -111,8 +92,14 @@ std::vector<cudf::ast::literal> createLiteralsFromArray(
 
       // Handle different element types
       if (elements->isScalar()) {
-        literals.reserve(size);
-        extractArrayLiterals(arrayVector, literals, scalars, offset, size);
+        literals.values.reserve(size);
+        for (auto i = offset; i < offset + size; ++i) {
+          if (elements->isNullAt(i)) {
+            literals.hasNull = true;
+          } else {
+            literals.values.emplace_back(createLiteral(elements, scalars, i));
+          }
+        }
       } else if (elements->typeKind() == TypeKind::UNKNOWN) {
         // An untyped null list (e.g. `x IN (NULL)` parsed as ARRAY<UNKNOWN>)
         // contains only null elements. Leaving the literal list empty routes
@@ -333,8 +320,14 @@ bool isAstExprSupported(const core::TypedExprPtr& expr) {
         stripPrefix(call->name(), CudfConfig::getInstance().functionNamePrefix);
     if (name == "in") {
       try {
+        // Let the function evaluator probe the list once per batch, also
+        // when this IN is a subexpression of a larger AST or JIT tree.
+        if (len != 2 || !call->inputs()[1]->isConstantKind() ||
+            useInListFunction(*call)) {
+          return false;
+        }
         const auto inputType = veloxToCudfDataType(call->inputs()[0]->type());
-        return len == 2 && isSupportedLiteral(call->inputs()[0]->type()) &&
+        return isSupportedLiteral(call->inputs()[0]->type()) &&
             isOpAndInputsSupported(Op::EQUAL, {inputType, inputType});
       } catch (...) {
         return false;
@@ -638,17 +631,16 @@ cudf::ast::expression const& AstContext::pushExprToTree(
         auto literals = createLiteralsFromArray(inListVec, scalars);
 
         std::vector<const cudf::ast::expression*> exprVec;
-        for (auto& literal : literals) {
+        for (auto& literal : literals.values) {
           auto const& opi = tree.push(std::move(literal));
           auto const& logicalNode = tree.push(Operation{Op::EQUAL, op1, opi});
           exprVec.push_back(&logicalNode);
         }
 
-        // Null-array IN semantics per Presto: `x IN NULL` returns NULL
-        // regardless of x. Materialize via the fill/precompute path so the
-        // output column carries a proper null validity mask for downstream
-        // operators (e.g. count(column)).
-        if (exprVec.empty()) {
+        // A NULL array or a list of only NULLs always yields NULL. For a
+        // mixed list, OR the comparisons with NULL so misses are unknown.
+        // The fill column preserves validity for downstream operators.
+        if (exprVec.empty() || literals.hasNull) {
           auto nullBoolean = BaseVector::createNullConstant(BOOLEAN(), 1, pool);
           createLiteral(nullBoolean, scalars);
           std::string fillExpr = "fill " + std::to_string(scalars.size() - 1);
@@ -659,7 +651,8 @@ cudf::ast::expression const& AstContext::pushExprToTree(
           if (sideIdx < 0) {
             sideIdx = 0;
           }
-          return addPrecomputeInstructionOnSide(sideIdx, 0, fillExpr, "");
+          exprVec.push_back(
+              &addPrecomputeInstructionOnSide(sideIdx, 0, fillExpr, ""));
         }
 
         auto* result = exprVec[0];

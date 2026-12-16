@@ -135,6 +135,37 @@ TEST_F(CudfExpressionSelectionTest, functionRoot) {
   ASSERT_NE(functionExpr, nullptr);
 }
 
+TEST_F(CudfExpressionSelectionTest, constantInList) {
+  const auto row = ROW({
+      {"a", BIGINT()},
+      {"b", BIGINT()},
+      {"s", VARCHAR()},
+      {"d", DOUBLE()},
+  });
+  const auto check = [&](const std::string& sql, bool useSet) {
+    SCOPED_TRACE(sql);
+    const auto expr =
+        optimizeTypedExpr(sql, row, queryCtx_.get(), execCtx_.get());
+    ASSERT_TRUE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
+    EXPECT_EQ(
+        FunctionExpression::canEvaluate(expr, queryCtx_->queryConfig()),
+        useSet);
+    EXPECT_EQ(ASTExpression::canEvaluate(expr), !useSet);
+    EXPECT_EQ(JitExpression::canEvaluate(expr), !useSet);
+  };
+  check("a IN (1, 2, 3)", false);
+  check("a IN (1, 2, 3, 4)", true);
+  check("a IN (1, 1, 1, 1)", true);
+  check("lower(s) IN ('a', 'b', 'c', 'd')", true);
+  check("d IN (1.5, 2.5, 3.5, 4.5)", false);
+  // The value might reference both sides of a join filter.
+  check("(a + b) IN (1, 2, 3, 4)", false);
+
+  // The AST remains available when no function is registered.
+  unregisterFunctions();
+  check("a IN (1, 2, 3, 4)", false);
+}
+
 TEST_F(CudfExpressionSelectionTest, functionReceivesSessionConfig) {
   const std::string name = "test_session_config";
   auto functions =
