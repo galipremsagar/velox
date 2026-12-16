@@ -27,9 +27,9 @@
 
 namespace facebook::velox::cudf_velox::connector::hive {
 
-/// Parsed Parquet footers shared by splits of one Hive connector. Each
-/// cache entry describes one file. Keep the vector returned by cuDF so a
-/// reader can inspect a cached footer without copying its nested metadata.
+/// Each entry shares the parsed FileMetaData returned by read_parquet_footers
+/// for one file. Splits of a Hive connector can inspect the same immutable
+/// schema and row groups without parsing the footer again.
 class ParquetFooterCache {
  public:
   using Metadata = std::vector<cudf::io::parquet::FileMetaData>;

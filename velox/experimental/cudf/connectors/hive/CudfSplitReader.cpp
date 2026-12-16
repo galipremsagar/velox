@@ -46,6 +46,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <cuda_runtime.h>
@@ -855,7 +856,8 @@ CudfSplitReader::fileMetaDatas() {
     }
   }
 
-  // Wrap the existing datasource without transferring ownership.
+  // Only a miss or a bypass reaches the parser. Cache its FileMetaData
+  // output so later splits can inspect the schema and row groups directly.
   std::vector<std::unique_ptr<cudf::io::datasource>> sources;
   sources.push_back(cudf::io::datasource::create(dataSource_.get()));
   try {
@@ -884,15 +886,14 @@ CudfSplitReader::fileMetaDatas() {
 }
 
 void CudfSplitReader::createCudfReader() {
-  // cuDF mutates its metadata. Copy the shared footer only for splits
-  // that need a reader.
-  if (cachedMetadata_) {
-    fileMetaDatas_ = *cachedMetadata_;
-    cachedMetadata_.reset();
-  }
+  const auto& metadatas = fileMetaDatas();
+  VELOX_CHECK_EQ(
+      metadatas.size(),
+      1,
+      "cuDF parquet reader supports a single parquet metadata per split");
 
   // Check if we are reading all columns in order
-  const auto& schema = fileMetaDatas_.front().schema;
+  const auto& schema = metadatas.front().schema;
   readAllFileColumns_ = std::ranges::equal(
       schema.front().children_idx, readColumnNames_, {}, [&](auto childIdx) {
         const auto& name = schema[childIdx].name;
@@ -904,13 +905,6 @@ void CudfSplitReader::createCudfReader() {
   // Setup reader options
   setupReaderOptions();
 
-  // A reader spanning multiple sources also needs the byte range source index
-  // map to fetch column chunks from the matching data source.
-  VELOX_CHECK_EQ(
-      fileMetaDatas_.size(),
-      1,
-      "cuDF parquet reader supports a single parquet metadata per split");
-
   const auto* sessionProperties = connectorQueryCtx_->sessionProperties();
   chunkReadLimit_ =
       cudfHiveConfig_->maxChunkReadLimitSession(sessionProperties);
@@ -918,9 +912,18 @@ void CudfSplitReader::createCudfReader() {
   serializeIoRequests_ =
       cudfHiveConfig_->serializeIoRequestsSession(sessionProperties);
 
-  // Create a hybrid scan reader over all sources of the split
-  splitReader_ = std::make_unique<CudfParquetReader>(
-      std::move(fileMetaDatas_), readerOptions_);
+  if (cachedMetadata_) {
+    // The pinned hybrid_scan_multifile accepts pre-parsed footers via a
+    // const span. It makes a private copy for mutable page-index setup.
+    // Its hybrid_scan_metadata overload requires a newer cuDF.
+    splitReader_ = std::make_unique<CudfParquetReader>(
+        cudf::host_span<const cudf::io::parquet::FileMetaData>{metadatas},
+        readerOptions_);
+    cachedMetadata_.reset();
+  } else {
+    splitReader_ = std::make_unique<CudfParquetReader>(
+        std::move(fileMetaDatas_), readerOptions_);
+  }
 
   setupPageIndexes();
 

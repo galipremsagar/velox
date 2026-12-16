@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -109,6 +110,72 @@ TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
   EXPECT_EQ(reader.splitFilter(), &splitFilter);
   EXPECT_TRUE(reader.hasSplitFilter());
   EXPECT_EQ(runtimeStats.processedSplits, 1);
+}
+
+TEST_F(CudfSplitReaderTest, reusesParsedFooterAcrossProjections) {
+  auto file = common::testutil::TempFilePath::create();
+  auto input = makeRowVector(
+      {"a", "b"},
+      {makeFlatVector<int64_t>({1, 2, 3}), makeFlatVector<double>({4, 5, 6})});
+  writeToFile(file->getPath(), input);
+
+  auto properties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto ctx = makeConnectorQueryCtx(properties.get());
+  FileHandleFactory handles(
+      std::make_unique<FileHandleCache>(1000),
+      std::make_unique<FileHandleGenerator>());
+  auto cache = std::make_shared<ParquetFooterCache>(1 << 20);
+  const auto table = makeTableHandle("parquet_table", asRowType(input->type()));
+  const auto makeReader = [&](const RowTypePtr& output) {
+    auto split = CudfHiveConnectorSplitBuilder(file->getPath())
+                     .connectorId(table->connectorId())
+                     .fileProperties(
+                         FileProperties{
+                             .fileSize = file->fileSize(),
+                             .modificationTime = file->fileModifiedTime()})
+                     .build();
+    auto reader = std::make_unique<CudfSplitReader>(
+        std::move(split),
+        table,
+        output,
+        output->names(),
+        &handles,
+        ioExecutor_.get(),
+        ctx.get(),
+        std::make_shared<CudfHiveConfig>(properties),
+        std::make_shared<io::IoStatistics>(),
+        std::make_shared<IoStats>(),
+        nullptr);
+    reader->setFooterCache(cache);
+    return reader;
+  };
+
+  // Warm the cache without constructing a hybrid scan reader.
+  auto count = makeReader(ROW({}, {}));
+  dwio::common::RuntimeStats stats;
+  count->prepareSplit(stats);
+  const auto& footer = count->fileMetaDatas();
+  ASSERT_EQ(footer.size(), 1);
+  EXPECT_EQ(footer.front().num_rows, 3);
+  ASSERT_EQ(footer.front().row_groups.size(), 1);
+  EXPECT_EQ(footer.front().row_groups.front().columns.size(), 2);
+
+  // Each projection starts from the same parsed object. Setting up the
+  // first reader must leave the cached schema usable by the second.
+  const auto checkProjection = [&](const RowTypePtr& output,
+                                   cudf::type_id expectedType) {
+    auto reader = makeReader(output);
+    EXPECT_EQ(&reader->fileMetaDatas(), &footer);
+    reader->prepareSplit(stats);
+    auto chunk = reader->next(3);
+    ASSERT_TRUE(chunk.has_value());
+    EXPECT_EQ(chunk->numRows, 3);
+    ASSERT_EQ(chunk->table->num_columns(), 1);
+    EXPECT_EQ(chunk->table->get_column(0).type().id(), expectedType);
+  };
+  checkProjection(ROW({"b"}, {DOUBLE()}), cudf::type_id::FLOAT64);
+  checkProjection(ROW({"a"}, {BIGINT()}), cudf::type_id::INT64);
 }
 
 TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {
