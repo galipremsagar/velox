@@ -1711,6 +1711,13 @@ Note: These configurations are experimental and subject to change.
          an unsupported type or filter, still runs.
        * Query config true, catalog false: the query runs on the GPU but reads
          that catalog's tables on the CPU.
+   * - velox.cudf.gpu_batch_size_bytes
+     - integer
+     - 0
+     - Per-query target for the estimated flat size in bytes of host batches
+       buffered by ``CudfFromVelox``. The operator transfers whole input batches
+       when either this target or ``velox.cudf.gpu_batch_size_rows`` is reached.
+       A single input batch may exceed the target. Zero disables the byte target.
    * - cudf.memory_resource
      - string
      - async

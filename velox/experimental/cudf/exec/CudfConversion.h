@@ -33,6 +33,10 @@ class CudfFromVelox : public CudfOperatorBase {
  public:
   static constexpr const char* kGpuBatchSizeRows =
       "velox.cudf.gpu_batch_size_rows";
+  /// Flush after a whole input batch reaches this estimated flat size.
+  /// Zero disables the byte target and preserves row-based batching.
+  static constexpr const char* kGpuBatchSizeBytes =
+      "velox.cudf.gpu_batch_size_bytes";
 
   CudfFromVelox(
       int32_t operatorId,
@@ -61,6 +65,8 @@ class CudfFromVelox : public CudfOperatorBase {
   const std::optional<std::string> timestampTimeZone_;
   std::vector<RowVectorPtr> inputs_;
   std::size_t currentOutputSize_ = 0;
+  const int64_t targetBytes_;
+  uint64_t bufferedBytes_{0};
   bool finished_ = false;
 };
 

@@ -87,7 +87,11 @@ CudfFromVelox::CudfFromVelox(
           std::nullopt,
           std::nullopt),
       timestampTimeZone_(driverCtx->queryConfig().get<std::string>(
-          facebook::velox::core::QueryConfig::kSessionTimezone)) {
+          facebook::velox::core::QueryConfig::kSessionTimezone)),
+      targetBytes_(
+          driverCtx->queryConfig().get<int64_t>(kGpuBatchSizeBytes, 0)) {
+  VELOX_USER_CHECK_GE(
+      targetBytes_, 0, "{} must be non-negative", kGpuBatchSizeBytes);
   auto parentId = planNodeId.substr(0, planNodeId.find("-from-velox"));
   stats_.withWLock([&](auto& stats) {
     stats.setStatSplitter(
@@ -120,6 +124,9 @@ void CudfFromVelox::doAddInput(RowVectorPtr input) {
     // Accumulate inputs
     inputs_.push_back(input);
     currentOutputSize_ += input->size();
+    if (targetBytes_ > 0) {
+      bufferedBytes_ += input->estimateFlatSize();
+    }
   }
 }
 
@@ -129,9 +136,10 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
 
   finished_ = noMoreInput_ && inputs_.empty();
 
-  if (finished_ or
-      (currentOutputSize_ < targetOutputSize and not noMoreInput_) or
-      inputs_.empty()) {
+  const bool bytesReady =
+      targetBytes_ > 0 && bufferedBytes_ >= static_cast<uint64_t>(targetBytes_);
+  if (inputs_.empty() ||
+      (!noMoreInput_ && currentOutputSize_ < targetOutputSize && !bytesReady)) {
     return nullptr;
   }
 
@@ -141,7 +149,7 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
   auto const maxVectorSize = std::numeric_limits<vector_size_t>::max();
 
   for (const auto& input : inputs_) {
-    if (totalSize + input->size() <= maxVectorSize) {
+    if (input->size() <= maxVectorSize - totalSize) {
       selectedInputs.push_back(input);
       totalSize += input->size();
     } else {
@@ -155,6 +163,13 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
   // Remove processed inputs
   inputs_.erase(inputs_.begin(), inputs_.begin() + selectedInputs.size());
   currentOutputSize_ -= totalSize;
+  if (targetBytes_ > 0) {
+    // Usually empty. The vector size limit can leave whole inputs buffered.
+    bufferedBytes_ = 0;
+    for (const auto& remaining : inputs_) {
+      bufferedBytes_ += remaining->estimateFlatSize();
+    }
+  }
 
   // Early return if no input
   if (input->size() == 0) {

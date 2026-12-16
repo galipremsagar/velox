@@ -398,6 +398,39 @@ TEST_F(AdapterOperatorTest, keptOperatorGetsAppendedOperators) {
   EXPECT_EQ(projStats.operatorStats.count("CudfToVelox"), 1);
 }
 
+TEST_F(AdapterOperatorTest, fromVeloxBatchByteTarget) {
+  using cudf_velox::CudfFromVelox;
+  const auto data = makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2}));
+  const auto bytes = data->estimateFlatSize();
+  ASSERT_GT(bytes, 0);
+  const auto plan = PlanBuilder()
+                        .values({data, data, data, data, data})
+                        .project({"c0 + 1 as x"})
+                        .planNode();
+  const auto expected = makeNamedRowVector(
+      "x", makeFlatVector<int64_t>({2, 3, 2, 3, 2, 3, 2, 3, 2, 3}));
+  const auto run = [&](int64_t byteTarget, int32_t rowTarget) {
+    std::shared_ptr<exec::Task> task;
+    auto results =
+        AssertQueryBuilder(plan)
+            .config(
+                CudfFromVelox::kGpuBatchSizeBytes, std::to_string(byteTarget))
+            .config(CudfFromVelox::kGpuBatchSizeRows, std::to_string(rowTarget))
+            .copyResults(pool(), task);
+    facebook::velox::test::assertEqualVectors(expected, results);
+    return task->taskStats().operatorStats().at("CudfFromVelox").outputVectors;
+  };
+
+  EXPECT_EQ(run(0, 100), 1);
+  // Two pairs of inputs hit the byte target exactly. The last input is
+  // flushed at end of stream.
+  EXPECT_EQ(run(2 * bytes, 100), 3);
+  EXPECT_EQ(run(1, 100), 5);
+  EXPECT_EQ(run(10 * bytes, 4), 3);
+  VELOX_ASSERT_USER_THROW(
+      run(-1, 100), "gpu_batch_size_bytes must be non-negative");
+}
+
 TEST_F(AdapterOperatorTest, fromVeloxRejectsDeviceInput) {
   // Values is classified as a CPU operator, so compile() places CudfFromVelox
   // after it. A device-resident batch arriving there means the upstream
