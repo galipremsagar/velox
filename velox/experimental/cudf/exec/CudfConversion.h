@@ -34,11 +34,19 @@ class CudfFromVelox : public CudfOperatorBase {
   static constexpr const char* kGpuBatchSizeRows =
       "velox.cudf.gpu_batch_size_rows";
 
+  /// Opt in to filtering null join keys before host-to-device conversion.
+  static constexpr const char* kDropNullJoinKeys =
+      "velox.cudf.drop_null_join_keys";
+
+  static constexpr const char* kDroppedNullKeyRows =
+      "cudfFromVeloxDroppedNullKeyRows";
+
   CudfFromVelox(
       int32_t operatorId,
       RowTypePtr outputType,
       exec::DriverCtx* driverCtx,
-      std::string planNodeId);
+      std::string planNodeId,
+      std::vector<column_index_t> nullJoinKeyChannels = {});
 
   bool needsInput() const override {
     return !finished_;
@@ -58,8 +66,22 @@ class CudfFromVelox : public CudfOperatorBase {
   void doClose() override;
 
  private:
+  // Even a small copy can retain a full string buffer for each text column.
+  // Flush after this many copies regardless of the batch row target.
+  static constexpr size_t kMaxPackedBatches = 256;
+
+  struct BufferedInput {
+    RowVectorPtr rows;
+    bool packed{false};
+  };
+
+  BufferedInput filterNullKeys(RowVectorPtr input);
+
   const std::optional<std::string> timestampTimeZone_;
-  std::vector<RowVectorPtr> inputs_;
+  const std::vector<column_index_t> nullJoinKeyChannels_;
+  SelectivityVector keptRows_;
+  std::vector<BufferedInput> inputs_;
+  size_t numPackedBatches_{0};
   std::size_t currentOutputSize_ = 0;
   bool finished_ = false;
 };

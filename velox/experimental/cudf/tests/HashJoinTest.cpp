@@ -127,6 +127,189 @@ TEST_F(HashJoinTest, countStarOverRightSemiFilterJoinWithZeroColumnOutput) {
   AssertQueryBuilder(plan).assertResults(expected);
 }
 
+struct ConversionStats {
+  int64_t droppedRows{0};
+  int64_t outputRows{0};
+  int64_t outputBatches{0};
+};
+
+ConversionStats conversionStats(const TaskPtr& task) {
+  ConversionStats result;
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      if (op.operatorType == "CudfFromVelox") {
+        result.outputRows += op.outputPositions;
+        result.outputBatches += op.outputVectors;
+        const auto it = op.runtimeStats.find(
+            cudf_velox::CudfFromVelox::kDroppedNullKeyRows);
+        if (it != op.runtimeStats.end()) {
+          result.droppedRows += it->second.sum;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+TEST_F(HashJoinTest, hostNullJoinKeys) {
+  // The key has a null in its dictionary wrapper and two in its base.
+  // A second batch has only null keys. Keep the string payloads non-inline.
+  auto probe = makeNamedRowVector(
+      "pk", makeNullableFlatVector<int32_t>({1, 2, 3, 4, std::nullopt}));
+  const auto strings = [&](vector_size_t size) {
+    return makeFlatVector<std::string>(
+        size, [](auto i) { return fmt::format("long string payload {}", i); });
+  };
+  std::vector<RowVectorPtr> build = {
+      makeRowVector(
+          {"bk", "bs"},
+          {BaseVector::wrapInDictionary(
+               makeNulls(8, [](auto row) { return row == 1; }),
+               makeIndices(8, [](auto row) { return row % 4; }),
+               8,
+               makeNullableFlatVector<int32_t>({1, 2, std::nullopt, 4})),
+           strings(8)}),
+      makeRowVector(
+          {"bk", "bs"}, {makeNullConstant(TypeKind::INTEGER, 4), strings(4)})};
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", build);
+
+  struct JoinCase {
+    core::JoinType type;
+    std::string sql;
+    int32_t droppedRows;
+  };
+  for (const auto& [type, sql, dropped] : std::vector<JoinCase>{
+           {core::JoinType::kInner, "INNER", 8},
+           {core::JoinType::kLeft, "LEFT", 7},
+           {core::JoinType::kRight, "RIGHT", 0},
+           {core::JoinType::kFull, "FULL", 0}}) {
+    SCOPED_TRACE(sql);
+    PlanBuilder builder;
+    auto buildPlan = builder.newPlan()
+                         .values(build)
+                         .project({"bs", "bk AS k"})
+                         .localPartition({"k"})
+                         .planNode();
+    auto plan = builder.values({probe})
+                    .hashJoin({"pk"}, {"k"}, buildPlan, "", {"pk", "bs"}, type)
+                    .planNode();
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      AssertQueryBuilder query(plan, duckDbQueryRunner_);
+      if (enabled) {
+        query.config(cudf_velox::CudfFromVelox::kDropNullJoinKeys, "true");
+      }
+      const auto task = query.maxDrivers(3).assertResults(
+          fmt::format("SELECT pk, bs FROM t {} JOIN u ON pk = bk", sql));
+      const auto stats = conversionStats(task);
+      EXPECT_EQ(stats.droppedRows, enabled ? dropped : 0);
+      EXPECT_EQ(stats.outputRows, 17 - stats.droppedRows);
+    }
+  }
+}
+
+TEST_F(HashJoinTest, hostNullJoinKeysMultipleColumns) {
+  auto probe = makeRowVector(
+      {"p", "q"},
+      {makeFlatVector<int32_t>({1, 2}), makeFlatVector<int32_t>({1, 2})});
+  auto build = makeRowVector(
+      {"b", "c"},
+      {makeNullableFlatVector<int32_t>({1, 2, std::nullopt, std::nullopt}),
+       makeNullableFlatVector<int32_t>({1, std::nullopt, 2, std::nullopt})});
+  PlanBuilder builder;
+  const auto plan = builder.values({probe})
+                        .hashJoin(
+                            {"p", "q"},
+                            {"b", "c"},
+                            builder.newPlan().values({build}).planNode(),
+                            "",
+                            {"p"})
+                        .planNode();
+  const auto task =
+      AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfFromVelox::kDropNullJoinKeys, "true")
+          .assertResults({Variant(1)});
+  const auto stats = conversionStats(task);
+  EXPECT_EQ(stats.droppedRows, 3);
+  EXPECT_EQ(stats.outputRows, 3);
+}
+
+TEST_F(HashJoinTest, hostNullJoinKeyBarriers) {
+  auto probe = makeNamedRowVector("p", makeFlatVector<int32_t>({1, 2}));
+  auto build = makeNamedRowVector(
+      "k", makeNullableFlatVector<int32_t>({1, std::nullopt}));
+  const auto run = [&](const core::PlanNodePtr& plan, bool empty) {
+    AssertQueryBuilder query(plan);
+    query.config(cudf_velox::CudfFromVelox::kDropNullJoinKeys, "true");
+    auto task =
+        empty ? query.assertEmptyResults() : query.assertResults({Variant(1)});
+    EXPECT_EQ(conversionStats(task).droppedRows, 0);
+  };
+  PlanBuilder builder;
+  // NOT IN must see the null build key.
+  run(builder.values({probe})
+          .hashJoin(
+              {"p"},
+              {"k"},
+              builder.newPlan().values({build}).planNode(),
+              "",
+              {"p"},
+              core::JoinType::kAnti,
+              true)
+          .planNode(),
+      true);
+  // Do not bypass evaluation of a filter or a computed projection.
+  for (bool filter : {true, false}) {
+    PlanBuilder join;
+    auto input = join.newPlan();
+    input.values({build});
+    if (filter) {
+      input.filter("k > 0");
+    } else {
+      input.project({"k", "k + 1 AS v"});
+    }
+    run(join.values({probe})
+            .hashJoin({"p"}, {"k"}, input.planNode(), "", {"p"})
+            .planNode(),
+        false);
+  }
+}
+
+TEST_F(HashJoinTest, hostNullJoinKeysBoundSparseCopies) {
+  auto probe = makeNamedRowVector("p", makeFlatVector<int32_t>({1}));
+  auto batch = makeRowVector(
+      {"k", "v"},
+      {makeNullableFlatVector<int32_t>(
+           {1, std::nullopt, std::nullopt, std::nullopt}),
+       makeFlatVector<std::string>(4, [](auto i) {
+         return fmt::format("long string payload {}", i);
+       })});
+  // Enough sparse inputs to trigger a flush before the row target is met.
+  std::vector<RowVectorPtr> build(257, batch);
+  PlanBuilder builder;
+  auto plan = builder.values({probe})
+                  .hashJoin(
+                      {"p"},
+                      {"k"},
+                      builder.newPlan().values(build).planNode(),
+                      "",
+                      {"v"})
+                  .planNode();
+  const auto task =
+      AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfFromVelox::kDropNullJoinKeys, "true")
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1000000")
+          .assertResults(
+              makeRowVector({makeFlatVector<std::string>(257, [](auto) {
+                return std::string("long string payload 0");
+              })}));
+  const auto stats = conversionStats(task);
+  EXPECT_EQ(stats.droppedRows, 3 * 257);
+  EXPECT_EQ(stats.outputRows, 258);
+  EXPECT_EQ(stats.outputBatches, 3); // Two build batches and one probe batch.
+}
+
 TEST_F(HashJoinTest, countStarOverAstFilteredJoinWithZeroColumnOutput) {
   auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2, 2, 3}));
   auto build = makeNamedRowVector("u_k", makeFlatVector<int32_t>({2, 2, 3, 4}));

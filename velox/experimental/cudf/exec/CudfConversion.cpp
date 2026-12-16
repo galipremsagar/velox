@@ -26,7 +26,9 @@
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/Operator.h"
+#include "velox/exec/OperatorUtils.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/DecodedVector.h"
 
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -75,7 +77,8 @@ CudfFromVelox::CudfFromVelox(
     int32_t operatorId,
     RowTypePtr outputType,
     exec::DriverCtx* driverCtx,
-    std::string planNodeId)
+    std::string planNodeId,
+    std::vector<column_index_t> nullJoinKeyChannels)
     : CudfOperatorBase(
           operatorId,
           driverCtx,
@@ -87,7 +90,8 @@ CudfFromVelox::CudfFromVelox(
           std::nullopt,
           std::nullopt),
       timestampTimeZone_(driverCtx->queryConfig().get<std::string>(
-          facebook::velox::core::QueryConfig::kSessionTimezone)) {
+          facebook::velox::core::QueryConfig::kSessionTimezone)),
+      nullJoinKeyChannels_(std::move(nullJoinKeyChannels)) {
   auto parentId = planNodeId.substr(0, planNodeId.find("-from-velox"));
   stats_.withWLock([&](auto& stats) {
     stats.setStatSplitter(
@@ -97,6 +101,51 @@ CudfFromVelox::CudfFromVelox(
           return std::vector<exec::OperatorStats>{std::move(result)};
         });
   });
+}
+
+CudfFromVelox::BufferedInput CudfFromVelox::filterNullKeys(RowVectorPtr input) {
+  if (nullJoinKeyChannels_.empty() || input->mayHaveNulls()) {
+    return {std::move(input)};
+  }
+
+  const auto size = input->size();
+  bool hasNulls = false;
+  for (const auto channel : nullJoinKeyChannels_) {
+    const auto* key = input->childAt(channel)->loadedVector();
+    if (!key->mayHaveNulls()) {
+      continue;
+    }
+    // A dictionary can have nulls in the wrapper, the base, or both.
+    DecodedVector decoded(*key);
+    if (const auto* nulls = decoded.nulls()) {
+      if (!hasNulls) {
+        keptRows_.resizeFill(size);
+        hasNulls = true;
+      }
+      keptRows_.deselectNulls(nulls, 0, size);
+    }
+  }
+  if (!hasNulls || keptRows_.isAllSelected()) {
+    return {std::move(input)};
+  }
+
+  const auto numKept = keptRows_.countSelected();
+  stats_.wlock()->addRuntimeStat(
+      kDroppedNullKeyRows, RuntimeCounter(size - numKept));
+  if (numKept == 0) {
+    return {};
+  }
+
+  auto indices = allocateIndices(numKept, pool());
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  keptRows_.applyToSelected([&](auto row) { *rawIndices++ = row; });
+  auto kept = exec::wrap(numKept, std::move(indices), input);
+  if (numKept >= size - numKept) {
+    // Let the normal batch merge or Arrow export flatten the dictionary.
+    return {std::move(kept)};
+  }
+  // Avoid retaining many large input batches when few rows survive.
+  return {BaseVector::copy<RowVector>(*kept, pool()), true};
 }
 
 void CudfFromVelox::doAddInput(RowVectorPtr input) {
@@ -117,9 +166,12 @@ void CudfFromVelox::doAddInput(RowVectorPtr input) {
     }
     input->loadedVector();
 
-    // Accumulate inputs
-    inputs_.push_back(input);
-    currentOutputSize_ += input->size();
+    auto batch = filterNullKeys(std::move(input));
+    if (batch.rows) {
+      currentOutputSize_ += batch.rows->size();
+      numPackedBatches_ += batch.packed;
+      inputs_.push_back(std::move(batch));
+    }
   }
 }
 
@@ -130,7 +182,8 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
   finished_ = noMoreInput_ && inputs_.empty();
 
   if (finished_ or
-      (currentOutputSize_ < targetOutputSize and not noMoreInput_) or
+      (currentOutputSize_ < targetOutputSize and
+       numPackedBatches_ < kMaxPackedBatches and not noMoreInput_) or
       inputs_.empty()) {
     return nullptr;
   }
@@ -140,17 +193,17 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
   vector_size_t totalSize = 0;
   auto const maxVectorSize = std::numeric_limits<vector_size_t>::max();
 
-  for (const auto& input : inputs_) {
-    if (totalSize + input->size() <= maxVectorSize) {
-      selectedInputs.push_back(input);
-      totalSize += input->size();
-    } else {
+  for (const auto& batch : inputs_) {
+    if (batch.rows->size() > maxVectorSize - totalSize) {
       break;
     }
+    selectedInputs.push_back(batch.rows);
+    totalSize += batch.rows->size();
+    numPackedBatches_ -= batch.packed;
   }
 
   // Combine selected RowVectors into a single RowVector
-  auto input = mergeRowVectors(selectedInputs, inputs_[0]->pool());
+  auto input = mergeRowVectors(selectedInputs, selectedInputs.front()->pool());
 
   // Remove processed inputs
   inputs_.erase(inputs_.begin(), inputs_.begin() + selectedInputs.size());

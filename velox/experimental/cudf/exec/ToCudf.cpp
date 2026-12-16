@@ -42,6 +42,8 @@
 
 #include <cuda.h>
 
+#include <numeric>
+
 static const std::string kCudfAdapterName = "cuDF";
 
 namespace facebook::velox::cudf_velox {
@@ -51,6 +53,99 @@ namespace {
 template <class... Deriveds, class Base>
 bool isAnyOf(const Base* p) {
   return ((dynamic_cast<const Deriveds*>(p) != nullptr) || ...);
+}
+
+// Task requires plan node IDs to be unique, so there is at most one path
+// from the producer to the root. Collect its consumers in execution order.
+struct Consumer {
+  const core::PlanNode* node;
+  size_t sourceIndex;
+};
+
+bool findConsumers(
+    const core::PlanNode& node,
+    const core::PlanNodeId& producerId,
+    std::vector<Consumer>& path) {
+  if (node.id() == producerId) {
+    return true;
+  }
+  for (size_t i = 0; i < node.sources().size(); ++i) {
+    if (findConsumers(*node.sources()[i], producerId, path)) {
+      path.push_back({&node, i});
+      return true;
+    }
+  }
+  return false;
+}
+
+bool canDropNullKeys(const core::HashJoinNode& join, bool build) {
+  if (join.isNullAware() || join.isNullAsValue()) {
+    return false;
+  }
+  if (join.isInnerJoin() || join.isLeftSemiFilterJoin()) {
+    return true;
+  }
+  return build &&
+      (join.isLeftJoin() || join.isLeftSemiProjectJoin() ||
+       join.isRightSemiFilterJoin() || join.isAntiJoin());
+}
+
+// Return columns of the host input for which a null means the row can
+// neither match nor be emitted. Never skip evaluation of a filter, computed
+// projection or other operator that could depend on the discarded rows.
+std::vector<column_index_t> nullJoinKeyChannels(
+    const exec::DriverCtx& ctx,
+    const core::PlanNode& producer,
+    const core::PlanNode& consumer) {
+  if (!ctx.queryConfig().get<bool>(CudfFromVelox::kDropNullJoinKeys, false)) {
+    return {};
+  }
+
+  std::vector<Consumer> path;
+  findConsumers(*ctx.task->planFragment().planNode, producer.id(), path);
+  if (path.empty() || path.front().node->id() != consumer.id()) {
+    return {};
+  }
+
+  // For each output column on the path, track its host input channel.
+  std::vector<column_index_t> channels(producer.outputType()->size());
+  std::iota(channels.begin(), channels.end(), 0);
+  for (const auto& [node, sourceIndex] : path) {
+    const auto& inputType = node->sources()[sourceIndex]->outputType();
+    if (const auto* join = node->as<core::HashJoinNode>()) {
+      const bool build = sourceIndex == 1;
+      if (!canDropNullKeys(*join, build)) {
+        return {};
+      }
+      const auto& keys = build ? join->rightKeys() : join->leftKeys();
+      std::vector<column_index_t> result;
+      for (const auto& key : keys) {
+        if (!key->isInputColumn()) {
+          return {};
+        }
+        const auto channel = channels.at(inputType->getChildIdx(key->name()));
+        if (std::find(result.begin(), result.end(), channel) == result.end()) {
+          result.push_back(channel);
+        }
+      }
+      return result;
+    }
+    if (const auto* project = node->as<core::ProjectNode>()) {
+      std::vector<column_index_t> projected;
+      for (const auto& expr : project->projections()) {
+        const auto* field =
+            dynamic_cast<const core::FieldAccessTypedExpr*>(expr.get());
+        if (!field || !field->isInputColumn()) {
+          return {};
+        }
+        projected.push_back(channels.at(inputType->getChildIdx(field->name())));
+      }
+      channels = std::move(projected);
+    } else if (!node->is<core::LocalPartitionNode>()) {
+      return {};
+    }
+  }
+  return {};
 }
 
 } // namespace
@@ -211,7 +306,8 @@ bool CompileState::compile(bool allowCpuFallback) {
                 id,
                 prevPlanNode->outputType(),
                 ctx,
-                planNode->id() + "-from-velox"));
+                planNode->id() + "-from-velox",
+                nullJoinKeyChannels(*ctx, *prevPlanNode, *planNode)));
       } else {
         skipGpuReplacement = true;
         inputTypesSkippedGpu = true;
