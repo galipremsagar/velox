@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfDefaultStreamOverload.h"
+#include "velox/experimental/cudf/exec/DeviceAllocationCache.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 
 #include <cudf/detail/utilities/stream_pool.hpp>
@@ -22,6 +23,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/prefetch.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/mr/arena_memory_resource.hpp>
 #include <rmm/mr/cuda_async_managed_memory_resource.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
@@ -29,15 +31,213 @@
 #include <rmm/mr/managed_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/mr/prefetch_resource_adaptor.hpp>
+#include <rmm/process_is_exiting.hpp>
 
 #include <cuda_runtime.h>
 
 #include <common/base/Exceptions.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <string_view>
+#include <thread>
+#include <unordered_set>
 
 namespace facebook::velox::cudf_velox {
+
+namespace {
+
+std::atomic<int> activeCaches{0};
+
+// Copies held by the statistics adaptor and by cuDF share a cache. A
+// cached block is reusable only on the stream that released it.
+class CachingDeviceResource {
+ public:
+  CachingDeviceResource(
+      cuda::mr::any_resource<cuda::mr::device_accessible> upstream,
+      const DeviceAllocationCache::Options& options);
+
+  [[nodiscard]] void* allocate_sync(std::size_t bytes, std::size_t alignment);
+  void
+  deallocate_sync(void* ptr, std::size_t bytes, std::size_t alignment) noexcept;
+  [[nodiscard]] void*
+  allocate(cuda::stream_ref stream, std::size_t bytes, std::size_t alignment);
+  void deallocate(
+      cuda::stream_ref stream,
+      void* ptr,
+      std::size_t bytes,
+      std::size_t alignment) noexcept;
+
+  [[nodiscard]] bool operator==(
+      const CachingDeviceResource& other) const noexcept {
+    return state_ == other.state_;
+  }
+  [[nodiscard]] bool operator!=(
+      const CachingDeviceResource& other) const noexcept {
+    return !(*this == other);
+  }
+
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+};
+
+/// Marks CachingDeviceResource as a resource of device-accessible memory.
+inline void get_property(
+    const CachingDeviceResource&,
+    cuda::mr::device_accessible) noexcept {}
+
+struct CachingDeviceResource::State final
+    : public DeviceAllocationCache::Upstream {
+  State(
+      cuda::mr::any_resource<cuda::mr::device_accessible> base,
+      const DeviceAllocationCache::Options& options)
+      : device(rmm::get_current_cuda_device()),
+        upstream(std::move(base)),
+        cache(this, options, device.value()) {
+    trimmer = std::jthread([this](std::stop_token stop) {
+      if (cudaSetDevice(device.value()) != cudaSuccess) {
+        return;
+      }
+      std::mutex mutex;
+      std::unique_lock lock(mutex);
+      std::condition_variable_any cv;
+      while (!stop.stop_requested()) {
+        cv.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+        if (!stop.stop_requested()) {
+          cache.trimIdle(DeviceAllocationCache::nowNs());
+        }
+      }
+    });
+    ++activeCaches;
+  }
+
+  ~State() override {
+    --activeCaches;
+  }
+
+  void* allocate(
+      DeviceAllocationCache::StreamHandle stream,
+      std::size_t bytes,
+      std::size_t alignment) override {
+    return upstream.allocate(streamOf(stream), bytes, alignment);
+  }
+
+  void deallocate(
+      DeviceAllocationCache::StreamHandle stream,
+      void* ptr,
+      std::size_t bytes,
+      std::size_t alignment) noexcept override {
+    upstream.deallocate(streamOf(stream), ptr, bytes, alignment);
+  }
+
+  void releaseCached(
+      DeviceAllocationCache::StreamHandle stream,
+      void* ptr,
+      std::size_t bytes,
+      std::size_t alignment) noexcept override {
+    if (!rmm::process_is_exiting()) {
+      // Global flushes and the final owning copy can run on any thread.
+      const rmm::cuda_set_device_raii guard(device);
+      deallocate(stream, ptr, bytes, alignment);
+    }
+  }
+
+  void* allocateSync(std::size_t bytes, std::size_t alignment) override {
+    return upstream.allocate_sync(bytes, alignment);
+  }
+
+  void deallocateSync(
+      void* ptr,
+      std::size_t bytes,
+      std::size_t alignment) noexcept override {
+    upstream.deallocate_sync(ptr, bytes, alignment);
+  }
+
+  static cuda::stream_ref streamOf(
+      DeviceAllocationCache::StreamHandle stream) noexcept {
+    return cuda::stream_ref{static_cast<cudaStream_t>(stream)};
+  }
+
+  const rmm::cuda_device_id device;
+  cuda::mr::any_resource<cuda::mr::device_accessible> upstream;
+  // Declared after 'upstream' so that it is destroyed first: its destructor
+  // returns the cached blocks while the upstream is still there.
+  DeviceAllocationCache cache;
+  // Stop and join before the cache and its upstream are destroyed.
+  std::jthread trimmer;
+};
+
+CachingDeviceResource::CachingDeviceResource(
+    cuda::mr::any_resource<cuda::mr::device_accessible> upstream,
+    const DeviceAllocationCache::Options& options)
+    : state_(std::make_shared<State>(std::move(upstream), options)) {}
+
+void* CachingDeviceResource::allocate_sync(
+    std::size_t bytes,
+    std::size_t alignment) {
+  return state_->cache.allocateSync(bytes, alignment);
+}
+
+void CachingDeviceResource::deallocate_sync(
+    void* ptr,
+    std::size_t bytes,
+    std::size_t alignment) noexcept {
+  state_->cache.deallocateSync(ptr, bytes, alignment);
+}
+
+void* CachingDeviceResource::allocate(
+    cuda::stream_ref stream,
+    std::size_t bytes,
+    std::size_t alignment) {
+  return state_->cache.allocate(stream.get(), bytes, alignment);
+}
+
+void CachingDeviceResource::deallocate(
+    cuda::stream_ref stream,
+    void* ptr,
+    std::size_t bytes,
+    std::size_t alignment) noexcept {
+  state_->cache.deallocate(stream.get(), ptr, bytes, alignment);
+}
+
+// cuDF guarantees that pool streams outlive their owning thread. Register
+// the streams actually handed out, without forcing a lazy pool to grow or
+// assuming a particular LIBCUDF_STREAM_POOL_SIZE.
+class CacheableStreamPool final : public cudf::detail::cuda_stream_pool {
+ public:
+  cuda::stream_ref get_stream() override {
+    auto stream = cudf::detail::current_cuda_stream_pool().get_stream();
+    remember(stream);
+    return stream;
+  }
+
+  std::vector<cuda::stream_ref> get_streams(std::size_t count) override {
+    auto streams = cudf::detail::current_cuda_stream_pool().get_streams(count);
+    for (const auto stream : streams) {
+      remember(stream);
+    }
+    return streams;
+  }
+
+ private:
+  void remember(cuda::stream_ref stream) {
+    if (stream.get() != cudaStreamPerThread &&
+        stream.get() != cudaStreamLegacy && stream.get() != nullptr &&
+        !registered_.contains(stream.get())) {
+      DeviceAllocationCache::addCacheableStream(stream.get());
+      registered_.insert(stream.get());
+    }
+  }
+
+  std::unordered_set<cudaStream_t> registered_;
+};
+
+} // namespace
 
 cuda::mr::any_resource<cuda::mr::device_accessible> createMemoryResource(
     std::string_view mode,
@@ -50,6 +250,15 @@ cuda::mr::any_resource<cuda::mr::device_accessible> createMemoryResource(
         rmm::percent_of_free_device_memory(percent));
   } else if (mode == "async") {
     return rmm::mr::cuda_async_memory_resource{};
+  } else if (mode == "cached_async") {
+    DeviceAllocationCache::Options options;
+    size_t freeBytes = 0;
+    size_t totalBytes = 0;
+    VELOX_CHECK_EQ(
+        static_cast<int>(cudaMemGetInfo(&freeBytes, &totalBytes)), 0);
+    options.totalBytes = std::min<int64_t>(options.totalBytes, totalBytes / 8);
+    return CachingDeviceResource(
+        rmm::mr::cuda_async_memory_resource{}, options);
   } else if (mode == "arena") {
     return rmm::mr::arena_memory_resource(
         rmm::mr::cuda_memory_resource{},
@@ -79,13 +288,17 @@ cuda::mr::any_resource<cuda::mr::device_accessible> createMemoryResource(
   }
   VELOX_FAIL(
       "Unknown memory resource mode: " + std::string(mode) +
-      "\nExpecting: cuda, pool, async, arena, managed, prefetch_managed, " +
+      "\nExpecting: cuda, pool, async, cached_async, arena, managed, prefetch_managed, " +
       "managed_pool, prefetch_managed_pool, managed_async, prefetch_managed_async");
 }
 
 cudf::detail::cuda_stream_pool& cudfGlobalStreamPool() {
-  return cudf::detail::current_cuda_stream_pool();
-};
+  if (activeCaches.load(std::memory_order_relaxed) == 0) {
+    return cudf::detail::current_cuda_stream_pool();
+  }
+  static thread_local CacheableStreamPool pool;
+  return pool;
+}
 
 namespace {
 

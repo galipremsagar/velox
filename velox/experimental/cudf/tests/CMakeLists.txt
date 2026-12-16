@@ -192,6 +192,12 @@ velox_add_cudf_test(
 )
 
 velox_add_cudf_test(
+  NAME velox_cudf_device_allocation_cache_test
+  SOURCES DeviceAllocationCacheTest.cpp
+  LIBS velox_cudf_exec
+)
+
+velox_add_cudf_test(
   NAME velox_cudf_gpu_resources_test
   SOURCES Main.cpp GpuResourcesTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS}

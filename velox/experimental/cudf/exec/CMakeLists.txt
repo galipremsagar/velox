@@ -45,6 +45,7 @@ add_library(
   DecimalAggregationDevice.cu
   DecimalAggregationHostOps.cpp
   DecimalAggregationState.cpp
+  DeviceAllocationCache.cpp
   GpuCapabilities.cpp
   GpuResources.cpp
   OperatorAdapters.cpp

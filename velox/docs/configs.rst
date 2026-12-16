@@ -1714,7 +1714,12 @@ Note: These configurations are experimental and subject to change.
    * - cudf.memory_resource
      - string
      - async
-     - The memory resource to use for cuDF. Possible values are (cuda, pool, async, arena, managed, managed_pool, prefetch_managed, prefetch_managed_pool).
+     - The memory resource to use for cuDF. Possible values are (cuda, pool, async, cached_async, arena, managed, managed_pool, prefetch_managed, prefetch_managed_pool).
+       The opt-in ``cached_async`` resource reuses blocks of up to 4 MiB on the
+       same cuDF pool stream. It retains at most 64 MiB per stream and the
+       smaller of 8 GiB or one eighth of device memory per resource. Idle
+       streams release their cached blocks after about 10 seconds. Allocations
+       round up to a size class. Live byte statistics exclude cached blocks.
        The prefetch options enable automatic prefetching for better GPU memory performance: prefetch_managed uses CUDA unified memory with prefetching,
        prefetch_managed_pool uses a pooled version of CUDA unified memory with prefetching.
    * - cudf.memory_percent

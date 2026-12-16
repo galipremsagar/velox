@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfJoinMatchTracker.h"
 #include "velox/experimental/cudf/exec/CudfJoinReadTracker.h"
+#include "velox/experimental/cudf/exec/DeviceAllocationCache.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 
@@ -24,11 +25,15 @@
 
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
 
+#include <folly/ScopeGuard.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -192,6 +197,183 @@ TEST_F(GpuResourcesTest, allocatedBytesTracksLiveAllocations) {
   ASSERT_TRUE(cudfIsRegistered());
 
   assertTracksAllocations({cudf::get_current_device_resource_ref()});
+}
+
+TEST_F(GpuResourcesTest, cachedAsyncKeepsBlocksOnTheFreeingStream) {
+  CudfConfig::getInstance().memoryResource = "cached_async";
+  registerCudf();
+  auto mr = cudf::get_current_device_resource_ref();
+  auto streams = cudfGlobalStreamPool().get_streams(2);
+  if (streams[0] == streams[1]) {
+    GTEST_SKIP() << "Requires two distinct CUDA streams";
+  }
+  constexpr size_t kBytes = 1 << 20;
+  const auto baseline = cudfAllocatedBytes();
+  const auto hits = DeviceAllocationCache::processCounters().hits;
+  void* first;
+  {
+    rmm::device_buffer buffer(kBytes, streams[0], mr);
+    first = buffer.data();
+    ASSERT_EQ(
+        cudaMemsetAsync(first, 17, kBytes, streams[0].get()), cudaSuccess);
+    EXPECT_EQ(cudfAllocatedBytes(), baseline + kBytes);
+  }
+  EXPECT_EQ(cudfAllocatedBytes(), baseline);
+  {
+    rmm::device_buffer other(kBytes, streams[1], mr);
+    EXPECT_NE(other.data(), first);
+    rmm::device_buffer reused(kBytes, streams[0], mr);
+    EXPECT_EQ(reused.data(), first);
+    EXPECT_EQ(DeviceAllocationCache::processCounters().hits, hits + 1);
+    ASSERT_EQ(
+        cudaMemsetAsync(reused.data(), 42, kBytes, streams[0].get()),
+        cudaSuccess);
+    streams[0].sync();
+    std::vector<uint8_t> host(kBytes);
+    ASSERT_EQ(
+        cudaMemcpy(host.data(), first, kBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_TRUE(
+        std::ranges::all_of(host, [](uint8_t value) { return value == 42; }));
+  }
+  EXPECT_EQ(cudfAllocatedBytes(), baseline);
+  EXPECT_GE(DeviceAllocationCache::processCachedBytes(), 2 * kBytes);
+  DeviceAllocationCache::flushAll();
+  EXPECT_EQ(DeviceAllocationCache::processCachedBytes(), 0);
+}
+
+TEST_F(GpuResourcesTest, unregisterReleasesCachedBlocks) {
+  CudfConfig::getInstance().memoryResource = "cached_async";
+  registerCudf();
+  {
+    auto stream = cudfGlobalStreamPool().get_stream();
+    if (stream.get() == nullptr || stream.get() == cudaStreamLegacy ||
+        stream.get() == cudaStreamPerThread) {
+      GTEST_SKIP() << "The debug stream pool has no cacheable streams";
+    }
+    rmm::device_buffer buffer(1024, stream, get_output_mr());
+  }
+  EXPECT_GE(DeviceAllocationCache::processCachedBytes(), 1024);
+  unregisterCudf();
+  EXPECT_EQ(DeviceAllocationCache::processCachedBytes(), 0);
+  EXPECT_EQ(DeviceAllocationCache::processCounters().numStreams, 0);
+}
+
+TEST_F(GpuResourcesTest, cachedAsyncRegistrationCanRetry) {
+  auto marker = createMemoryResource("cuda", 0);
+  auto original = cudf::set_current_device_resource(marker);
+  SCOPE_EXIT {
+    cudf::set_current_device_resource(std::move(original));
+  };
+  auto& config = CudfConfig::getInstance();
+  config.memoryResource = "cached_async";
+  config.outputMemoryResource = "invalid";
+  const auto adapters = exec::DriverFactory::adapters.size();
+  EXPECT_THROW(registerCudf(), VeloxException);
+  EXPECT_FALSE(cudfIsRegistered());
+  EXPECT_EQ(cudfAllocatedBytes(), -1);
+  EXPECT_EQ(exec::DriverFactory::adapters.size(), adapters);
+  EXPECT_TRUE(cudf::get_current_device_resource_ref() == marker);
+
+  config.outputMemoryResource.clear();
+  registerCudf();
+  registerCudf();
+  EXPECT_EQ(exec::DriverFactory::adapters.size(), adapters + 1);
+  unregisterCudf();
+  EXPECT_EQ(exec::DriverFactory::adapters.size(), adapters);
+  EXPECT_TRUE(cudf::get_current_device_resource_ref() == marker);
+}
+
+TEST_F(GpuResourcesTest, unregisterCachedAsyncFromAnotherDevice) {
+  if (rmm::get_num_cuda_devices() < 2) {
+    GTEST_SKIP() << "Requires two GPUs";
+  }
+  const auto device = rmm::get_current_cuda_device();
+  const rmm::cuda_device_id other{device.value() == 0 ? 1 : 0};
+  auto marker = createMemoryResource("cuda", 0);
+  auto original = cudf::set_current_device_resource(marker);
+  SCOPE_EXIT {
+    cudf::set_current_device_resource(std::move(original));
+  };
+
+  for (const bool separateOutput : {false, true}) {
+    SCOPED_TRACE(separateOutput);
+    auto& config = CudfConfig::getInstance();
+    config.memoryResource = separateOutput ? "async" : "cached_async";
+    config.outputMemoryResource = separateOutput ? "cached_async" : "";
+    registerCudf();
+    {
+      auto stream = cudfGlobalStreamPool().get_stream();
+      rmm::device_buffer buffer(1024, stream, get_output_mr());
+    }
+    {
+      const rmm::cuda_set_device_raii guard(other);
+      unregisterCudf();
+      EXPECT_EQ(rmm::get_current_cuda_device(), other);
+      EXPECT_EQ(DeviceAllocationCache::processCachedBytes(), 0);
+      EXPECT_EQ(DeviceAllocationCache::processCounters().numStreams, 0);
+    }
+    EXPECT_TRUE(cudf::get_current_device_resource_ref() == marker);
+  }
+}
+
+TEST_F(GpuResourcesTest, cachedAsyncFlushAcrossDevices) {
+  if (rmm::get_num_cuda_devices() < 2) {
+    GTEST_SKIP() << "Requires two GPUs";
+  }
+  const auto device = rmm::get_current_cuda_device();
+  const rmm::cuda_device_id other{device.value() == 0 ? 1 : 0};
+  auto first = createMemoryResource("cached_async", 0);
+  {
+    auto stream = cudfGlobalStreamPool().get_stream();
+    if (stream.get() == nullptr || stream.get() == cudaStreamLegacy ||
+        stream.get() == cudaStreamPerThread) {
+      GTEST_SKIP() << "The debug stream pool has no cacheable streams";
+    }
+    rmm::device_buffer buffer(1'024, stream, first);
+  }
+  {
+    const rmm::cuda_set_device_raii guard(other);
+    auto second = createMemoryResource("cached_async", 0);
+    {
+      auto stream = cudfGlobalStreamPool().get_stream();
+      rmm::device_buffer buffer(2'048, stream, second);
+    }
+    EXPECT_EQ(DeviceAllocationCache::processCachedBytes(), 3'072);
+    EXPECT_EQ(DeviceAllocationCache::flushAll(), 2);
+    EXPECT_EQ(DeviceAllocationCache::processCachedBytes(), 0);
+    EXPECT_EQ(rmm::get_current_cuda_device(), other);
+  }
+  EXPECT_EQ(rmm::get_current_cuda_device(), device);
+}
+
+TEST_F(GpuResourcesTest, cachedAsyncHonorsExternalResourceReplacement) {
+  auto original =
+      cudf::set_current_device_resource(createMemoryResource("async", 0));
+  SCOPE_EXIT {
+    cudf::set_current_device_resource(std::move(original));
+  };
+  CudfConfig::getInstance().memoryResource = "cached_async";
+  registerCudf();
+  auto external = createMemoryResource("cuda", 0);
+  cudf::set_current_device_resource(external);
+  unregisterCudf();
+  EXPECT_TRUE(cudf::get_current_device_resource_ref() == external);
+}
+
+TEST_F(GpuResourcesTest, cachedAsyncSkipsShortLivedStreams) {
+  CudfConfig::getInstance().outputMemoryResource = "cached_async";
+  registerCudf();
+  const auto before = DeviceAllocationCache::processCounters();
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  {
+    rmm::device_buffer buffer(1024, cuda::stream_ref{stream}, get_output_mr());
+  }
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  const auto after = DeviceAllocationCache::processCounters();
+  EXPECT_EQ(after.uncachedStreamFrees, before.uncachedStreamFrees + 1);
+  EXPECT_EQ(after.cachedBytes, before.cachedBytes);
 }
 
 TEST_F(GpuResourcesTest, allocatedBytesIncludesSeparateOutputResource) {

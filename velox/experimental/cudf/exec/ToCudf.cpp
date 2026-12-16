@@ -33,12 +33,15 @@
 #endif
 
 #include "folly/Conv.h"
+#include "folly/ScopeGuard.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/cuda_device.hpp>
 
 #include <cuda.h>
 
@@ -430,6 +433,15 @@ struct CudfDriverAdapter {
 };
 
 static bool isCudfRegistered = false;
+// RMM keeps an owning copy of the current device resource. Restore its
+// predecessor on unregister so the cache can join its trimmer and release
+// retained blocks even if no other resource is installed.
+struct PreviousResource {
+  rmm::cuda_device_id device;
+  cuda::mr::any_resource<cuda::mr::device_accessible> resource;
+};
+
+static std::optional<PreviousResource> previousResource;
 
 bool cudfIsRegistered() {
   return isCudfRegistered;
@@ -439,13 +451,6 @@ void registerCudf() {
   if (cudfIsRegistered()) {
     return;
   }
-
-  // Register operator adapters
-  registerAllOperatorAdapters();
-
-  auto prefix = CudfConfig::getInstance().functionNamePrefix;
-  registerBuiltinFunctions(prefix);
-  registerPrestoAggregateFunctions(prefix);
 
   CUDF_FUNC_RANGE();
   cudaFree(nullptr); // Initialize CUDA context at startup
@@ -465,26 +470,38 @@ void registerCudf() {
   const std::string mrMode = CudfConfig::getInstance().memoryResource;
   auto base = cudf_velox::createMemoryResource(
       mrMode, CudfConfig::getInstance().memoryPercent);
+  // Validate and construct both resources before publishing either one.
+  // In particular, an invalid output resource must leave RMM untouched.
+  const auto& outputMrMode = CudfConfig::getInstance().outputMemoryResource;
+  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> output;
+  if (!outputMrMode.empty() && outputMrMode != mrMode) {
+    output.emplace(
+        cudf_velox::createMemoryResource(
+            outputMrMode, CudfConfig::getInstance().memoryPercent));
+  }
+
+  SCOPE_FAIL {
+    unregisterCudf();
+  };
+  registerAllOperatorAdapters();
+  auto prefix = CudfConfig::getInstance().functionNamePrefix;
+  registerBuiltinFunctions(prefix);
+  registerPrestoAggregateFunctions(prefix);
+
   // Wrap the device resource in a statistics adaptor so that
   // cudfAllocatedBytes() can report live device memory.
   statsMr_.emplace(std::move(base));
   mr_ = statsMr_.value();
-  cudf::set_current_device_resource(mr_.value());
-
-  const auto& outputMrMode = CudfConfig::getInstance().outputMemoryResource;
-  if (!outputMrMode.empty() && outputMrMode != mrMode) {
-    outputStatsMr_.emplace(
-        cudf_velox::createMemoryResource(
-            outputMrMode, CudfConfig::getInstance().memoryPercent));
+  if (output) {
+    outputStatsMr_.emplace(std::move(*output));
     output_mr_ = outputStatsMr_.value();
   } else {
     output_mr_ = mr_;
   }
+  previousResource.emplace(
+      rmm::cuda_device_id{contextDevice},
+      cudf::set_current_device_resource(mr_.value()));
 
-  exec::Operator::registerOperator(
-      std::make_unique<CudfHashJoinBridgeTranslator>());
-  exec::Operator::registerOperator(
-      std::make_unique<CudfNestedLoopJoinBridgeTranslator>());
   CudfDriverAdapter cda;
   exec::DriverAdapter cudfAdapter{kCudfAdapterName, {}, cda};
   exec::DriverFactory::registerAdapter(cudfAdapter);
@@ -498,22 +515,42 @@ void registerCudf() {
   }
 
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
-  // Registered last, after the memory resources and driver adapter it relies
-  // on, so a registerCudf() that fails part way leaves no kUcx behind.
+  // Register transports after the resources and driver adapter they need.
   if (CudfConfig::getInstance().exchange) {
     ucx_exchange::registerUcxTransports();
   }
 #endif
 
+  // Install the join translators only after registration can no longer fail
+  // due to the resource or transport configuration.
+  exec::Operator::registerOperator(
+      std::make_unique<CudfHashJoinBridgeTranslator>());
+  exec::Operator::registerOperator(
+      std::make_unique<CudfNestedLoopJoinBridgeTranslator>());
+  if (mrMode != "cached_async" && outputMrMode != "cached_async") {
+    previousResource.reset();
+  }
   isCudfRegistered = true;
 }
 
 void unregisterCudf() {
+  std::optional<rmm::cuda_set_device_raii> guard;
+  if (previousResource) {
+    // The caller may be on a different GPU. Keep the registration device
+    // current until the last copies of both resources have been released.
+    guard.emplace(previousResource->device);
+  }
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
   // Unconditionally unregister the UCX transports, whether or not
   // CudfConfig::exchange was set when registerCudf() ran.
   ucx_exchange::unregisterUcxTransports();
 #endif
+  if (previousResource) {
+    if (get_temp_mr() == mr_.value()) {
+      cudf::set_current_device_resource(std::move(previousResource->resource));
+    }
+    previousResource.reset();
+  }
   // Reset the any_resource copies before the adaptors they were copied from,
   // so that the wrapped upstream resources are released here.
   output_mr_.reset();
