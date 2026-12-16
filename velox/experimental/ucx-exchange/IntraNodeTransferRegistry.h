@@ -23,7 +23,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "velox/vector/TypeAliases.h"
 
@@ -55,6 +55,10 @@ struct IntraNodeTransferResult {
   /// report its own row count.
   vector_size_t numRows{0};
   bool atEnd{false}; // True if this is the end-of-stream marker
+  /// Set when the producing task ended without finishing (see
+  /// UcxOutputQueueManager::producerFailure()): the error the consumer must
+  /// fail with. 'data' is nullptr and 'atEnd' is false then.
+  std::optional<std::string> failure;
 };
 
 /// @brief Entry in the intra-node transfer registry containing the data and
@@ -66,6 +70,7 @@ struct IntraNodeTransferEntry {
   vector_size_t numRows{
       0}; // Logical rows in 'data'; see IntraNodeTransferResult.
   bool atEnd{false}; // True if this is the end-of-stream marker
+  std::optional<std::string> failure; // See IntraNodeTransferResult.
   std::promise<void> retrievedPromise; // Server waits on this after publishing
   std::mutex entryMutex;
   bool ready{false}; // True when data is ready to retrieve
@@ -97,12 +102,16 @@ class IntraNodeTransferRegistry {
   /// @param data The packed_columns data to share (nullptr for atEnd)
   /// @param numRows Logical rows in 'data'; 0 for atEnd
   /// @param atEnd True if this is the end-of-stream marker
+  /// @param failure The producer's failure when its task ended without
+  ///        finishing; published with no data and atEnd false in place of the
+  ///        end-of-stream marker, see IntraNodeTransferResult::failure
   /// @return A future that completes when source has retrieved the data
   [[nodiscard]] std::future<void> publish(
       const IntraNodeTransferKey& key,
       std::shared_ptr<cudf::packed_columns> data,
       vector_size_t numRows,
-      bool atEnd);
+      bool atEnd,
+      std::optional<std::string> failure = std::nullopt);
 
   /// @brief Non-blocking poll for intra-node transfer data.
   /// Returns immediately whether data is available or not.
@@ -114,9 +123,15 @@ class IntraNodeTransferRegistry {
 
   /// @brief Cancel all pending transfers for a task.
   /// Called when a producing task is removed. Subsequent poll() calls for
-  /// this taskId will return an atEnd result instead of nullopt.
+  /// this taskId will return an atEnd result instead of nullopt, or, when
+  /// 'failure' is set because the task ended without finishing, a result that
+  /// carries the failure (see UcxOutputQueueManager::removeTask()).
   /// @param taskId The task to cancel
-  void cancelTask(std::string_view taskId);
+  /// @param failure The producer's failure, nullopt when its consumers get
+  ///        the end of the stream
+  void cancelTask(
+      std::string_view taskId,
+      std::optional<std::string> failure = std::nullopt);
 
   /// @brief Remove a task from the cancelled set.
   /// Called when a task ID is (re)initialized, so that the cancelledTasks_
@@ -129,7 +144,9 @@ class IntraNodeTransferRegistry {
 
   std::map<IntraNodeTransferKey, std::shared_ptr<IntraNodeTransferEntry>>
       registry_;
-  std::unordered_set<std::string> cancelledTasks_;
+  // Cancelled producing tasks, each with the failure its consumers are told
+  // about, or nullopt when they get the end of the stream.
+  std::unordered_map<std::string, std::optional<std::string>> cancelledTasks_;
   std::mutex mutex_;
 };
 

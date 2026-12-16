@@ -26,6 +26,7 @@
 
 #include "velox/common/ScopedRegistry.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/exec/ExchangeFactory.h"
 #include "velox/exec/OutputBufferManager.h"
 #include "velox/exec/PartitionedOutputFactory.h"
 
@@ -44,8 +45,14 @@ struct OutputTransportEntry {
   /// Builds output operators bound to 'manager'.
   const PartitionedOutputFactory makeOutputOperator;
 
+  /// Says whether this transport can carry rows of a given type. Never null:
+  /// make() substitutes "carries everything" when no predicate is given.
+  const TransportRowTypePredicate carries;
+
   /// Pairs 'manager' with an operator builder that receives the same concrete
   /// manager. The entry owns the manager; the factory captures it weakly.
+  /// 'carries' says which row types the transport can carry; null means every
+  /// type.
   template <typename TManager>
   static std::shared_ptr<OutputTransportEntry> make(
       std::shared_ptr<TManager> manager,
@@ -54,10 +61,14 @@ struct OutputTransportEntry {
           DriverCtx* ctx,
           const std::shared_ptr<const core::PartitionedOutputNode>& node,
           bool eagerFlush,
-          const std::shared_ptr<TManager>& manager)> build) {
+          const std::shared_ptr<TManager>& manager)> build,
+      TransportRowTypePredicate carries = nullptr) {
     VELOX_CHECK_NOT_NULL(manager, "Output transport manager is null");
     VELOX_CHECK(build != nullptr, "Output transport operator builder is null");
     std::weak_ptr<TManager> weakManager = manager;
+    if (carries == nullptr) {
+      carries = [](const RowTypePtr&) { return true; };
+    }
     return std::shared_ptr<OutputTransportEntry>(new OutputTransportEntry(
         std::move(manager),
         [weakManager = std::move(weakManager), build = std::move(build)](
@@ -68,15 +79,18 @@ struct OutputTransportEntry {
           auto manager = weakManager.lock();
           VELOX_CHECK_NOT_NULL(manager, "Output buffer manager has expired");
           return build(operatorId, ctx, node, eagerFlush, manager);
-        }));
+        },
+        std::move(carries)));
   }
 
  private:
   OutputTransportEntry(
       std::shared_ptr<OutputBufferManager> manager,
-      PartitionedOutputFactory makeOutputOperator)
+      PartitionedOutputFactory makeOutputOperator,
+      TransportRowTypePredicate carries)
       : manager(std::move(manager)),
-        makeOutputOperator(std::move(makeOutputOperator)) {}
+        makeOutputOperator(std::move(makeOutputOperator)),
+        carries(std::move(carries)) {}
 };
 
 /// Thread-safe output transport registry. Query-scoped methods use the registry

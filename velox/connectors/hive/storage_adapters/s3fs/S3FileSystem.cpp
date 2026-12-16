@@ -20,6 +20,8 @@
 #include "velox/common/file/File.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Config.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Counters.h"
+#include "velox/connectors/hive/storage_adapters/s3fs/S3DirectReceive.h"
+#include "velox/connectors/hive/storage_adapters/s3fs/S3DirectReceiveCapabilityCache.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3ReadFile.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Util.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3WriteFile.h"
@@ -31,6 +33,10 @@
 #include <stdexcept>
 
 #include <aws/core/Aws.h>
+#include <aws/core/SDKConfig.h>
+#if defined(AWS_CURL_HAS_ADAPTIVE_TCP_MSS)
+#include <aws/core/http/curl/AdaptiveTcpMssPolicy.h>
+#endif
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/client/AdaptiveRetryStrategy.h>
 #include <aws/core/client/DefaultRetryStrategy.h>
@@ -231,8 +237,13 @@ void registerCredentialsProvider(
 class S3FileSystem::Impl {
  public:
   explicit Impl(std::shared_ptr<S3Config> s3Config)
-      : s3Config_(std::move(s3Config)) {
+      : s3Config_(std::move(s3Config)),
+        directReceiveCapabilityCache_(
+            std::make_shared<S3DirectReceiveCapabilityCache>()) {
     VELOX_CHECK(getAwsInstance()->isInitialized(), "S3 is not initialized");
+    // Reject a direct-receive policy this build cannot honor when the
+    // filesystem is created rather than on its first read.
+    checkS3DirectReceiveBuildSupport(s3Config_->effectiveDirectReceiveMode());
     Aws::Client::ClientConfigurationInitValues initValues;
     initValues.shouldDisableIMDS = !s3Config_->useIMDS();
     Aws::S3::S3ClientConfiguration clientConfig(initValues);
@@ -294,6 +305,22 @@ class S3FileSystem::Impl {
     if (s3Config_->maxConnections().has_value()) {
       clientConfig.maxConnections = s3Config_->maxConnections().value();
     }
+
+#if defined(AWS_CURL_HAS_ADAPTIVE_TCP_MSS)
+    if (s3Config_->adaptiveTcpMss()) {
+      VELOX_USER_CHECK_EQ(
+          Aws::Http::GetAdaptiveTcpMssApiVersionV1(),
+          1U,
+          "s3.adaptive-tcp-mss-enabled requires AWS SDK adaptive TCP "
+          "MSS API version 1");
+    }
+    clientConfig.curlOptions.adaptiveTcpMss = s3Config_->adaptiveTcpMss();
+#else
+    VELOX_USER_CHECK(
+        !s3Config_->adaptiveTcpMss(),
+        "s3.adaptive-tcp-mss-enabled requires an AWS SDK build with "
+        "adaptive TCP MSS support");
+#endif
 
     auto retryStrategy = getRetryStrategy(s3Config_);
     if (retryStrategy.has_value()) {
@@ -481,9 +508,15 @@ class S3FileSystem::Impl {
     return s3Config_;
   }
 
+  std::shared_ptr<S3DirectReceiveCapabilityCache> directReceiveCapabilityCache()
+      const {
+    return directReceiveCapabilityCache_;
+  }
+
  private:
   std::shared_ptr<Aws::S3::S3Client> client_;
   std::shared_ptr<S3Config> s3Config_;
+  std::shared_ptr<S3DirectReceiveCapabilityCache> directReceiveCapabilityCache_;
 };
 
 S3FileSystem::S3FileSystem(
@@ -506,7 +539,11 @@ std::unique_ptr<ReadFile> S3FileSystem::openFileForRead(
     std::string_view s3Path,
     const FileOptions& options) {
   const auto path = getPath(s3Path);
-  auto s3file = std::make_unique<S3ReadFile>(path, impl_->s3Client());
+  auto s3file = std::make_unique<S3ReadFile>(
+      path,
+      impl_->s3Client(),
+      impl_->getS3Config()->effectiveDirectReceiveMode(),
+      impl_->directReceiveCapabilityCache());
   s3file->initialize(options);
   return s3file;
 }

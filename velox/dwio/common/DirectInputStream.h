@@ -19,6 +19,7 @@
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/caching/ScanTracker.h"
 #include "velox/common/io/IoStatistics.h"
+#include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/InputStream.h"
 #include "velox/dwio/common/SeekableInputStream.h"
 
@@ -43,6 +44,13 @@ class DirectInputStream : public SeekableInputStream {
       int32_t loadQuantum);
 
   bool Next(const void** data, int* size) override;
+
+  /// Like Next(), but retains the returned allocation across subsequent reads
+  /// and destruction of the stream and input. Must first be called before any
+  /// data is loaded. Only this opt-in path uses shared buffer ownership; normal
+  /// CPU readers continue to reuse their private allocations. Returns nullopt
+  /// at EOF. The returned region is not CUDA-pinned.
+  std::optional<RetainedBufferedRegion> nextRetained();
   void BackUp(int count) override;
   bool SkipInt64(int64_t count) override;
   int64_t ByteCount() const override;
@@ -57,8 +65,8 @@ class DirectInputStream : public SeekableInputStream {
       memory::Allocation*& data,
       std::string*& tinyData) {
     loadedRegion = loadedRegion_;
-    data = &loadedData_.owned;
-    tinyData = &loadedData_.tiny;
+    data = &loadedData_.ownedData();
+    tinyData = &loadedData_.tinyData();
   }
 
  private:
@@ -89,17 +97,48 @@ class DirectInputStream : public SeekableInputStream {
   // representations.
   struct LoadedData {
     // Allocation with loaded data. Has space for region.length or loadQuantum_
-    // bytes, whichever is less.
+    // bytes, whichever is less. Unused while 'retained' is set.
     memory::Allocation owned;
 
-    // Contains the data if the range is too small for Allocation.
+    // Contains the data if the range is too small for Allocation. Unused while
+    // 'retained' is set.
     std::string tiny;
+
+    // Owned representations shared with the views handed out by
+    // nextRetained(). Created when retention is enabled, before any load; it
+    // then replaces 'owned'/'tiny' for the life of the stream. A retained view
+    // holds a reference, and loadSync() swaps in a fresh holder instead of
+    // overwriting bytes that a view still references. Normal CPU readers never
+    // set this and keep reusing their private allocations.
+    struct RetainedBuffers {
+      memory::Allocation owned;
+      std::string tiny;
+    };
+    std::shared_ptr<RetainedBuffers> retained;
 
     // Borrowed slice of the load's shared allocation plus a hold on the owning
     // load, bundled so the pointer and keep-alive can never desync. Null when
     // the bytes are not backed by the shared allocation.
     const char* sharedPtr{nullptr};
     std::shared_ptr<void> sharedHolder;
+
+    // The live owned representation: the retained holder's when retention is
+    // enabled, otherwise the private one.
+    memory::Allocation& ownedData() {
+      return retained ? retained->owned : owned;
+    }
+
+    const memory::Allocation& ownedData() const {
+      return retained ? retained->owned : owned;
+    }
+
+    std::string& tinyData() {
+      return retained ? retained->tiny : tiny;
+    }
+
+    const std::string& tinyData() const {
+      return retained ? retained->tiny : tiny;
+    }
 
     // Adopts the buffers of a completed coalesced load. 'load' is retained only
     // when the bytes are a borrowed slice of that load's shared allocation, so

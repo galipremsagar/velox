@@ -17,19 +17,23 @@
 
 #include <cudf/contiguous_split.hpp>
 #include <folly/Synchronized.h>
+#include <rmm/device_buffer.hpp>
 #include <ucxx/api.h>
 #include <ucxx/utils/ucx.h>
 #include <velox/exec/Task.h>
 #include <velox/experimental/ucx-exchange/UcxOutputQueueManager.h>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include "velox/common/EnumDeclare.h"
 #include "velox/common/EnumDefine.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
+#include "velox/experimental/ucx-exchange/UcxCompressionCostModel.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -43,8 +47,14 @@ class UcxExchangeServer
     ReadyToTransfer,
     WaitingForDataFromQueue,
     DataReady,
+    WaitingForCompression,
+    CompressionReady,
     WaitingForSendComplete,
     WaitingForIntraNodeRetrieve,
+    /// The final metadata message of the partition (the end of the stream or
+    /// the producer failure) is posted; its completion moves the server to
+    /// Done, so that close() cannot cancel it while it is still pending.
+    WaitingForFinalMetaSend,
     Done,
   };
 
@@ -87,6 +97,43 @@ class UcxExchangeServer
   /// @return A shared pointer to itself.
   std::shared_ptr<UcxExchangeServer> getSelfPtr();
 
+  struct AsyncCompressionResult {
+    std::shared_ptr<rmm::device_buffer> data;
+    std::vector<int64_t> descriptor;
+    std::exception_ptr error;
+    double seconds{0.0};
+  };
+
+  struct SharedCompressionWork;
+
+  /// Returns true when this chunk should be compressed away from the UCXX
+  /// progress thread.
+  bool shouldPipelineCompression();
+
+  /// Returns true only when UCP identifies this as a non-CUDA-IPC endpoint.
+  /// Unknown transports fail closed and are queried again on a later chunk.
+  bool endpointAllowsCompression();
+
+  /// Returns the one adaptive decision for the current chunk. Both the
+  /// pipeline and synchronous paths reuse it so a raw decision is not counted
+  /// twice by the periodic-probe policy.
+  const UcxCompressionCostModel::Decision& compressionDecision();
+
+  /// Submit the current chunk to the bounded codec executor.
+  void startCompression();
+
+  /// Returns shared codec work for a packed buffer. Broadcast output places
+  /// the same packed_columns object in every destination queue, so sharing by
+  /// object identity makes exactly one destination own the encode.
+  static std::pair<std::shared_ptr<SharedCompressionWork>, bool>
+  acquireSharedCompressionWork(
+      const std::shared_ptr<cudf::packed_columns>& input);
+
+  /// Publish a codec result back to the communicator state machine.
+  void onCompressionComplete(
+      const std::shared_ptr<cudf::packed_columns>& input,
+      std::shared_ptr<const AsyncCompressionResult> result);
+
   /// @brief Sends metadata and data to the connected receiver.
   void sendData();
 
@@ -101,6 +148,29 @@ class UcxExchangeServer
   /// sequential consistency. Logs transitions at VLOG(2).
   /// @param newState the new state of the UcxExchangeServer.
   void setState(ServerState newState);
+
+  /// A UCX send of this partition's page failed: the page is lost to its
+  /// consumer, so the producing task fails with the UCX status instead of the
+  /// consumer waiting for the page for ever. The cancellation close() issues
+  /// is not a failure. The caller moves the server to Done.
+  void failProducerSend(std::string_view what, ucs_status_t status);
+
+  /// Fails the producing task with 'error' and closes this server.
+  void onProcessError(const std::exception_ptr& error) override;
+
+  std::string stallDescription(
+      std::chrono::steady_clock::time_point now,
+      std::chrono::seconds threshold) const override;
+
+  /// Patch 111: a server that has waited in WaitingForDataFromQueue longer
+  /// than cudf.exchange_server_stall_timeout_ms on a producer that has ended
+  /// (task finished, aborted, failed or cancelled) or whose queue is a
+  /// placeholder nobody will initialize removes that queue through the
+  /// manager, which completes the pending fetch with the end of the stream or
+  /// the producer failure; the server then answers its consumer and finishes.
+  /// After the 227-stage G15697 failed on 2026-11-09, 850+ servers sat on
+  /// initialized queues of aborted tasks for minutes, pinning the tasks.
+  void onStallScan(std::chrono::steady_clock::time_point now) override;
 
   /// @brief Returns the state.
   ServerState getState() {
@@ -117,10 +187,23 @@ class UcxExchangeServer
   bool isIntraNodeTransfer_{false};
 
   std::atomic<ServerState> state_;
+  /// steadyClockNanos() of the last state change, read by stallDescription()
+  /// from the Communicator's heartbeat.
+  std::atomic<int64_t> stateSinceNs_{steadyClockNanos()};
   std::shared_ptr<cudf::packed_columns> dataPtr_{nullptr};
   /// Logical rows in 'dataPtr_', taken from the output queue rather than from
   /// the packed table, which reports zero rows when it has no columns.
   vector_size_t dataNumRows_{0};
+  /// Completed asynchronous codec result, protected by dataMutex_.
+  std::shared_ptr<const AsyncCompressionResult> compressionResult_;
+  /// Keeps this destination subscribed to shared broadcast codec work until
+  /// its result has been consumed.
+  std::shared_ptr<SharedCompressionWork> compressionWork_;
+  std::optional<UcxCompressionCostModel::Decision> compressionDecision_;
+  /// Cached result of UCP endpoint transport discovery. Query failures leave
+  /// this unset so later chunks retry. Known CUDA-IPC endpoints stay raw,
+  /// while known non-CUDA-IPC endpoints use the configured codec policy.
+  std::optional<bool> cudaIpcTransport_;
   /// Protects dataPtr_. Must be recursive because sendData() holds the lock
   /// when calling tagSend(), and for small messages UCX completes inline via
   /// its fast-completion path, firing the sendComplete() callback on the same
@@ -131,7 +214,8 @@ class UcxExchangeServer
   /// Future for intra-node transfer - signaled when source retrieves data.
   std::future<void> intraNodeRetrieveFuture_;
 
-  /// For intra-node transfer: true if the last published entry was atEnd.
+  /// For intra-node transfer: true if the last published entry was final,
+  /// the atEnd marker or the producer failure that takes its place.
   bool intraNodeAtEndPublished_{false};
 
   uint32_t sequenceNumber_{0};
@@ -141,6 +225,11 @@ class UcxExchangeServer
   // of each type at any point in time.
   // NOTE: The request owns/holds references to the upcall function
   // and must therefore exist until the upcall is done.
+  // Patch 29b: persistent metadata send buffers (alternating by sequence
+  // number) so UCX keeps their registration instead of re-registering a fresh
+  // heap buffer for every chunk.
+  std::shared_ptr<uint8_t> metaSendBuf_[2];
+
   std::shared_ptr<ucxx::Request> metaRequest_{nullptr};
   std::shared_ptr<ucxx::Request> dataRequest_{nullptr};
 

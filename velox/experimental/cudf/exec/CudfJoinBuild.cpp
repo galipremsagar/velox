@@ -67,7 +67,10 @@ void CudfJoinBuild::doAddInput(RowVectorPtr input) {
 
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input);
   VELOX_CHECK_NOT_NULL(cudfInput);
-  recordInputStats(*cudfInput);
+  cudfInput = prepareInput(std::move(cudfInput));
+  if (cudfInput == nullptr || cudfInput->size() == 0) {
+    return;
+  }
   inputs_.push_back(std::move(cudfInput));
 }
 

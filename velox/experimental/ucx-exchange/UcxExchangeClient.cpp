@@ -94,7 +94,10 @@ folly::F14FastMap<std::string, RuntimeMetric> UcxExchangeClient::stats() const {
 }
 
 PackedTableWithStreamPtr
-UcxExchangeClient::next(int consumerId, bool* atEnd, ContinueFuture* future) {
+UcxExchangeClient::nextImpl(
+    int consumerId,
+    bool* atEnd,
+    ContinueFuture* future) {
   VLOG(3) << "@" << taskId_ << " UcxExchangeClient::next called for consumerId "
           << consumerId;
   PackedTableWithStreamPtr data;
@@ -109,7 +112,9 @@ UcxExchangeClient::next(int consumerId, bool* atEnd, ContinueFuture* future) {
 
     // not closed, get packed table from the queue.
     *atEnd = false;
-    data = queue_->dequeueLocked(consumerId, atEnd, future, &stalePromise);
+    data = future != nullptr
+        ? queue_->dequeueLocked(consumerId, atEnd, future, &stalePromise)
+        : queue_->dequeueIfQueuedLocked(atEnd);
     if (*atEnd) {
       // queue is closed!
       return data;
@@ -171,6 +176,18 @@ UcxExchangeClient::next(int consumerId, bool* atEnd, ContinueFuture* future) {
   return data;
 }
 
+PackedTableWithStreamPtr
+UcxExchangeClient::next(int consumerId, bool* atEnd, ContinueFuture* future) {
+  VELOX_CHECK_NOT_NULL(future);
+  return nextImpl(consumerId, atEnd, future);
+}
+
+PackedTableWithStreamPtr UcxExchangeClient::nextIfQueued(
+    int consumerId,
+    bool* atEnd) {
+  return nextImpl(consumerId, atEnd, nullptr);
+}
+
 UcxExchangeClient::~UcxExchangeClient() {
   close();
 }
@@ -182,6 +199,15 @@ std::string UcxExchangeClient::toString() const {
     for (auto& source : sources_) {
       out << source->toString() << std::endl;
     }
+  }
+  return out.str();
+}
+
+std::string UcxExchangeClient::describeSources() const {
+  std::stringstream out;
+  std::lock_guard<std::mutex> l(queue_->mutex());
+  for (auto& source : sources_) {
+    out << source->statusString() << "\n";
   }
   return out.str();
 }

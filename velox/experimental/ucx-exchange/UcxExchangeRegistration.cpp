@@ -49,7 +49,7 @@ void checkCudfEnabledForUcx(const core::QueryConfig& queryConfig) {
 
 } // namespace
 
-void registerUcxTransports() {
+void registerUcxTransports(exec::TransportRowTypePredicate carries) {
   exec::OutputTransportRegistry::global().insert(
       std::string{core::TransportKind::kUcx},
       exec::OutputTransportEntry::make<UcxOutputQueueManager>(
@@ -63,7 +63,8 @@ void registerUcxTransports() {
             checkCudfEnabledForUcx(ctx->queryConfig());
             return std::make_unique<UcxPartitionedOutput>(
                 operatorId, ctx, node, eagerFlush, manager);
-          }),
+          },
+          carries),
       /*overwrite=*/true);
 
   exec::ExchangeTransportRegistry::global().insert(
@@ -104,7 +105,8 @@ void registerUcxTransports() {
                 "Expected a MergeExchangeNode, plan node: {}",
                 node->id());
             return std::make_unique<UcxExchange>(operatorId, ctx, node, client);
-          }),
+          },
+          carries),
       /*overwrite=*/true);
 }
 

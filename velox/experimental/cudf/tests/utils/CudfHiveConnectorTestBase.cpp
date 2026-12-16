@@ -16,6 +16,8 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetKeySketchCache.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
@@ -57,6 +59,28 @@ void fillColumnNames(
 
 using facebook::velox::connector::hive::HiveConnectorFactory;
 
+namespace {
+
+// Patch 146: returns 'config' with cudf.hive.small-split-cpu-read off unless
+// 'config' sets it. The files tests write are small, so with the connector's
+// default every one of them would be read by the Velox reader; the tests of
+// the cuDF reader keep their reader, and a test of the CPU-read splits turns
+// the key on.
+std::shared_ptr<const facebook::velox::config::ConfigBase>
+withCudfReaderForSmallSplits(
+    const std::shared_ptr<const facebook::velox::config::ConfigBase>& config) {
+  using facebook::velox::cudf_velox::connector::hive::CudfHiveConfig;
+  if (config->valueExists(CudfHiveConfig::kSmallSplitCpuRead)) {
+    return config;
+  }
+  auto values = config->rawConfigsCopy();
+  values.emplace(CudfHiveConfig::kSmallSplitCpuRead, "false");
+  return std::make_shared<facebook::velox::config::ConfigBase>(
+      std::move(values));
+}
+
+} // namespace
+
 CudfHiveConnectorTestBase::CudfHiveConnectorTestBase() {
   filesystems::registerLocalFileSystem();
   filesystems::registerS3FileSystem();
@@ -65,6 +89,16 @@ CudfHiveConnectorTestBase::CudfHiveConnectorTestBase() {
 
 void CudfHiveConnectorTestBase::SetUp() {
   OperatorTestBase::SetUp();
+
+  // The parsed-footer cache is process-wide: a test starts without the
+  // footers earlier tests of the binary left in it.
+  facebook::velox::cudf_velox::connector::hive::ParquetFooterCache::instance()
+      .clear();
+  // The same for the key sketches. No build of an earlier test runs any
+  // more: its connector is gone.
+  facebook::velox::cudf_velox::connector::hive::ParquetKeySketchCache::
+      instance()
+          .clear();
 
   // Register cudf to enable the CudfDatasource creation from CudfHiveConnector
   facebook::velox::cudf_velox::CudfConfig::getInstance().allowCpuFallback =
@@ -77,7 +111,9 @@ void CudfHiveConnectorTestBase::SetUp() {
   auto config = std::unordered_map<std::string, std::string>{};
   auto hiveConnector = factory.newConnector(
       kCudfHiveConnectorId,
-      std::make_shared<facebook::velox::config::ConfigBase>(std::move(config)),
+      withCudfReaderForSmallSplits(
+          std::make_shared<facebook::velox::config::ConfigBase>(
+              std::move(config))),
       ioExecutor_.get());
   facebook::velox::connector::ConnectorRegistry::global().insert(
       hiveConnector->connectorId(), hiveConnector);
@@ -101,8 +137,10 @@ void CudfHiveConnectorTestBase::resetCudfHiveConnector(
 
   facebook::velox::cudf_velox::connector::hive::CudfHiveConnectorFactory
       factory;
-  auto hiveConnector =
-      factory.newConnector(kCudfHiveConnectorId, config, ioExecutor_.get());
+  auto hiveConnector = factory.newConnector(
+      kCudfHiveConnectorId,
+      withCudfReaderForSmallSplits(config),
+      ioExecutor_.get());
   facebook::velox::connector::ConnectorRegistry::global().insert(
       hiveConnector->connectorId(), hiveConnector);
 }

@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <chrono>
+
 #include "velox/exec/Operator.h"
 #include "velox/exec/Task.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
@@ -83,6 +85,12 @@ class UcxExchange : public SourceOperator, public cudf_velox::NvtxHelper {
 
   const uint64_t preferredOutputBatchBytes_;
 
+  // Patch 122: the pages a driver finds already received are merged into one
+  // batch of up to these rows and device bytes (rows 0: every page is handed
+  // on as it is; always so for a merge exchange).
+  const int64_t outputBatchRows_;
+  const int64_t outputBatchBytes_;
+
   // True if this operator takes splits from the Task, records split and
   // exchange client stats, and reports the splits finished. When running with
   // multiple drivers, this is done by the exchange running on driver 0.
@@ -101,6 +109,13 @@ class UcxExchange : public SourceOperator, public cudf_velox::NvtxHelper {
   const bool forwardsSplits_;
 
   bool noMoreSplits_ = false;
+
+  // Stall detection (cudf.exchange_stall_timeout_s, 0 = off): the wait without
+  // a page after which isBlocked() fails the task instead of waiting on, and
+  // the last time a page or the end of the stream was taken from the client.
+  const std::chrono::seconds stallTimeout_;
+  std::chrono::steady_clock::time_point lastProgress_{
+      std::chrono::steady_clock::now()};
 
   // A future received from Task::getSplitOrFuture(). It will be complete when
   // there are more splits available or no-more-splits signal has arrived.

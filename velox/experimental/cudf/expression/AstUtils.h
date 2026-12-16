@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/exec/GpuResources.h"
 
 #include "velox/core/Expressions.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -73,9 +74,11 @@ cudf::ast::literal makeLiteralFromScalar(
               });
       }
     } else if (type->isIntervalDayTime()) {
-      using CudfDurationType = cudf::duration_ms;
-      if constexpr (std::is_same_v<T, CudfDurationType::rep>) {
-        using CudfScalarType = cudf::duration_scalar<CudfDurationType>;
+      // Interval columns are INT64 on the GPU (veloxToCudfDataType), so an
+      // interval literal is an INT64 scalar too: libcudf's AST requires both
+      // operands of an operation to have the same type.
+      if constexpr (std::is_same_v<T, int64_t>) {
+        using CudfScalarType = cudf::numeric_scalar<int64_t>;
         return cudf::ast::literal{*static_cast<CudfScalarType*>(&scalar)};
       }
     } else if (type->isDate()) {
@@ -225,9 +228,9 @@ std::unique_ptr<cudf::scalar> makeScalarFromValue(
     } else if (type->isIntervalYearMonth()) {
       VELOX_FAIL("Interval year month not supported");
     } else if (type->isIntervalDayTime()) {
-      using CudfDurationType = cudf::duration_ms;
-      if constexpr (std::is_same_v<T, CudfDurationType::rep>) {
-        auto scalar = std::make_unique<cudf::duration_scalar<CudfDurationType>>(
+      // INT64, the storage type of interval columns (see makeLiteralFromScalar).
+      if constexpr (std::is_same_v<T, int64_t>) {
+        auto scalar = std::make_unique<cudf::numeric_scalar<int64_t>>(
             value, !isNull, stream, mr);
         stream.sync();
         return scalar;
@@ -287,6 +290,31 @@ static std::unique_ptr<cudf::scalar> createCudfScalar(
       stream);
 }
 
+/// True when a constant of 'type' can become a cudf::scalar in the function
+/// evaluator: the kinds VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH covers. ARRAY, MAP,
+/// ROW and UNKNOWN constants cannot; the special forms that accept a constant
+/// operand (if/switch, coalesce, row_constructor) decline them in canEvaluate
+/// so that the expression runs on the CPU instead of failing with "not a
+/// scalar type! kind: ARRAY" when the operator is created.
+inline bool hasCudfScalar(const TypePtr& type) {
+  switch (type->kind()) {
+    case TypeKind::BOOLEAN:
+    case TypeKind::TINYINT:
+    case TypeKind::SMALLINT:
+    case TypeKind::INTEGER:
+    case TypeKind::BIGINT:
+    case TypeKind::HUGEINT:
+    case TypeKind::REAL:
+    case TypeKind::DOUBLE:
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+    case TypeKind::TIMESTAMP:
+      return true;
+    default:
+      return false;
+  }
+}
+
 inline std::unique_ptr<cudf::scalar> makeScalarFromConstantExpr(
     const core::TypedExprPtr& expr,
     memory::MemoryPool* pool,
@@ -295,6 +323,11 @@ inline std::unique_ptr<cudf::scalar> makeScalarFromConstantExpr(
   auto constExpr =
       std::dynamic_pointer_cast<const core::ConstantTypedExpr>(expr);
   VELOX_CHECK_NOT_NULL(constExpr);
+  VELOX_CHECK(
+      hasCudfScalar(constExpr->type()),
+      "No cuDF scalar for a constant of type {}: {}",
+      constExpr->type()->toString(),
+      expr->toString());
   return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH(
       createCudfScalar,
       constExpr->type()->kind(),
@@ -365,8 +398,13 @@ cudf::ast::literal makeScalarAndLiteral(
 /// Returns true if expr is non-null and its output type is one the AST/JIT
 /// evaluator does not support (currently TIMESTAMP and DECIMAL).
 inline bool isAstUnsupportedType(const core::TypedExprPtr& expr) {
+  // Patch 69: a TIMESTAMP WITH TIME ZONE is held as a packed INT64 (patch 65
+  // maps it so), which the AST would compare and order by the packed value,
+  // zone key included; its comparisons belong to the
+  // TimestampWithTimeZoneCompareFunction, which goes by the instant.
   return expr && expr->type() &&
-      (expr->type()->isTimestamp() || expr->type()->isDecimal());
+      (expr->type()->isTimestamp() || expr->type()->isDecimal() ||
+       isTimestampWithTimeZoneType(expr->type()));
 }
 
 /// Returns true if expr's own output type or any direct input type is one

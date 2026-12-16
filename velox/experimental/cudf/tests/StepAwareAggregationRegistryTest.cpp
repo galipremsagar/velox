@@ -25,6 +25,7 @@
 
 #include "velox/core/Expressions.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 #include <gtest/gtest.h>
 
@@ -128,9 +129,32 @@ TEST_F(StepAwareAggregationRegistryTest, allFunctionsAreRegisteredInReduce) {
 // function that is mask-capable on the other path starts without a mask.
 TEST_F(StepAwareAggregationRegistryTest, maskSupportIsDeclaredPerRegistry) {
   const std::unordered_set<std::string> groupbyNames = {
-      "sum", "count", "min", "max", "avg", "stddev_samp", "stddev"};
+      "sum",
+      "count",
+      "min",
+      "max",
+      "avg",
+      "count_if",
+      "bool_or",
+      "bool_and",
+      "arbitrary",
+      "stddev_samp",
+      "stddev",
+      "max_by",
+      "min_by"};
   const std::unordered_set<std::string> reduceNames = {
-      "sum", "count", "min", "max", "avg", "approx_distinct"};
+      "sum",
+      "count",
+      "min",
+      "max",
+      "avg",
+      "count_if",
+      "bool_or",
+      "bool_and",
+      "arbitrary",
+      "approx_distinct",
+      "max_by",
+      "min_by"};
   EXPECT_EQ(
       maskSupportedAggregations(getGroupbyAggregationRegistry()), groupbyNames);
   EXPECT_EQ(
@@ -179,6 +203,168 @@ TEST_F(StepAwareAggregationRegistryTest, arrayAggStepsBindElementAndArray) {
         *mergeCall, step, {VARCHAR()}, queryCtx_.get()));
     EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
         *rawCall, step, {VARCHAR()}, queryCtx_.get()));
+  }
+}
+
+// Patch 119: max_by and min_by bind a value of any type and a compare key of
+// the ordered types at the raw-input steps, and the row(V, C) state at the
+// merge steps, on both paths; a ROW compare key, the three arguments of the
+// N-ary form and a raw call at a merge step bind nothing.
+TEST_F(StepAwareAggregationRegistryTest, maxByStepsBindValueAndRow) {
+  auto field = [](const TypePtr& type, const std::string& name) {
+    return std::make_shared<core::FieldAccessTypedExpr>(type, name);
+  };
+  const auto state = ROW({VARCHAR(), BIGINT()});
+  const std::vector<TypePtr> rawTypes = {VARCHAR(), BIGINT()};
+  for (const auto* name : {"max_by", "min_by"}) {
+    SCOPED_TRACE(name);
+    auto rawCall = std::make_shared<core::CallTypedExpr>(
+        VARCHAR(),
+        std::vector<core::TypedExprPtr>{
+            field(VARCHAR(), "v"), field(BIGINT(), "c")},
+        name);
+    auto partialCall = std::make_shared<core::CallTypedExpr>(
+        state,
+        std::vector<core::TypedExprPtr>{
+            field(VARCHAR(), "v"), field(BIGINT(), "c")},
+        name);
+    auto mergeCall = std::make_shared<core::CallTypedExpr>(
+        state, std::vector<core::TypedExprPtr>{field(state, "s")}, name);
+    auto finalCall = std::make_shared<core::CallTypedExpr>(
+        VARCHAR(), std::vector<core::TypedExprPtr>{field(state, "s")}, name);
+
+    EXPECT_TRUE(canGroupbyAggregationBeEvaluatedByCudf(
+        *rawCall,
+        core::AggregationNode::Step::kSingle,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_TRUE(canReduceAggregationBeEvaluatedByCudf(
+        *rawCall,
+        core::AggregationNode::Step::kSingle,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_TRUE(canGroupbyAggregationBeEvaluatedByCudf(
+        *partialCall,
+        core::AggregationNode::Step::kPartial,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_TRUE(canReduceAggregationBeEvaluatedByCudf(
+        *partialCall,
+        core::AggregationNode::Step::kPartial,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_TRUE(canGroupbyAggregationBeEvaluatedByCudf(
+        *mergeCall,
+        core::AggregationNode::Step::kIntermediate,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_TRUE(canReduceAggregationBeEvaluatedByCudf(
+        *mergeCall,
+        core::AggregationNode::Step::kIntermediate,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_TRUE(canGroupbyAggregationBeEvaluatedByCudf(
+        *finalCall,
+        core::AggregationNode::Step::kFinal,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_TRUE(canReduceAggregationBeEvaluatedByCudf(
+        *finalCall,
+        core::AggregationNode::Step::kFinal,
+        rawTypes,
+        queryCtx_.get()));
+    // A raw call at a merge step, and a state at a raw step.
+    EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
+        *rawCall,
+        core::AggregationNode::Step::kFinal,
+        rawTypes,
+        queryCtx_.get()));
+    EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
+        *mergeCall,
+        core::AggregationNode::Step::kSingle,
+        rawTypes,
+        queryCtx_.get()));
+
+    // Boolean and varbinary keys order on the GPU; a ROW key does not.
+    for (const TypePtr& keyType :
+         std::vector<TypePtr>{BOOLEAN(), VARBINARY(), REAL(), DATE()}) {
+      auto call = std::make_shared<core::CallTypedExpr>(
+          VARCHAR(),
+          std::vector<core::TypedExprPtr>{
+              field(VARCHAR(), "v"), field(keyType, "c")},
+          name);
+      EXPECT_TRUE(canGroupbyAggregationBeEvaluatedByCudf(
+          *call,
+          core::AggregationNode::Step::kSingle,
+          {VARCHAR(), keyType},
+          queryCtx_.get()))
+          << keyType->toString();
+    }
+    auto rowKey = std::make_shared<core::CallTypedExpr>(
+        VARCHAR(),
+        std::vector<core::TypedExprPtr>{
+            field(VARCHAR(), "v"), field(ROW({BIGINT(), VARCHAR()}), "r")},
+        name);
+    EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
+        *rowKey,
+        core::AggregationNode::Step::kSingle,
+        {VARCHAR(), ROW({BIGINT(), VARCHAR()})},
+        queryCtx_.get()));
+    EXPECT_FALSE(canReduceAggregationBeEvaluatedByCudf(
+        *rowKey,
+        core::AggregationNode::Step::kSingle,
+        {VARCHAR(), ROW({BIGINT(), VARCHAR()})},
+        queryCtx_.get()));
+
+    // The N-ary form.
+    auto nAry = std::make_shared<core::CallTypedExpr>(
+        ARRAY(VARCHAR()),
+        std::vector<core::TypedExprPtr>{
+            field(VARCHAR(), "v"), field(BIGINT(), "c"), field(BIGINT(), "n")},
+        name);
+    EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
+        *nAry,
+        core::AggregationNode::Step::kSingle,
+        {VARCHAR(), BIGINT(), BIGINT()},
+        queryCtx_.get()));
+    EXPECT_FALSE(canReduceAggregationBeEvaluatedByCudf(
+        *nAry,
+        core::AggregationNode::Step::kSingle,
+        {VARCHAR(), BIGINT(), BIGINT()},
+        queryCtx_.get()));
+
+    // A TIMESTAMP WITH TIME ZONE key or value: the GPU holds the type as a
+    // packed INT64 that min, max and count alone may take (patch 65).
+    auto zonedKey = std::make_shared<core::CallTypedExpr>(
+        VARCHAR(),
+        std::vector<core::TypedExprPtr>{
+            field(VARCHAR(), "v"), field(TIMESTAMP_WITH_TIME_ZONE(), "z")},
+        name);
+    EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
+        *zonedKey,
+        core::AggregationNode::Step::kSingle,
+        {VARCHAR(), TIMESTAMP_WITH_TIME_ZONE()},
+        queryCtx_.get()));
+    EXPECT_FALSE(canReduceAggregationBeEvaluatedByCudf(
+        *zonedKey,
+        core::AggregationNode::Step::kSingle,
+        {VARCHAR(), TIMESTAMP_WITH_TIME_ZONE()},
+        queryCtx_.get()));
+    auto zonedValue = std::make_shared<core::CallTypedExpr>(
+        TIMESTAMP_WITH_TIME_ZONE(),
+        std::vector<core::TypedExprPtr>{
+            field(TIMESTAMP_WITH_TIME_ZONE(), "z"), field(BIGINT(), "c")},
+        name);
+    EXPECT_FALSE(canGroupbyAggregationBeEvaluatedByCudf(
+        *zonedValue,
+        core::AggregationNode::Step::kSingle,
+        {TIMESTAMP_WITH_TIME_ZONE(), BIGINT()},
+        queryCtx_.get()));
+    EXPECT_FALSE(canReduceAggregationBeEvaluatedByCudf(
+        *zonedValue,
+        core::AggregationNode::Step::kSingle,
+        {TIMESTAMP_WITH_TIME_ZONE(), BIGINT()},
+        queryCtx_.get()));
   }
 }
 

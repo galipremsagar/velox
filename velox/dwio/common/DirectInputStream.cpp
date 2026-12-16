@@ -69,6 +69,40 @@ bool DirectInputStream::Next(const void** buffer, int32_t* size) {
   return true;
 }
 
+std::optional<RetainedBufferedRegion> DirectInputStream::nextRetained() {
+  if (!loadedData_.retained) {
+    VELOX_CHECK(!loaded_, "Retention must be enabled before loading data");
+    loadedData_.retained = std::make_shared<LoadedData::RetainedBuffers>();
+  }
+  const auto offset = region_.offset + offsetInRegion_;
+  const void* data = nullptr;
+  int size = 0;
+  if (!Next(&data, &size)) {
+    return std::nullopt;
+  }
+  if (bufferedInput_->preloaded()) {
+    return bufferedInput_->retainedPreloadedData(offset, size);
+  }
+  auto pool = bufferedInput_->pool()->shared_from_this();
+  if (loadedData_.hasShared()) {
+    // The bytes are a read-only slice of the coalesced load's shared
+    // allocation, which is freed only when the load is destroyed. Retaining
+    // the load keeps the slice valid after this stream and its input are gone:
+    // DirectBufferedInput::reset() and its destructor only cancel the load and
+    // drop their references. Duplicate regions share one such slice.
+    return RetainedBufferedRegion(
+        std::move(pool),
+        loadedData_.sharedHolder,
+        static_cast<const char*>(data),
+        size);
+  }
+  return RetainedBufferedRegion(
+      std::move(pool),
+      loadedData_.retained,
+      static_cast<const char*>(data),
+      size);
+}
+
 void DirectInputStream::BackUp(int32_t count) {
   VELOX_CHECK_GE(count, 0, "can't backup negative distances");
 
@@ -141,14 +175,15 @@ void DirectInputStream::LoadedData::set(
   // dropped one still reads as valid. Hard check, not a DCHECK, because the
   // failure is a silent leak; not repaired by freeing here, because a second
   // set() on one stream means the load lifecycle changed and needs review.
-  VELOX_CHECK_EQ(owned.numPages(), 0, "set() would drop a live allocation");
+  VELOX_CHECK_EQ(
+      ownedData().numPages(), 0, "set() would drop a live allocation");
 
   // Drop any previous slice first. Adopting 'loaded' must not leave a stale
   // borrowed pointer live alongside the new representation, since
   // loadPosition() dispatches on the shared slice ahead of the owned ones.
   resetShared();
-  owned = std::move(loaded.ownedData);
-  tiny = std::move(loaded.tinyData);
+  ownedData() = std::move(loaded.ownedData);
+  tinyData() = std::move(loaded.tinyData);
   if (loaded.sharedData != nullptr) {
     sharedPtr = loaded.sharedData;
     sharedHolder = std::move(load);
@@ -158,8 +193,8 @@ void DirectInputStream::LoadedData::set(
 
 bool DirectInputStream::LoadedData::valid() const {
   return (static_cast<int>(sharedPtr != nullptr) +
-          static_cast<int>(owned.numPages() > 0) +
-          static_cast<int>(!tiny.empty())) <= 1;
+          static_cast<int>(ownedData().numPages() > 0) +
+          static_cast<int>(!tinyData().empty())) <= 1;
 }
 
 void DirectInputStream::LoadedData::resetShared() {
@@ -168,21 +203,25 @@ void DirectInputStream::LoadedData::resetShared() {
 }
 
 void DirectInputStream::loadSync() {
-  if (region_.length < DirectBufferedInput::kTinySize &&
-      loadedData_.owned.numPages() == 0) {
-    loadedData_.tiny.resize(region_.length);
+  // Never overwrite a quantum still referenced by a retained view. If all
+  // retained views have been released, reuse the buffer as before.
+  if (loadedData_.retained && loadedData_.retained.use_count() > 1) {
+    loadedData_.retained = std::make_shared<LoadedData::RetainedBuffers>();
+  }
+  auto& data = loadedData_.ownedData();
+  auto& tinyData = loadedData_.tinyData();
+  if (region_.length < DirectBufferedInput::kTinySize && data.numPages() == 0) {
+    tinyData.resize(region_.length);
   } else {
     const auto numPages =
         memory::AllocationTraits::numPages(loadedRegion_.length);
-    if (numPages > loadedData_.owned.numPages()) {
-      bufferedInput_->pool()->allocateNonContiguous(
-          numPages, loadedData_.owned);
+    if (numPages > data.numPages()) {
+      bufferedInput_->pool()->allocateNonContiguous(numPages, data);
     }
   }
 
   ioStats_->incRawBytesRead(loadedRegion_.length);
-  auto ranges =
-      makeRanges(loadedRegion_.length, loadedData_.owned, loadedData_.tiny);
+  auto ranges = makeRanges(loadedRegion_.length, data, tinyData);
   uint64_t usecs = 0;
   {
     MicrosecondWallTimer timer(&usecs);
@@ -268,15 +307,17 @@ void DirectInputStream::loadPosition() {
     runSize_ = static_cast<uint32_t>(loadedRegion_.length);
     offsetInRun_ = static_cast<int>(offsetInData);
     offsetOfRun_ = 0;
-  } else if (loadedData_.owned.numPages() == 0) {
-    run_ = reinterpret_cast<uint8_t*>(loadedData_.tiny.data());
-    runSize_ = static_cast<uint32_t>(loadedData_.tiny.size());
+  } else if (loadedData_.ownedData().numPages() == 0) {
+    auto& tinyData = loadedData_.tinyData();
+    run_ = reinterpret_cast<uint8_t*>(tinyData.data());
+    runSize_ = static_cast<uint32_t>(tinyData.size());
     offsetInRun_ = offsetInData;
     offsetOfRun_ = 0;
   } else {
-    loadedData_.owned.findRun(offsetInData, &runIndex_, &offsetInRun_);
+    auto& data = loadedData_.ownedData();
+    data.findRun(offsetInData, &runIndex_, &offsetInRun_);
     offsetOfRun_ = offsetInData - offsetInRun_;
-    auto run = loadedData_.owned.runAt(runIndex_);
+    auto run = data.runAt(runIndex_);
     run_ = run.data();
     runSize_ = memory::AllocationTraits::pageBytes(run.numPages());
     if (offsetOfRun_ + runSize_ > loadedRegion_.length) {

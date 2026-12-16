@@ -19,6 +19,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/error.hpp>
@@ -34,6 +35,7 @@
 
 #include <array>
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace facebook::velox;
@@ -235,9 +237,9 @@ TEST_F(CudfVectorTest, rebindPackedTableDeallocationStream) {
 
   // Model the intra-node UCX path: the packed buffer was allocated on
   // allocationStream, but downstream work is associated with targetStream.
-  // The CudfVector logical stream is already targetStream, but the packed
-  // buffer's deallocation stream is still allocationStream. rebindStream must
-  // update the packed buffer even when stream_ already matches targetStream.
+  // The constructor binds the packed buffer to targetStream (see the test
+  // below); rebindStream to the stream the vector already carries must keep
+  // the packed buffer there, i.e. update it even when stream_ already matches.
   auto vector = std::make_shared<CudfVector>(
       pool_.get(),
       ROW({"c0"}, {INTEGER()}),
@@ -277,6 +279,114 @@ TEST_F(CudfVectorTest, packedTableReleaseUsesMaterializationStream) {
   targetStream.view().sync();
   EXPECT_EQ(materialized->num_columns(), 1);
   EXPECT_EQ(materialized->num_rows(), 4);
+}
+
+TEST_F(CudfVectorTest, packedTableConstructorBindsDeallocationStream) {
+  TestCudaStream allocationStream;
+  TestCudaStream targetStream;
+  RecordingAsyncDeviceResource resource;
+  auto packedTable = makePackedTable(allocationStream.view(), resource);
+
+  // The same-process (intra-node) UCX exchange hands the consumer a packed
+  // buffer that cudf::contiguous_split allocated on the producer driver's
+  // stream, wrapped in a CudfVector whose stream() is a pool stream of the
+  // consumer. Consumers compute on stream() and drop the vector without a
+  // host wait, so the buffer must be freed on stream(), behind their kernels:
+  // the constructor alone, with no rebindStream() or release(), binds it.
+  {
+    CudfVector vector(
+        pool_.get(),
+        ROW({"c0"}, {INTEGER()}),
+        packedTable->table.num_rows(),
+        std::move(packedTable),
+        targetStream.view());
+    resource.reset();
+  }
+
+  EXPECT_GT(resource.deallocationCount(), 0);
+  EXPECT_EQ(resource.lastDeallocationStream(), targetStream.value());
+}
+
+// Patch 94: a vector built from a table takes every column apart to size it
+// and puts it back together; the columns come back intact (the same device
+// buffers, sizes, null counts and children) and the heap buffer objects of
+// the disassembly are no longer leaked (two per column before the fix, which
+// LeakSanitizer reported from getColumnSize()).
+TEST_F(CudfVectorTest, ownedTableConstructorKeepsColumnsIntact) {
+  TestCudaStream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  constexpr cudf::size_type kRows = 4;
+  const cudf::memory_resources resources{mr, mr};
+
+  // INT32 under an all-null mask, STRING (an offsets child), INT64 without a
+  // mask. The host sources stay alive until the stream is drained.
+  std::array<int32_t, 4> ints{{1, 2, 3, 4}};
+  std::array<int32_t, 5> offsets{{0, 1, 3, 6, 10}};
+  const std::string chars = "abcdefghij";
+  std::array<int64_t, 4> longs{{5, 6, 7, 8}};
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(
+      std::make_unique<cudf::column>(
+          cudf::data_type{cudf::type_id::INT32},
+          kRows,
+          rmm::device_buffer(ints.data(), sizeof(ints), stream.view(), mr),
+          cudf::create_null_mask(
+              kRows, cudf::mask_state::ALL_NULL, stream.view(), resources),
+          kRows));
+  auto offsetsColumn = std::make_unique<cudf::column>(
+      cudf::data_type{cudf::type_id::INT32},
+      kRows + 1,
+      rmm::device_buffer(offsets.data(), sizeof(offsets), stream.view(), mr),
+      cudf::create_null_mask(
+          0, cudf::mask_state::UNALLOCATED, stream.view(), resources),
+      0);
+  columns.push_back(
+      cudf::make_strings_column(
+          kRows,
+          std::move(offsetsColumn),
+          rmm::device_buffer(chars.data(), chars.size(), stream.view(), mr),
+          0,
+          cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream.view(), resources)));
+  columns.push_back(
+      std::make_unique<cudf::column>(
+          cudf::data_type{cudf::type_id::INT64},
+          kRows,
+          rmm::device_buffer(longs.data(), sizeof(longs), stream.view(), mr),
+          cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream.view(), resources),
+          0));
+  auto table = std::make_unique<cudf::table>(std::move(columns));
+  stream.view().sync();
+  const auto before = table->view();
+  std::vector<const void*> dataBefore;
+  for (const auto& column : before) {
+    dataBefore.push_back(column.head());
+  }
+
+  CudfVector vector(
+      pool_.get(),
+      ROW({"c0", "c1", "c2"}, {INTEGER(), VARCHAR(), BIGINT()}),
+      kRows,
+      std::move(table),
+      stream.view());
+
+  const uint64_t expectedBytes = kRows * sizeof(int32_t) +
+      cudf::bitmask_allocation_size_bytes(kRows) + chars.size() +
+      (kRows + 1) * sizeof(int32_t) + kRows * sizeof(int64_t);
+  EXPECT_EQ(vector.estimateFlatSize(), expectedBytes);
+  const auto after = vector.getTableView();
+  ASSERT_EQ(after.num_columns(), 3);
+  for (cudf::size_type i = 0; i < after.num_columns(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(after.column(i).head(), dataBefore[i]);
+    EXPECT_EQ(after.column(i).size(), kRows);
+    EXPECT_EQ(after.column(i).type(), before.column(i).type());
+  }
+  EXPECT_EQ(after.column(0).null_count(), kRows);
+  EXPECT_EQ(after.column(1).num_children(), 1);
+  EXPECT_EQ(after.column(1).child(0).size(), kRows + 1);
+  EXPECT_EQ(after.column(2).null_count(), 0);
 }
 
 } // namespace

@@ -378,5 +378,24 @@ TEST_F(ExchangeTransportRegistryTest, isolatedQueryHasNoDefault) {
       nullptr);
 }
 
+// An entry made without a row type predicate carries every type.
+TEST_F(ExchangeTransportRegistryTest, entryCarriesEverythingByDefault) {
+  auto entry = makeEntry();
+  ASSERT_NE(entry->carries, nullptr);
+  ASSERT_TRUE(entry->carries(ROW({"a"}, {BIGINT()})));
+  ASSERT_TRUE(entry->carries(ROW({})));
+}
+
+// The predicate given to make() answers for the entry.
+TEST_F(ExchangeTransportRegistryTest, entryForwardsRowTypePredicate) {
+  auto entry = ExchangeTransportEntry::make<MockExchangeClient>(
+      makeMockClient,
+      buildNoOperator,
+      buildNoOperator,
+      [](const RowTypePtr& rowType) { return rowType->size() == 1; });
+  ASSERT_TRUE(entry->carries(ROW({"a"}, {BIGINT()})));
+  ASSERT_FALSE(entry->carries(ROW({"a", "b"}, {BIGINT(), VARCHAR()})));
+}
+
 } // namespace
 } // namespace facebook::velox::exec

@@ -1593,19 +1593,21 @@ TEST_F(CudfDecimalTest, decimalGreatestLeastMixed) {
 }
 
 TEST_F(CudfDecimalTest, decimalGreatestLeastWithNulls) {
-  // The cuDF implementation uses NULL_MAX / NULL_MIN which skip nulls
-  // (returning null only when all inputs are null). This differs from
-  // Presto (which propagates null if any input is null), so we verify
-  // against manually constructed expected results.
+  // Patch 98-rewrites: greatest and least are NULL where any argument is
+  // NULL, as in Presto and on the Velox CPU (GreatestLeastFunction merges the
+  // nulls of the arguments into the result, where cuDF's NULL_MAX / NULL_MIN
+  // alone would skip them). The expectations encoded the null-skipping
+  // behaviour before; they now spell Presto's, and the CPU result is checked
+  // as well.
   auto input = makeRowVector(
       {"a", "b", "c"},
       {
           makeNullableFlatVector<int64_t>(
-              {100, std::nullopt, std::nullopt}, DECIMAL(10, 2)),
+              {100, std::nullopt, std::nullopt, 150}, DECIMAL(10, 2)),
           makeNullableFlatVector<int64_t>(
-              {std::nullopt, 200, std::nullopt}, DECIMAL(10, 2)),
+              {std::nullopt, 200, std::nullopt, 50}, DECIMAL(10, 2)),
           makeNullableFlatVector<int64_t>(
-              {300, std::nullopt, std::nullopt}, DECIMAL(10, 2)),
+              {300, std::nullopt, std::nullopt, 250}, DECIMAL(10, 2)),
       });
   std::vector<RowVectorPtr> vectors = {input};
   auto plan = exec::test::PlanBuilder()
@@ -1617,14 +1619,27 @@ TEST_F(CudfDecimalTest, decimalGreatestLeastWithNulls) {
       {"g", "l"},
       {
           makeNullableFlatVector<int64_t>(
-              {300, 200, std::nullopt}, DECIMAL(10, 2)),
+              {std::nullopt, std::nullopt, std::nullopt, 250}, DECIMAL(10, 2)),
           makeNullableFlatVector<int64_t>(
-              {100, 200, std::nullopt}, DECIMAL(10, 2)),
+              {std::nullopt, std::nullopt, std::nullopt, 50}, DECIMAL(10, 2)),
       });
 
   auto result =
       facebook::velox::exec::test::AssertQueryBuilder(plan).copyResults(pool());
   facebook::velox::test::assertEqualVectors(expected, result);
+  assertCpuAndGpuAgree(plan);
+
+  // A NULL constant beside the columns: NULL on every row, whatever the other
+  // arguments are.
+  assertCpuAndGpuAgree(
+      exec::test::PlanBuilder()
+          .values(vectors)
+          .project(
+              {"greatest(a, CAST(NULL AS DECIMAL(10, 2)), b) AS g",
+               "least(CAST(NULL AS DECIMAL(10, 2)), a) AS l",
+               "least(a, CAST('1.00' AS DECIMAL(10, 2)), "
+               "CAST(NULL AS DECIMAL(10, 2))) AS m"})
+          .planNode());
 }
 
 TEST_F(CudfDecimalTest, decimalBetween) {

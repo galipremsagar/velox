@@ -16,6 +16,8 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
+#include "velox/experimental/cudf/exec/JoinNullKeys.h"
+#include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 
@@ -29,6 +31,7 @@
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/Values.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HashJoinTestBase.h"
@@ -54,6 +57,45 @@ using facebook::velox::test::BatchMaker;
 
 namespace {
 
+// Patch 148: keeps Values on the CPU, so that its host batches reach the
+// operator behind it through a CudfFromVelox, as the batches of a remote
+// exchange do.
+class HostValuesAdapter : public cudf_velox::OperatorAdapter {
+ public:
+  HostValuesAdapter() : cudf_velox::OperatorAdapter("HostValues") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return dynamic_cast<const exec::Values*>(op) != nullptr;
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& /*planNode*/,
+      exec::DriverCtx* /*ctx*/) const override {
+    return false;
+  }
+
+  bool acceptsGpuInput() const override {
+    return false;
+  }
+
+  bool producesGpuOutput() const override {
+    return false;
+  }
+
+  bool keepOperator() const override {
+    return true;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& /*planNode*/,
+      exec::DriverCtx* /*ctx*/,
+      int32_t /*operatorId*/) const override {
+    return {};
+  }
+};
+
 class HashJoinTest : public HashJoinTestBase {
  public:
   HashJoinTest() : HashJoinTestBase(TestParam(1)) {}
@@ -70,7 +112,139 @@ class HashJoinTest : public HashJoinTestBase {
     cudf_velox::unregisterCudf();
     HashJoinTestBase::TearDown();
   }
+
+  // Patch 148: keeps the Values operators of the rest of the test on the CPU
+  // (see HostValuesAdapter). TearDown() drops the adapter with the others.
+  static void keepValuesOnHost() {
+    cudf_velox::OperatorAdapterRegistry::getInstance().registerAdapterFront(
+        std::make_unique<HostValuesAdapter>());
+  }
+
+  // Patch 148: batches of (INTEGER key, BIGINT value, VARCHAR string) named
+  // 'names' whose key is NULL in every way a host batch can say so: not at
+  // all, in a few rows of a flat vector (9 of 60), in most rows of one (36
+  // of 60, the kept rows in pairs), in the base and in the wrapper of a
+  // dictionary (12 of 40), in a constant (30 of 30), and a constant that is
+  // not NULL: 87 of 260 rows. The strings are too long to be stored inline.
+  std::vector<RowVectorPtr> makeNullKeyBatches(
+      const std::vector<std::string>& names) {
+    const auto values = [&](vector_size_t size, int64_t first) {
+      return makeFlatVector<int64_t>(
+          size, [first](auto row) { return first + row; });
+    };
+    const auto strings = [&](vector_size_t size, int64_t first) {
+      return makeFlatVector<std::string>(size, [first](auto row) {
+        return fmt::format("a string too long to be inline {}", first + row);
+      });
+    };
+    return {
+        makeRowVector(
+            names,
+            {
+                makeFlatVector<int32_t>(50, [](auto row) { return row % 10; }),
+                values(50, 0),
+                strings(50, 0),
+            }),
+        makeRowVector(
+            names,
+            {
+                makeFlatVector<int32_t>(
+                    60, [](auto row) { return row % 12; }, nullEvery(7)),
+                wrapInDictionary(makeIndicesInReverse(60), values(60, 1'000)),
+                strings(60, 1'000),
+            }),
+        makeRowVector(
+            names,
+            {
+                makeFlatVector<int32_t>(
+                    60,
+                    [](auto row) { return row % 9; },
+                    [](auto row) { return row % 5 > 1; }),
+                values(60, 2'000),
+                strings(60, 2'000),
+            }),
+        makeRowVector(
+            names,
+            {
+                BaseVector::wrapInDictionary(
+                    makeNulls(40, nullEvery(9)),
+                    makeIndices(40, [](auto row) { return row % 5; }),
+                    40,
+                    makeNullableFlatVector<int32_t>(
+                        {0, 3, std::nullopt, 7, 12})),
+                values(40, 3'000),
+                strings(40, 3'000),
+            }),
+        makeRowVector(
+            names,
+            {
+                makeNullConstant(TypeKind::INTEGER, 30),
+                values(30, 4'000),
+                strings(30, 4'000),
+            }),
+        makeRowVector(
+            names,
+            {
+                makeConstant<int32_t>(4, 20),
+                values(20, 5'000),
+                strings(20, 5'000),
+            }),
+    };
+  }
 };
+
+// The rows of 'batches' with a NULL in one of the 'keyChannels' columns.
+int64_t countNullKeyRows(
+    const std::vector<RowVectorPtr>& batches,
+    const std::vector<column_index_t>& keyChannels) {
+  int64_t numRows{0};
+  for (const auto& batch : batches) {
+    for (vector_size_t row = 0; row < batch->size(); ++row) {
+      for (const auto channel : keyChannels) {
+        if (batch->childAt(channel)->isNullAt(row)) {
+          ++numRows;
+          break;
+        }
+      }
+    }
+  }
+  return numRows;
+}
+
+int64_t countRows(const std::vector<RowVectorPtr>& batches) {
+  int64_t numRows{0};
+  for (const auto& batch : batches) {
+    numRows += batch->size();
+  }
+  return numRows;
+}
+
+// The stats of the CudfFromVelox operators of 'task' taken together.
+exec::OperatorStats fromVeloxStats(const std::shared_ptr<Task>& task) {
+  const auto operatorStats = toOperatorStats(task->taskStats());
+  const auto fromVelox = operatorStats.find("CudfFromVelox");
+  return fromVelox == operatorStats.end() ? exec::OperatorStats()
+                                          : fromVelox->second;
+}
+
+// The rows the CudfFromVelox operators of 'task' dropped on the host because
+// a join key was NULL (Patch 148).
+int64_t hostDroppedNullKeyRows(const std::shared_ptr<Task>& task) {
+  const auto stats = fromVeloxStats(task);
+  const auto dropped = stats.runtimeStats.find(
+      cudf_velox::CudfFromVelox::kDroppedNullKeyRows);
+  return dropped == stats.runtimeStats.end() ? 0 : dropped->second.sum;
+}
+
+// The NULL keys the operators of type 'operatorType' of 'task' counted in
+// their input.
+int64_t numNullKeysSeen(
+    const std::shared_ptr<Task>& task,
+    const std::string& operatorType) {
+  const auto operatorStats = toOperatorStats(task->taskStats());
+  const auto stats = operatorStats.find(operatorType);
+  return stats == operatorStats.end() ? 0 : stats->second.numNullKeys;
+}
 
 class MultiThreadedHashJoinTest
     : public HashJoinTest,
@@ -248,6 +422,136 @@ TEST_F(HashJoinTest, countStarOverJoinFilterCastingVarchar) {
   operatorTypes = joinOperatorTypes(
       "try_cast(t_val as double) > u_threshold * cast('1' as double)");
   EXPECT_NE(operatorTypes.find("Cudf"), std::string::npos) << operatorTypes;
+
+  // With cudf.join_filter_varchar_cast_enabled the same CAST runs on the GPU,
+  // which casts every row of the probe side: "x", in the row the join never
+  // matches, would fail the query there, so it becomes a number first. The
+  // lambda still asserts the count of four; the join is the cuDF one.
+  probe = makeRowVector(
+      {"k", "t_val"},
+      {makeFlatVector<int32_t>({1, 2, 2, 3, 3}),
+       makeNullableFlatVector<std::string>(
+           {"0", " 6", "2.5", "-1e1", std::nullopt})});
+  const auto originalJoinFilterCast = config.joinFilterVarcharCastEnabled;
+  config.joinFilterVarcharCastEnabled = true;
+  SCOPE_EXIT {
+    config.joinFilterVarcharCastEnabled = originalJoinFilterCast;
+  };
+  operatorTypes = joinOperatorTypes("cast(t_val as double) > u_threshold");
+  EXPECT_NE(operatorTypes.find("CudfHashJoinBuild "), std::string::npos)
+      << operatorTypes;
+  EXPECT_NE(operatorTypes.find("CudfHashJoinProbe "), std::string::npos)
+      << operatorTypes;
+  EXPECT_EQ(operatorTypes.find("HashBuild "), std::string::npos)
+      << operatorTypes;
+  EXPECT_EQ(operatorTypes.find("HashProbe "), std::string::npos)
+      << operatorTypes;
+}
+
+// Patch 41: the Q008 shape, TRY_CAST(r.result AS DOUBLE) > d.threshold as a
+// hash join filter over strings that spell inf. The join precomputes the cast
+// over the probe side with CastFunction, the function the key changes: with
+// cudf.varchar_cast_lenient_inf_nan_enabled the inf strings are values and
+// pass the filter, whether or not the session sets
+// cast_string_to_floating_point_lenient_inf_nan; with the key off they are
+// NULL, as Presto reads them, and a session that sets the config leaves the
+// join to the CPU, which gives the lenient count. The nan string sits in a
+// row the join never matches, so that it is cast but not compared: the cuDF
+// AST compares a NaN with the C rules, the CPU orders it above every value
+// (NaNAwareGreaterThan), a difference this patch does not touch.
+TEST_F(HashJoinTest, countStarOverJoinFilterTryCastingVarcharInfNan) {
+  cudf_velox::registerPrestoFunctions(
+      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+
+  auto probe = makeRowVector(
+      {"k", "t_result"},
+      {makeFlatVector<int32_t>({1, 2, 2, 2, 2, 3, 3}),
+       makeNullableFlatVector<std::string>(
+           {"nan", "inf", "-inf", "+INF", "1.5", "abc", std::nullopt})});
+  auto build = makeRowVector(
+      {"u_k", "u_threshold"},
+      {makeFlatVector<int32_t>({2, 2, 3}),
+       makeFlatVector<double>({1.0, 1e308, -5.0})});
+  // Pairs: the four k=2 strings x {1.0, 1e308}, "abc" and NULL x -5.0.
+  // Lenient: inf and +INF pass both thresholds, 1.5 passes 1.0, -inf, abc
+  // (NULL) and NULL pass none: five. Strict: the inf spellings are NULL: one.
+  const auto one = makeRowVector({makeFlatVector<int64_t>({1})});
+  const auto five = makeRowVector({makeFlatVector<int64_t>({5})});
+
+  // Counts the matches of the join, under the lenient session config when
+  // 'lenientSession', expecting 'expected', and returns the types of the
+  // operators that ran the join.
+  const auto joinOperatorTypes = [&](bool lenientSession,
+                                     const RowVectorPtr& expected) {
+    core::PlanNodeId joinId;
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto countPlan =
+        PlanBuilder(planNodeIdGenerator)
+            .values({probe})
+            .hashJoin(
+                {"k"},
+                {"u_k"},
+                PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+                "try_cast(t_result as double) > u_threshold",
+                {},
+                core::JoinType::kInner)
+            .capturePlanNodeId(joinId)
+            .partialAggregation({}, {"count(*)"})
+            .finalAggregation()
+            .planNode();
+    AssertQueryBuilder builder(countPlan);
+    if (lenientSession) {
+      builder.config(
+          core::QueryConfig::kCastStringToFloatingPointLenientInfNan, "true");
+    }
+    std::shared_ptr<Task> task;
+    auto result = builder.copyResults(pool(), task);
+    facebook::velox::test::assertEqualVectors(expected, result);
+    std::string operatorTypes;
+    for (const auto& pipeline : task->taskStats().pipelineStats) {
+      for (const auto& op : pipeline.operatorStats) {
+        if (op.planNodeId == joinId) {
+          operatorTypes += op.operatorType + " ";
+        }
+      }
+    }
+    return operatorTypes;
+  };
+
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto originalLenient = config.varcharCastLenientInfNanEnabled;
+  const auto originalFallback = config.allowCpuFallback;
+  SCOPE_EXIT {
+    config.varcharCastLenientInfNanEnabled = originalLenient;
+    config.allowCpuFallback = originalFallback;
+  };
+
+  // Key off: the GPU join reads the inf spellings as NULL.
+  config.varcharCastLenientInfNanEnabled = false;
+  auto operatorTypes = joinOperatorTypes(/*lenientSession=*/false, one);
+  EXPECT_NE(operatorTypes.find("CudfHashJoinProbe "), std::string::npos)
+      << operatorTypes;
+
+  // Key on: the GPU join reads them as values, with or without the session
+  // config; this fixture allows no CPU fallback, so the join is the cuDF one.
+  config.varcharCastLenientInfNanEnabled = true;
+  operatorTypes = joinOperatorTypes(/*lenientSession=*/false, five);
+  EXPECT_NE(operatorTypes.find("CudfHashJoinProbe "), std::string::npos)
+      << operatorTypes;
+  operatorTypes = joinOperatorTypes(/*lenientSession=*/true, five);
+  EXPECT_NE(operatorTypes.find("CudfHashJoinProbe "), std::string::npos)
+      << operatorTypes;
+  EXPECT_EQ(operatorTypes.find("HashProbe "), std::string::npos)
+      << operatorTypes;
+
+  // Key off under the session config: the join falls back to the CPU, which
+  // reads the spellings the way the key has the GPU read them.
+  config.varcharCastLenientInfNanEnabled = false;
+  config.allowCpuFallback = true;
+  operatorTypes = joinOperatorTypes(/*lenientSession=*/true, five);
+  EXPECT_NE(operatorTypes.find("HashProbe "), std::string::npos)
+      << operatorTypes;
+  EXPECT_EQ(operatorTypes.find("Cudf"), std::string::npos) << operatorTypes;
 }
 
 TEST_F(HashJoinTest, countStarOverLikeFilterSpanningBothSidesJoin) {
@@ -395,6 +699,743 @@ TEST_F(HashJoinTest, unsupportedTypeProjectedOutBeforeHashJoin) {
   EXPECT_EQ(operatorStats.count("HashProbe"), 1);
   EXPECT_EQ(operatorStats.count("CudfHashJoinBuild"), 0);
   EXPECT_EQ(operatorStats.count("CudfHashJoinProbe"), 0);
+}
+
+// Patch 98-operators: a MAP, which cuDF cannot hold, projected for an UNNEST
+// on the build side no longer keeps the join on the CPU. The Unnest has no
+// cuDF adapter and takes host batches, so ToCudf resumes the GPU after it
+// with a CudfFromVelox; the join's eligibility replays that rule over the
+// build pipeline alone (before, any node of the subtree with such a type
+// declined the join: G01290). A MAP handed straight to a GPU-capable operator
+// still declines it, see unsupportedTypeProjectedOutBeforeHashJoin.
+TEST_F(HashJoinTest, unnestedUnsupportedTypeBeforeHashJoinBuild) {
+  auto probe = makeRowVector({"p_key"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto build = makeRowVector(
+      {"b_key", "marker"},
+      {makeFlatVector<int64_t>({2, 3, 4}),
+       makeMapVector<int64_t, int64_t>(
+           {{{20, 200}}, {{30, 300}, {31, 310}}, {{40, 400}}})});
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto buildSource = PlanBuilder(idGenerator)
+                         .values({build})
+                         .unnest({"b_key"}, {"marker"})
+                         .project({"b_key", "marker_v AS v"})
+                         .planNode();
+  auto plan = PlanBuilder(idGenerator)
+                  .values({probe})
+                  .hashJoin(
+                      {"p_key"},
+                      {"b_key"},
+                      buildSource,
+                      "",
+                      {"p_key", "v"},
+                      core::JoinType::kInner)
+                  .planNode();
+
+  auto expected = makeRowVector(
+      {"p_key", "v"},
+      {makeFlatVector<int64_t>({2, 3, 3}),
+       makeFlatVector<int64_t>({200, 300, 310})});
+  auto task = AssertQueryBuilder(plan)
+                  .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
+                  .assertResults(expected);
+
+  const auto operatorStats = toOperatorStats(task->taskStats());
+  EXPECT_EQ(operatorStats.count("Unnest"), 1);
+  EXPECT_EQ(operatorStats.count("CudfHashJoinBuild"), 1);
+  EXPECT_EQ(operatorStats.count("CudfHashJoinProbe"), 1);
+  EXPECT_EQ(operatorStats.count("HashBuild"), 0);
+  EXPECT_EQ(operatorStats.count("HashProbe"), 0);
+}
+
+// Patch 98-operators: the same with the MAP projected one operator before the
+// Unnest (a FilterProject that keeps it beside a computed column, as the
+// telemetry plans do: G01290). That FilterProject cannot take device batches,
+// since its own output holds the MAP, so ToCudf sets no flag at it and the
+// join's replay asks the same of a consumer; the GPU resumes after the Unnest.
+TEST_F(HashJoinTest, unnestedUnsupportedTypeTwoOperatorsBeforeHashJoinBuild) {
+  auto probe = makeRowVector({"p_key"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto build = makeRowVector(
+      {"b_key", "marker"},
+      {makeFlatVector<int64_t>({2, 3, 4}),
+       makeMapVector<int64_t, int64_t>(
+           {{{20, 200}}, {{30, 300}, {31, 310}}, {{40, 400}}})});
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto buildSource = PlanBuilder(idGenerator)
+                         .values({build})
+                         .project({"b_key", "marker", "b_key + 1 AS next_key"})
+                         .unnest({"b_key"}, {"marker"})
+                         .project({"b_key", "marker_v AS v"})
+                         .planNode();
+  auto plan = PlanBuilder(idGenerator)
+                  .values({probe})
+                  .hashJoin(
+                      {"p_key"},
+                      {"b_key"},
+                      buildSource,
+                      "",
+                      {"p_key", "v"},
+                      core::JoinType::kInner)
+                  .planNode();
+
+  auto expected = makeRowVector(
+      {"p_key", "v"},
+      {makeFlatVector<int64_t>({2, 3, 3}),
+       makeFlatVector<int64_t>({200, 300, 310})});
+  auto task = AssertQueryBuilder(plan)
+                  .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, true)
+                  .assertResults(expected);
+
+  const auto operatorStats = toOperatorStats(task->taskStats());
+  EXPECT_EQ(operatorStats.count("Unnest"), 1);
+  EXPECT_EQ(operatorStats.count("FilterProject"), 1);
+  EXPECT_EQ(operatorStats.count("CudfFilterProject"), 1);
+  EXPECT_EQ(operatorStats.count("CudfHashJoinBuild"), 1);
+  EXPECT_EQ(operatorStats.count("CudfHashJoinProbe"), 1);
+  EXPECT_EQ(operatorStats.count("HashBuild"), 0);
+  EXPECT_EQ(operatorStats.count("HashProbe"), 0);
+}
+
+// Patch 148: which producers may drop their rows with a NULL join key, and in
+// which of their columns the key is. Reads the plan alone.
+TEST_F(HashJoinTest, deadNullJoinKeysOfProducer) {
+  auto probe = makeRowVector(
+      {"pk", "pv"},
+      {makeFlatVector<int32_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  auto build = makeRowVector(
+      {"bv", "bk", "bk2"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<int32_t>({1, 2}),
+       makeFlatVector<int32_t>({3, 4})});
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  using Channels = std::vector<column_index_t>;
+
+  {
+    SCOPED_TRACE("Straight into the build side");
+    core::PlanNodeId buildId;
+    core::PlanNodeId joinId;
+    auto buildSide = PlanBuilder(idGenerator)
+                         .values({build})
+                         .capturePlanNodeId(buildId)
+                         .planNode();
+    auto plan = PlanBuilder(idGenerator)
+                    .values({probe})
+                    .hashJoin({"pk"}, {"bk"}, buildSide, "", {"pk", "bv"})
+                    .capturePlanNodeId(joinId)
+                    .planNode();
+    const auto keys = cudf_velox::findDeadNullJoinKeys(plan, buildId);
+    ASSERT_TRUE(keys.has_value());
+    EXPECT_TRUE(keys->buildSide);
+    EXPECT_EQ(keys->joinNodeId, joinId);
+    EXPECT_EQ(keys->consumerNodeId, joinId);
+    EXPECT_EQ(keys->keyChannels, Channels({1}));
+
+    EXPECT_FALSE(
+        cudf_velox::findDeadNullJoinKeys(plan, "no-such-id").has_value());
+    // The rows of the join itself leave the plan.
+    EXPECT_FALSE(cudf_velox::findDeadNullJoinKeys(plan, joinId).has_value());
+    EXPECT_FALSE(
+        cudf_velox::findDeadNullJoinKeys(nullptr, buildId).has_value());
+  }
+  {
+    SCOPED_TRACE("Through a renaming projection and a local partition");
+    // The shape of a partitioned join in a Presto fragment: remote exchange,
+    // the local exchange's column projection, the local exchange, the build.
+    core::PlanNodeId buildId;
+    core::PlanNodeId projectId;
+    core::PlanNodeId joinId;
+    auto buildSide = PlanBuilder(idGenerator)
+                         .values({build})
+                         .capturePlanNodeId(buildId)
+                         .project({"bk2 AS u_k2", "bk AS u_k", "bv AS u_v"})
+                         .capturePlanNodeId(projectId)
+                         .localPartition({"u_k"})
+                         .planNode();
+    auto plan =
+        PlanBuilder(idGenerator)
+            .values({probe})
+            .hashJoin(
+                {"pk", "pk"}, {"u_k", "u_k2"}, buildSide, "", {"pk", "u_v"})
+            .capturePlanNodeId(joinId)
+            .planNode();
+    const auto keys = cudf_velox::findDeadNullJoinKeys(plan, buildId);
+    ASSERT_TRUE(keys.has_value());
+    EXPECT_TRUE(keys->buildSide);
+    EXPECT_EQ(keys->joinNodeId, joinId);
+    EXPECT_EQ(keys->consumerNodeId, projectId);
+    // u_k is column 1 and u_k2 column 2 of the Values node.
+    EXPECT_EQ(keys->keyChannels, Channels({1, 2}));
+
+    // A producer further up sees the projected columns.
+    const auto projectedKeys =
+        cudf_velox::findDeadNullJoinKeys(plan, projectId);
+    ASSERT_TRUE(projectedKeys.has_value());
+    EXPECT_EQ(projectedKeys->keyChannels, Channels({1, 0}));
+  }
+  {
+    SCOPED_TRACE("A key used twice is one column");
+    core::PlanNodeId buildId;
+    auto buildSide = PlanBuilder(idGenerator)
+                         .values({build})
+                         .capturePlanNodeId(buildId)
+                         .planNode();
+    auto plan = PlanBuilder(idGenerator)
+                    .values({probe})
+                    .hashJoin({"pk", "pk"}, {"bk", "bk"}, buildSide, "", {"pk"})
+                    .planNode();
+    const auto keys = cudf_velox::findDeadNullJoinKeys(plan, buildId);
+    ASSERT_TRUE(keys.has_value());
+    EXPECT_EQ(keys->keyChannels, Channels({1}));
+  }
+  {
+    SCOPED_TRACE("Join types");
+    struct JoinCase {
+      core::JoinType joinType;
+      bool nullAware;
+      std::vector<std::string> outputLayout;
+      // Whether a build row with a NULL key is dead for the join.
+      bool buildDead;
+      // Whether a probe row with a NULL key is dead for the join.
+      bool probeDead;
+    };
+    const std::vector<JoinCase> joinCases = {
+        {core::JoinType::kInner, false, {"pk", "bv"}, true, true},
+        {core::JoinType::kLeft, false, {"pk", "bv"}, true, false},
+        {core::JoinType::kLeftSemiFilter, false, {"pk"}, true, true},
+        {core::JoinType::kLeftSemiProject, false, {"pk", "match"}, true, false},
+        {core::JoinType::kRightSemiFilter, false, {"bv"}, true, false},
+        {core::JoinType::kAnti, false, {"pk"}, true, false},
+        {core::JoinType::kRight, false, {"pk", "bv"}, false, false},
+        {core::JoinType::kFull, false, {"pk", "bv"}, false, false},
+        {core::JoinType::kAnti, true, {"pk"}, false, false},
+        {core::JoinType::kLeftSemiProject, true, {"pk", "match"}, false, false},
+    };
+    for (const auto& joinCase : joinCases) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{} nullAware {}",
+              core::JoinTypeName::toName(joinCase.joinType),
+              joinCase.nullAware));
+      core::PlanNodeId buildId;
+      core::PlanNodeId probeId;
+      auto buildSide = PlanBuilder(idGenerator)
+                           .values({build})
+                           .capturePlanNodeId(buildId)
+                           .planNode();
+      auto plan = PlanBuilder(idGenerator)
+                      .values({probe})
+                      .capturePlanNodeId(probeId)
+                      .hashJoin(
+                          {"pk"},
+                          {"bk"},
+                          buildSide,
+                          "",
+                          joinCase.outputLayout,
+                          joinCase.joinType,
+                          joinCase.nullAware)
+                      .planNode();
+      const auto buildKeys = cudf_velox::findDeadNullJoinKeys(plan, buildId);
+      EXPECT_EQ(buildKeys.has_value(), joinCase.buildDead);
+      if (buildKeys.has_value()) {
+        EXPECT_TRUE(buildKeys->buildSide);
+        EXPECT_EQ(buildKeys->keyChannels, Channels({1}));
+      }
+      const auto probeKeys = cudf_velox::findDeadNullJoinKeys(plan, probeId);
+      EXPECT_EQ(probeKeys.has_value(), joinCase.probeDead);
+      if (probeKeys.has_value()) {
+        EXPECT_FALSE(probeKeys->buildSide);
+        EXPECT_EQ(probeKeys->keyChannels, Channels({0}));
+      }
+    }
+  }
+  {
+    SCOPED_TRACE("A join that compares NULL keys as values");
+    core::PlanNodeId buildId;
+    core::PlanNodeId probeId;
+    auto buildSide = PlanBuilder(idGenerator)
+                         .values({build})
+                         .capturePlanNodeId(buildId)
+                         .planNode();
+    auto plan = PlanBuilder(idGenerator)
+                    .values({probe})
+                    .capturePlanNodeId(probeId)
+                    .hashJoin(
+                        {"pk"},
+                        {"bk"},
+                        buildSide,
+                        "",
+                        {"pk", "bv"},
+                        core::JoinType::kInner,
+                        /*nullAware=*/false,
+                        /*nullAsValue=*/true)
+                    .planNode();
+    EXPECT_FALSE(cudf_velox::findDeadNullJoinKeys(plan, buildId).has_value());
+    EXPECT_FALSE(cudf_velox::findDeadNullJoinKeys(plan, probeId).has_value());
+  }
+  {
+    SCOPED_TRACE("Nodes the rows do not pass untouched");
+    // A computed projection, a filter and an aggregation between the
+    // producer and the build side; the projection is refused although the
+    // key itself is a plain column of it.
+    const std::vector<std::function<void(PlanBuilder&)>> refused = {
+        [](PlanBuilder& builder) {
+          builder.project({"bk", "bv + 1 AS bv"});
+        },
+        [](PlanBuilder& builder) { builder.filter("bv > 0"); },
+        [](PlanBuilder& builder) {
+          builder.singleAggregation({"bk"}, {"max(bv) AS bv"});
+        },
+    };
+    for (const auto& addNode : refused) {
+      core::PlanNodeId buildId;
+      PlanBuilder buildBuilder(idGenerator);
+      buildBuilder.values({build}).capturePlanNodeId(buildId);
+      addNode(buildBuilder);
+      auto plan = PlanBuilder(idGenerator)
+                      .values({probe})
+                      .hashJoin(
+                          {"pk"},
+                          {"bk"},
+                          buildBuilder.planNode(),
+                          "",
+                          {"pk", "bv"})
+                      .planNode();
+      EXPECT_FALSE(cudf_velox::findDeadNullJoinKeys(plan, buildId).has_value())
+          << plan->toString(true, true);
+    }
+  }
+  {
+    SCOPED_TRACE("Probe side through a projection");
+    core::PlanNodeId probeId;
+    auto buildSide = PlanBuilder(idGenerator).values({build}).planNode();
+    auto plan = PlanBuilder(idGenerator)
+                    .values({probe})
+                    .capturePlanNodeId(probeId)
+                    .project({"pv AS t_v", "pk AS t_k"})
+                    .hashJoin({"t_k"}, {"bk"}, buildSide, "", {"t_k", "bv"})
+                    .planNode();
+    const auto keys = cudf_velox::findDeadNullJoinKeys(plan, probeId);
+    ASSERT_TRUE(keys.has_value());
+    EXPECT_FALSE(keys->buildSide);
+    EXPECT_EQ(keys->keyChannels, Channels({0}));
+  }
+}
+
+// Patch 148: build rows with a NULL key that arrive as host batches (here
+// from a Values kept on the CPU, in production from a remote exchange) are
+// dropped by CudfFromVelox before the device copy, for the join types where
+// such a row can neither match nor be output, and reach the device for the
+// others.
+TEST_F(HashJoinTest, hostDropsNullBuildKeys) {
+  keepValuesOnHost();
+  // 'u' has a NULL key in flat, dictionary and constant encodings; the keys
+  // of 't' are never NULL, so every dropped row is a build row.
+  const auto buildVectors = makeNullKeyBatches({"bk", "bv", "bs"});
+  const std::vector<RowVectorPtr> probeVectors = {
+      makeRowVector(
+          {"pk", "pv"},
+          {makeFlatVector<int32_t>(40, [](auto row) { return row % 16; }),
+           makeFlatVector<int64_t>(40, [](auto row) { return row; })}),
+      makeRowVector(
+          {"pk", "pv"},
+          {makeFlatVector<int32_t>(25, [](auto row) { return 20 - row; }),
+           makeFlatVector<int64_t>(25, [](auto row) { return 100 + row; })}),
+  };
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+  const auto numBuildRows = countRows(buildVectors);
+  const auto numProbeRows = countRows(probeVectors);
+  const auto numNullKeyRows = countNullKeyRows(buildVectors, {0});
+  ASSERT_EQ(numNullKeyRows, 87);
+
+  struct JoinCase {
+    core::JoinType joinType;
+    std::vector<std::string> outputLayout;
+    std::string referenceQuery;
+    // Whether a build row with a NULL key is dead for the join.
+    bool nullKeysAreDead;
+  };
+  const std::vector<JoinCase> joinCases = {
+      {core::JoinType::kInner,
+       {"pk", "pv", "u_v", "u_s"},
+       "SELECT t.pk, t.pv, u.bv, u.bs FROM t JOIN u ON t.pk = u.bk",
+       true},
+      {core::JoinType::kLeft,
+       {"pk", "pv", "u_v", "u_s"},
+       "SELECT t.pk, t.pv, u.bv, u.bs FROM t LEFT JOIN u ON t.pk = u.bk",
+       true},
+      {core::JoinType::kLeftSemiFilter,
+       {"pk", "pv"},
+       "SELECT t.pk, t.pv FROM t "
+       "WHERE EXISTS (SELECT 1 FROM u WHERE u.bk = t.pk)",
+       true},
+      {core::JoinType::kLeftSemiProject,
+       {"pk", "pv", "match"},
+       "SELECT t.pk, t.pv, EXISTS (SELECT 1 FROM u WHERE u.bk = t.pk) FROM t",
+       true},
+      {core::JoinType::kRightSemiFilter,
+       {"u_k", "u_v", "u_s"},
+       "SELECT u.bk, u.bv, u.bs FROM u "
+       "WHERE EXISTS (SELECT 1 FROM t WHERE t.pk = u.bk)",
+       true},
+      {core::JoinType::kAnti,
+       {"pk", "pv"},
+       "SELECT t.pk, t.pv FROM t "
+       "WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.bk = t.pk)",
+       true},
+      {core::JoinType::kRight,
+       {"pk", "pv", "u_k", "u_v", "u_s"},
+       "SELECT t.pk, t.pv, u.bk, u.bv, u.bs FROM t "
+       "RIGHT JOIN u ON t.pk = u.bk",
+       false},
+      {core::JoinType::kFull,
+       {"pk", "pv", "u_k", "u_v", "u_s"},
+       "SELECT t.pk, t.pv, u.bk, u.bv, u.bs FROM t "
+       "FULL OUTER JOIN u ON t.pk = u.bk",
+       false},
+  };
+
+  // Values -> CudfFromVelox -> projection -> [local partition] -> build.
+  const auto makePlan = [&](const JoinCase& joinCase, bool localPartition) {
+    auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    PlanBuilder buildBuilder(idGenerator);
+    buildBuilder.values(buildVectors)
+        .project({"bs AS u_s", "bk AS u_k", "bv AS u_v"});
+    if (localPartition) {
+      buildBuilder.localPartition({"u_k"});
+    }
+    return PlanBuilder(idGenerator)
+        .values(probeVectors)
+        .hashJoin(
+            {"pk"},
+            {"u_k"},
+            buildBuilder.planNode(),
+            "",
+            joinCase.outputLayout,
+            joinCase.joinType)
+        .planNode();
+  };
+
+  for (const auto& joinCase : joinCases) {
+    for (const bool localPartition : {false, true}) {
+      // One host batch per device batch, and every host batch of a driver in
+      // one device batch.
+      for (const auto* batchRows : {"1", "100000"}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "{} localPartition {} batchRows {}",
+                core::JoinTypeName::toName(joinCase.joinType),
+                localPartition,
+                batchRows));
+        const auto plan = makePlan(joinCase, localPartition);
+        const auto task =
+            AssertQueryBuilder(plan, duckDbQueryRunner_)
+                .maxDrivers(localPartition ? 3 : 1)
+                .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, batchRows)
+                .assertResults(joinCase.referenceQuery);
+
+        const auto numDropped = joinCase.nullKeysAreDead ? numNullKeyRows : 0;
+        EXPECT_EQ(hostDroppedNullKeyRows(task), numDropped);
+        // What CudfFromVelox took in and what it handed to the device.
+        const auto stats = fromVeloxStats(task);
+        EXPECT_EQ(
+            static_cast<int64_t>(stats.inputPositions),
+            numBuildRows + numProbeRows);
+        EXPECT_EQ(
+            static_cast<int64_t>(stats.outputPositions),
+            numBuildRows + numProbeRows - numDropped);
+        // The build operator counts the NULL keys it receives: none after
+        // the host drop, all of them when the rows must reach it.
+        EXPECT_EQ(
+            numNullKeysSeen(task, "CudfHashJoinBuild"),
+            numNullKeyRows - numDropped);
+      }
+    }
+  }
+
+  {
+    SCOPED_TRACE("Host drop switched off");
+    auto& config = cudf_velox::CudfConfig::getInstance();
+    const auto saved = config.joinHostDropNullKeys;
+    config.joinHostDropNullKeys = false;
+    SCOPE_EXIT {
+      config.joinHostDropNullKeys = saved;
+    };
+    const auto task =
+        AssertQueryBuilder(makePlan(joinCases[0], true), duckDbQueryRunner_)
+            .maxDrivers(3)
+            .assertResults(joinCases[0].referenceQuery);
+    EXPECT_EQ(hostDroppedNullKeyRows(task), 0);
+    // The device-side drop of Patch 142 takes over.
+    EXPECT_EQ(numNullKeysSeen(task, "CudfHashJoinBuild"), numNullKeyRows);
+  }
+  {
+    SCOPED_TRACE("Build-side drop switched off");
+    auto& config = cudf_velox::CudfConfig::getInstance();
+    const auto saved = config.joinBuildDropNullKeys;
+    config.joinBuildDropNullKeys = false;
+    SCOPE_EXIT {
+      config.joinBuildDropNullKeys = saved;
+    };
+    const auto task =
+        AssertQueryBuilder(makePlan(joinCases[0], false), duckDbQueryRunner_)
+            .assertResults(joinCases[0].referenceQuery);
+    EXPECT_EQ(hostDroppedNullKeyRows(task), 0);
+    EXPECT_EQ(numNullKeysSeen(task, "CudfHashJoinBuild"), numNullKeyRows);
+  }
+}
+
+// Patch 148: a multi-key join drops the host build rows with a NULL in any
+// of its keys, whatever the encoding of each key.
+TEST_F(HashJoinTest, hostDropsBuildRowsWithOneNullKey) {
+  keepValuesOnHost();
+  constexpr vector_size_t kBuildRows = 120;
+  // k1 is NULL in every 4th row, k2 (a dictionary) in every 6th: a row may
+  // have a NULL in the first key, the second or both.
+  const std::vector<RowVectorPtr> buildVectors = {
+      makeRowVector(
+          {"bk1", "bk2", "bv"},
+          {makeFlatVector<int32_t>(
+               kBuildRows, [](auto row) { return row % 8; }, nullEvery(4)),
+           BaseVector::wrapInDictionary(
+               makeNulls(kBuildRows, nullEvery(6)),
+               makeIndices(kBuildRows, [](auto row) { return row % 3; }),
+               kBuildRows,
+               makeFlatVector<std::string>({"red", "green", "blue"})),
+           makeFlatVector<int64_t>(kBuildRows, [](auto row) { return row; })}),
+      // The second key is a NULL constant: no row survives.
+      makeRowVector(
+          {"bk1", "bk2", "bv"},
+          {makeFlatVector<int32_t>(30, [](auto row) { return row % 8; }),
+           makeNullConstant(TypeKind::VARCHAR, 30),
+           makeFlatVector<int64_t>(30, [](auto row) { return 1'000 + row; })}),
+  };
+  const std::vector<RowVectorPtr> probeVectors = {
+      makeRowVector(
+          {"pk1", "pk2", "pv"},
+          {makeFlatVector<int32_t>(60, [](auto row) { return row % 10; }),
+           makeFlatVector<std::string>(
+               60,
+               [](auto row) {
+                 return std::string(row % 4 == 0 ? "red" : "blue");
+               }),
+           makeFlatVector<int64_t>(60, [](auto row) { return row; })}),
+  };
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+  const auto numNullKeyRows = countNullKeyRows(buildVectors, {0, 1});
+  // 30 + 20 - 10 rows of the first batch and the whole second batch.
+  ASSERT_EQ(numNullKeyRows, 70);
+
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(idGenerator)
+                  .values(probeVectors)
+                  .hashJoin(
+                      {"pk1", "pk2"},
+                      {"bk1", "bk2"},
+                      PlanBuilder(idGenerator).values(buildVectors).planNode(),
+                      "",
+                      {"pk1", "pk2", "pv", "bv"})
+                  .planNode();
+  for (const auto* batchRows : {"1", "100000"}) {
+    SCOPED_TRACE(fmt::format("batchRows {}", batchRows));
+    const auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, batchRows)
+            .assertResults(
+                "SELECT t.pk1, t.pk2, t.pv, u.bv FROM t JOIN u "
+                "ON t.pk1 = u.bk1 AND t.pk2 = u.bk2");
+    EXPECT_EQ(hostDroppedNullKeyRows(task), numNullKeyRows);
+    EXPECT_EQ(numNullKeysSeen(task, "CudfHashJoinBuild"), 0);
+  }
+}
+
+// Patch 148: a host batch that loses most of its rows is buffered as a copy
+// of the rows it keeps, and such a copy takes host memory however few rows it
+// has. CudfFromVelox makes a device batch of what it has buffered at
+// kMaxPackedBatches copies, whatever the row target.
+TEST_F(HashJoinTest, hostDropBoundsBufferedCopies) {
+  keepValuesOnHost();
+  constexpr auto kMaxPackedBatches =
+      static_cast<int32_t>(cudf_velox::CudfFromVelox::kMaxPackedBatches);
+  constexpr int32_t kNumBuildBatches = 2 * kMaxPackedBatches + 88;
+  constexpr vector_size_t kBuildBatchRows = 4;
+  constexpr vector_size_t kProbeRows = 40;
+  // Every build batch keeps one row of four; its string is too long to be
+  // stored inline.
+  std::vector<RowVectorPtr> buildVectors;
+  buildVectors.reserve(kNumBuildBatches);
+  for (int32_t i = 0; i < kNumBuildBatches; ++i) {
+    buildVectors.push_back(
+        makeRowVector(
+            {"bk", "bv", "bs"},
+            {
+                makeFlatVector<int32_t>(
+                    kBuildBatchRows,
+                    [i](auto /*row*/) { return i % 12; },
+                    [](auto row) { return row != 2; }),
+                makeFlatVector<int64_t>(
+                    kBuildBatchRows, [i](auto row) { return 10 * i + row; }),
+                makeFlatVector<std::string>(
+                    kBuildBatchRows,
+                    [i](auto row) {
+                      return fmt::format(
+                          "a string too long to be inline {}", 10 * i + row);
+                    }),
+            }));
+  }
+  const std::vector<RowVectorPtr> probeVectors = {
+      makeRowVector(
+          {"pk", "pv"},
+          {makeFlatVector<int32_t>(
+               kProbeRows, [](auto row) { return row % 16; }),
+           makeFlatVector<int64_t>(kProbeRows, [](auto row) { return row; })}),
+  };
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(idGenerator)
+                  .values(probeVectors)
+                  .hashJoin(
+                      {"pk"},
+                      {"bk"},
+                      PlanBuilder(idGenerator).values(buildVectors).planNode(),
+                      "",
+                      {"pk", "pv", "bv", "bs"})
+                  .planNode();
+  // A row target that the kept rows never reach: only the number of buffered
+  // copies and the end of the input make a device batch.
+  const auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1000000")
+          .assertResults(
+              "SELECT t.pk, t.pv, u.bv, u.bs FROM t JOIN u ON t.pk = u.bk");
+  EXPECT_EQ(
+      hostDroppedNullKeyRows(task), (kBuildBatchRows - 1) * kNumBuildBatches);
+  const auto stats = fromVeloxStats(task);
+  EXPECT_EQ(
+      static_cast<int64_t>(stats.outputPositions),
+      kNumBuildBatches + kProbeRows);
+  // The build side makes a device batch at every kMaxPackedBatches copies and
+  // one of the rest at the end of its input, the probe side one of its only
+  // batch.
+  const int64_t numBuildDeviceBatches =
+      (kNumBuildBatches + kMaxPackedBatches - 1) / kMaxPackedBatches;
+  EXPECT_EQ(
+      static_cast<int64_t>(stats.outputVectors), numBuildDeviceBatches + 1);
+}
+
+// Patch 148: probe rows with a NULL key that arrive as host batches are
+// dropped before the device copy for inner and left semi filter joins only:
+// every other join type outputs them or is not claimed.
+TEST_F(HashJoinTest, hostDropsNullProbeKeys) {
+  keepValuesOnHost();
+  // 't' has a NULL key in flat, dictionary and constant encodings; the keys
+  // of 'u' are never NULL, so every dropped row is a probe row.
+  const auto probeVectors = makeNullKeyBatches({"pk", "pv", "ps"});
+  const std::vector<RowVectorPtr> buildVectors = {
+      makeRowVector(
+          {"bk", "bv"},
+          {makeFlatVector<int32_t>(30, [](auto row) { return row % 6; }),
+           makeFlatVector<int64_t>(30, [](auto row) { return row; })}),
+  };
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+  const auto numProbeRows = countRows(probeVectors);
+  const auto numBuildRows = countRows(buildVectors);
+  const auto numNullKeyRows = countNullKeyRows(probeVectors, {0});
+  ASSERT_EQ(numNullKeyRows, 87);
+
+  struct JoinCase {
+    core::JoinType joinType;
+    std::vector<std::string> outputLayout;
+    std::string referenceQuery;
+    // Whether a probe row with a NULL key is dropped on the host.
+    bool dropsNullKeys;
+  };
+  const std::vector<JoinCase> joinCases = {
+      {core::JoinType::kInner,
+       {"t_k", "t_v", "t_s", "bv"},
+       "SELECT t.pk, t.pv, t.ps, u.bv FROM t JOIN u ON t.pk = u.bk",
+       true},
+      {core::JoinType::kLeftSemiFilter,
+       {"t_k", "t_v", "t_s"},
+       "SELECT t.pk, t.pv, t.ps FROM t "
+       "WHERE EXISTS (SELECT 1 FROM u WHERE u.bk = t.pk)",
+       true},
+      {core::JoinType::kLeft,
+       {"t_k", "t_v", "t_s", "bv"},
+       "SELECT t.pk, t.pv, t.ps, u.bv FROM t LEFT JOIN u ON t.pk = u.bk",
+       false},
+      {core::JoinType::kFull,
+       {"t_k", "t_v", "t_s", "bv"},
+       "SELECT t.pk, t.pv, t.ps, u.bv FROM t FULL OUTER JOIN u ON t.pk = u.bk",
+       false},
+      {core::JoinType::kAnti,
+       {"t_k", "t_v", "t_s"},
+       "SELECT t.pk, t.pv, t.ps FROM t "
+       "WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.bk = t.pk)",
+       false},
+      {core::JoinType::kLeftSemiProject,
+       {"t_k", "t_v", "t_s", "match"},
+       "SELECT t.pk, t.pv, t.ps, EXISTS (SELECT 1 FROM u WHERE u.bk = t.pk) "
+       "FROM t",
+       false},
+  };
+
+  // Values -> CudfFromVelox -> projection -> probe.
+  const auto makePlan = [&](const JoinCase& joinCase) {
+    auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    return PlanBuilder(idGenerator)
+        .values(probeVectors)
+        .project({"ps AS t_s", "pv AS t_v", "pk AS t_k"})
+        .hashJoin(
+            {"t_k"},
+            {"bk"},
+            PlanBuilder(idGenerator).values(buildVectors).planNode(),
+            "",
+            joinCase.outputLayout,
+            joinCase.joinType)
+        .planNode();
+  };
+
+  for (const auto& joinCase : joinCases) {
+    for (const auto* batchRows : {"1", "100000"}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "{} batchRows {}",
+              core::JoinTypeName::toName(joinCase.joinType),
+              batchRows));
+      const auto task =
+          AssertQueryBuilder(makePlan(joinCase), duckDbQueryRunner_)
+              .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, batchRows)
+              .assertResults(joinCase.referenceQuery);
+      const auto numDropped = joinCase.dropsNullKeys ? numNullKeyRows : 0;
+      EXPECT_EQ(hostDroppedNullKeyRows(task), numDropped);
+      const auto stats = fromVeloxStats(task);
+      EXPECT_EQ(
+          static_cast<int64_t>(stats.inputPositions),
+          numBuildRows + numProbeRows);
+      EXPECT_EQ(
+          static_cast<int64_t>(stats.outputPositions),
+          numBuildRows + numProbeRows - numDropped);
+    }
+  }
+
+  {
+    SCOPED_TRACE("Probe-side drop switched off");
+    auto& config = cudf_velox::CudfConfig::getInstance();
+    const auto saved = config.joinProbeDropNullKeys;
+    config.joinProbeDropNullKeys = false;
+    SCOPE_EXIT {
+      config.joinProbeDropNullKeys = saved;
+    };
+    const auto task =
+        AssertQueryBuilder(makePlan(joinCases[0]), duckDbQueryRunner_)
+            .assertResults(joinCases[0].referenceQuery);
+    EXPECT_EQ(hostDroppedNullKeyRows(task), 0);
+  }
 }
 
 TEST_P(MultiThreadedHashJoinTest, bigintArray) {
@@ -1914,8 +2955,7 @@ TEST_P(MultiThreadedHashJoinTest, antiJoin) {
       .run();
 
   std::vector<std::string> filters({
-      "u1 > t1",
-      "u1 * t1 > 0",
+      "u1 > t1", "u1 * t1 > 0",
       // This filter is true on rows without a match. It should not prevent
       // the row from being returned.
       // Disabling this because coalesce is not supported in cudf.
@@ -2344,6 +3384,287 @@ TEST_P(MultiThreadedHashJoinTest, leftJoinBatchedBuildWithNonAstFilter) {
           "ON t.t0 = u.u0 AND lower(t.t1) = lower(u.u1)")
       .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "10")
       .run();
+}
+
+namespace {
+
+// Probe and build vectors of the budgeted-probe tests: 4,096 probe rows over
+// 64 keys plus 64 probe rows with keys no build row has, and 16 build rows per
+// key plus 32 build rows with keys no probe row has, so an unfiltered join
+// produces 65,536 pairs. Each side carries a string column, whose gather is
+// where an oversized batch used to fail, and an integer column for filters.
+std::vector<RowVectorPtr> makeBudgetedProbeVectors(
+    facebook::velox::test::VectorMaker& vectorMaker) {
+  constexpr int32_t kNumKeys = 64;
+  constexpr int32_t kMatchedProbeRows = 4'096;
+  constexpr int32_t kProbeRows = kMatchedProbeRows + 64;
+  return {vectorMaker.rowVector(
+      {"c0", "c1", "c2"},
+      {
+          vectorMaker.flatVector<int32_t>(
+              kProbeRows,
+              [](auto row) {
+                return row < kMatchedProbeRows ? row % kNumKeys : 1'000 + row;
+              }),
+          vectorMaker.flatVector<std::string>(
+              kProbeRows,
+              [](auto row) { return fmt::format("probe-{}", row); }),
+          vectorMaker.flatVector<int32_t>(
+              kProbeRows, [](auto row) { return row; }),
+      })};
+}
+
+std::vector<RowVectorPtr> makeBudgetedBuildVectors(
+    facebook::velox::test::VectorMaker& vectorMaker) {
+  constexpr int32_t kNumKeys = 64;
+  constexpr int32_t kMatchedBuildRows = kNumKeys * 16;
+  constexpr int32_t kBuildRows = kMatchedBuildRows + 32;
+  return {vectorMaker.rowVector(
+      {"u_c0", "u_c1", "u_c2"},
+      {
+          vectorMaker.flatVector<int32_t>(
+              kBuildRows,
+              [](auto row) {
+                return row < kMatchedBuildRows ? row % kNumKeys : 2'000 + row;
+              }),
+          vectorMaker.flatVector<std::string>(
+              kBuildRows,
+              [](auto row) {
+                return row % 3 == 0 ? fmt::format("PROBE-{}", row)
+                                    : fmt::format("build-{}", row);
+              }),
+          vectorMaker.flatVector<int32_t>(
+              kBuildRows, [](auto row) { return row; }),
+      })};
+}
+
+} // namespace
+
+// Patch 55: a probe batch whose join pairs exceed cudf.join_max_pairs_per_batch
+// is joined in ranges of probe rows, one range per output step, and the
+// gathered rows are emitted in batches of cudf.join_output_batch_bytes. With a
+// budget of 4,096 pairs the 65,536 pairs take 16 ranges, and with 64 KiB
+// output batches of rows holding two strings each range takes several
+// batches. Every join type must produce the reference rows, including the
+// unmatched probe rows of the left and full joins, which a left join without
+// filter gets from the partitioned left join itself, and the unmatched build
+// rows of the right and full joins, whose matched flags are set range by
+// range.
+TEST_F(HashJoinTest, budgetedProbeRanges) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedPairs = cudfConfig.joinMaxPairsPerBatch;
+  const auto savedBytes = cudfConfig.joinOutputBatchBytes;
+  cudfConfig.joinMaxPairsPerBatch = 1 << 12;
+  cudfConfig.joinOutputBatchBytes = 1 << 16;
+  SCOPE_EXIT {
+    cudfConfig.joinMaxPairsPerBatch = savedPairs;
+    cudfConfig.joinOutputBatchBytes = savedBytes;
+  };
+
+  struct JoinCase {
+    core::JoinType joinType;
+    std::string joinTypeSql;
+  };
+  const std::vector<JoinCase> joinCases = {
+      {core::JoinType::kInner, "JOIN"},
+      {core::JoinType::kLeft, "LEFT JOIN"},
+      {core::JoinType::kRight, "RIGHT JOIN"},
+      {core::JoinType::kFull, "FULL OUTER JOIN"},
+  };
+  for (const auto& joinCase : joinCases) {
+    SCOPED_TRACE(joinCase.joinTypeSql);
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .injectSpill(false)
+        .numDrivers(1)
+        .probeKeys({"c0"})
+        .probeVectors(makeBudgetedProbeVectors(vectorMaker_))
+        .buildKeys({"u_c0"})
+        .buildVectors(makeBudgetedBuildVectors(vectorMaker_))
+        .joinType(joinCase.joinType)
+        .joinOutputLayout({"c0", "c1", "u_c0", "u_c1"})
+        .referenceQuery(fmt::format(
+            "SELECT t.c0, t.c1, u.u_c0, u.u_c1 FROM t {} u ON t.c0 = u.u_c0",
+            joinCase.joinTypeSql))
+        .run();
+  }
+}
+
+// Patch 55: the filtered variants of the budgeted probe. The AST filter
+// reduces each range's pairs before the lazy gather and feeds the probe and
+// build match trackers range by range; the non-AST filter (lower() has no cuDF
+// AST form) materializes each range in bounded chunks and tracks the probe
+// rows that pass through its callback.
+TEST_F(HashJoinTest, budgetedProbeRangesWithFilters) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedPairs = cudfConfig.joinMaxPairsPerBatch;
+  const auto savedBytes = cudfConfig.joinOutputBatchBytes;
+  cudfConfig.joinMaxPairsPerBatch = 1 << 12;
+  cudfConfig.joinOutputBatchBytes = 1 << 16;
+  SCOPE_EXIT {
+    cudfConfig.joinMaxPairsPerBatch = savedPairs;
+    cudfConfig.joinOutputBatchBytes = savedBytes;
+  };
+
+  struct JoinCase {
+    core::JoinType joinType;
+    std::string joinTypeSql;
+    std::string filter;
+    std::string filterSql;
+  };
+  const std::string astFilter = "(c2 + u_c2) % 3 = 1";
+  const std::string astFilterSql = "(t.c2 + u.u_c2) % 3 = 1";
+  const std::string nonAstFilter = "lower(c1) = lower(u_c1)";
+  const std::string nonAstFilterSql = "lower(t.c1) = lower(u.u_c1)";
+  const std::vector<JoinCase> joinCases = {
+      {core::JoinType::kInner, "JOIN", astFilter, astFilterSql},
+      {core::JoinType::kInner, "JOIN", nonAstFilter, nonAstFilterSql},
+      {core::JoinType::kLeft, "LEFT JOIN", astFilter, astFilterSql},
+      {core::JoinType::kLeft, "LEFT JOIN", nonAstFilter, nonAstFilterSql},
+      {core::JoinType::kRight, "RIGHT JOIN", astFilter, astFilterSql},
+      {core::JoinType::kFull, "FULL OUTER JOIN", astFilter, astFilterSql},
+  };
+  for (const auto& joinCase : joinCases) {
+    SCOPED_TRACE(
+        fmt::format("{} ON {}", joinCase.joinTypeSql, joinCase.filter));
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .injectSpill(false)
+        .numDrivers(1)
+        .probeKeys({"c0"})
+        .probeVectors(makeBudgetedProbeVectors(vectorMaker_))
+        .buildKeys({"u_c0"})
+        .buildVectors(makeBudgetedBuildVectors(vectorMaker_))
+        .joinType(joinCase.joinType)
+        .joinFilter(joinCase.filter)
+        .joinOutputLayout({"c0", "c1", "c2", "u_c0", "u_c1", "u_c2"})
+        .referenceQuery(fmt::format(
+            "SELECT t.c0, t.c1, t.c2, u.u_c0, u.u_c1, u.u_c2 FROM t {} u "
+            "ON t.c0 = u.u_c0 AND {}",
+            joinCase.joinTypeSql,
+            joinCase.filterSql))
+        .run();
+  }
+}
+
+// Patch 55: a left semi project join reads the match flags off the key match
+// counts (no filter) or off the filtered pairs of each range (filter), never
+// off the pairs of the whole batch.
+TEST_F(HashJoinTest, budgetedProbeRangesLeftSemiProject) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedPairs = cudfConfig.joinMaxPairsPerBatch;
+  cudfConfig.joinMaxPairsPerBatch = 1 << 12;
+  SCOPE_EXIT {
+    cudfConfig.joinMaxPairsPerBatch = savedPairs;
+  };
+
+  auto probeVectors = makeBudgetedProbeVectors(vectorMaker_);
+  auto buildVectors = makeBudgetedBuildVectors(vectorMaker_);
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  struct FilterCase {
+    std::string filter;
+    std::string filterSql;
+  };
+  const std::vector<FilterCase> filterCases = {
+      {"", ""},
+      {"(c2 + u_c2) % 3 = 1", " AND (t.c2 + u.u_c2) % 3 = 1"},
+  };
+  for (const auto& filterCase : filterCases) {
+    SCOPED_TRACE(filterCase.filter);
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan = PlanBuilder(planNodeIdGenerator)
+                    .values(probeVectors)
+                    .hashJoin(
+                        {"c0"},
+                        {"u_c0"},
+                        PlanBuilder(planNodeIdGenerator)
+                            .values(buildVectors)
+                            .planNode(),
+                        filterCase.filter,
+                        {"c0", "c1", "match"},
+                        core::JoinType::kLeftSemiProject)
+                    .planNode();
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .injectSpill(false)
+        .checkSpillStats(false)
+        .planNode(plan)
+        .referenceQuery(fmt::format(
+            "SELECT t.c0, t.c1, EXISTS (SELECT * FROM u WHERE t.c0 = u.u_c0{}) "
+            "FROM t",
+            filterCase.filterSql))
+        .run();
+  }
+}
+
+// Patch 55: a single probe row with more matches than the pairs budget forms
+// a range of its own (its pairs are bounded by the build table), and its
+// output is still split into byte-bounded batches. The other probe rows match
+// nothing, so the left join emits them with NULL build columns after the hot
+// row's ranges.
+TEST_F(HashJoinTest, budgetedProbeHotKeyRow) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedPairs = cudfConfig.joinMaxPairsPerBatch;
+  const auto savedBytes = cudfConfig.joinOutputBatchBytes;
+  cudfConfig.joinMaxPairsPerBatch = 1 << 10;
+  cudfConfig.joinOutputBatchBytes = 1 << 14;
+  SCOPE_EXIT {
+    cudfConfig.joinMaxPairsPerBatch = savedPairs;
+    cudfConfig.joinOutputBatchBytes = savedBytes;
+  };
+
+  constexpr int32_t kHotKey = 7;
+  constexpr int32_t kHotProbeRow = 50;
+  constexpr int32_t kProbeRows = 100;
+  constexpr int32_t kHotBuildRows = 5'000;
+  auto makeProbeVectors = [&]() {
+    return std::vector<RowVectorPtr>{makeRowVector(
+        {"c0", "c1"},
+        {
+            makeFlatVector<int32_t>(
+                kProbeRows,
+                [=](auto row) {
+                  return row == kHotProbeRow ? kHotKey : 100 + row;
+                }),
+            makeFlatVector<std::string>(
+                kProbeRows,
+                [](auto row) { return fmt::format("probe-{}", row); }),
+        })};
+  };
+  auto makeBuildVectors = [&]() {
+    return std::vector<RowVectorPtr>{makeRowVector(
+        {"u_c0", "u_c1"},
+        {
+            makeFlatVector<int32_t>(
+                kHotBuildRows + 10,
+                [=](auto row) {
+                  return row < kHotBuildRows ? kHotKey : 300 + row;
+                }),
+            makeFlatVector<std::string>(
+                kHotBuildRows + 10,
+                [](auto row) { return fmt::format("build-{}", row); }),
+        })};
+  };
+
+  for (const auto& [joinType, joinTypeSql] :
+       std::vector<std::pair<core::JoinType, std::string>>{
+           {core::JoinType::kInner, "JOIN"},
+           {core::JoinType::kLeft, "LEFT JOIN"},
+           {core::JoinType::kFull, "FULL OUTER JOIN"}}) {
+    SCOPED_TRACE(joinTypeSql);
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .injectSpill(false)
+        .numDrivers(1)
+        .probeKeys({"c0"})
+        .probeVectors(makeProbeVectors())
+        .buildKeys({"u_c0"})
+        .buildVectors(makeBuildVectors())
+        .joinType(joinType)
+        .joinOutputLayout({"c0", "c1", "u_c0", "u_c1"})
+        .referenceQuery(fmt::format(
+            "SELECT t.c0, t.c1, u.u_c0, u.u_c1 FROM t {} u ON t.c0 = u.u_c0",
+            joinTypeSql))
+        .run();
+  }
 }
 
 // Full join with multiple build batches. Tests both probe-side and build-side
@@ -9955,6 +11276,132 @@ TEST_F(HashJoinTest, mixedGroupedExecution) {
           .numConcurrentSplitGroups(1)
           .countResults(),
       0);
+}
+
+// Verifies that inner join output exceeding batchSizeMaxThreshold is correctly
+// split into multiple batches and emitted via the output queue.
+TEST_F(HashJoinTest, innerJoinOutputBatching) {
+  // Set a low threshold to force multiple output batches.
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  auto savedMax = cudfConfig.batchSizeMaxThreshold;
+  cudfConfig.batchSizeMaxThreshold = 10;
+  SCOPE_EXIT {
+    cudfConfig.batchSizeMaxThreshold = savedMax;
+  };
+
+  // 50 probe rows with keys 0..49, 50 build rows with keys 0..49.
+  // Each probe row matches exactly one build row -> 50 output rows total,
+  // split into batches of at most 10.
+  auto probeVectors = makeBatches(1, [&](int32_t /*unused*/) {
+    return makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int32_t>(50, [](auto row) { return row; }),
+         makeFlatVector<int32_t>(50, [](auto row) { return row * 10; })});
+  });
+  auto buildVectors = makeBatches(1, [&](int32_t /*unused*/) {
+    return makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int32_t>(50, [](auto row) { return row; }),
+         makeFlatVector<int32_t>(50, [](auto row) { return row * 100; })});
+  });
+
+  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+      .numDrivers(1)
+      .injectSpill(false)
+      .probeKeys({"c0"})
+      .probeVectors(std::move(probeVectors))
+      .buildKeys({"u_c0"})
+      .buildVectors(std::move(buildVectors))
+      .buildProjections({"c0 AS u_c0", "c1 AS u_c1"})
+      .joinType(core::JoinType::kInner)
+      .joinOutputLayout({"c0", "c1", "u_c1"})
+      .referenceQuery(
+          "SELECT t.c0, t.c1, u.c1 FROM t INNER JOIN u ON t.c0 = u.c0")
+      .run();
+}
+
+// Verifies that right join unmatched-right output exceeding
+// batchSizeMaxThreshold is correctly split and emitted via the output queue.
+TEST_F(HashJoinTest, rightJoinOutputBatching) {
+  // Set a low threshold to force multiple output batches.
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  auto savedMax = cudfConfig.batchSizeMaxThreshold;
+  cudfConfig.batchSizeMaxThreshold = 10;
+  SCOPE_EXIT {
+    cudfConfig.batchSizeMaxThreshold = savedMax;
+  };
+
+  // Probe keys are 0..9. Build keys are 0..49.
+  // Only build rows with keys 0..9 match; build rows 10..49 are unmatched
+  // and emitted via the unmatched-right path (40 rows, split at threshold 10).
+  auto probeVectors = makeBatches(1, [&](int32_t /*unused*/) {
+    return makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int32_t>(10, [](auto row) { return row; }),
+         makeFlatVector<int32_t>(10, [](auto row) { return row * 10; })});
+  });
+  auto buildVectors = makeBatches(1, [&](int32_t /*unused*/) {
+    return makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int32_t>(50, [](auto row) { return row; }),
+         makeFlatVector<int32_t>(50, [](auto row) { return row * 100; })});
+  });
+
+  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+      .numDrivers(1)
+      .injectSpill(false)
+      .probeKeys({"c0"})
+      .probeVectors(std::move(probeVectors))
+      .buildKeys({"u_c0"})
+      .buildVectors(std::move(buildVectors))
+      .buildProjections({"c0 AS u_c0", "c1 AS u_c1"})
+      .joinType(core::JoinType::kRight)
+      .joinOutputLayout({"c0", "c1", "u_c1"})
+      .referenceQuery(
+          "SELECT t.c0, t.c1, u.c1 FROM t RIGHT JOIN u ON t.c0 = u.c0")
+      .run();
+}
+
+// Verifies that a single inner join chunk exceeding batchSizeMaxThreshold
+// is correctly split via pendingIndices_ and gatherPendingBatch.
+TEST_F(HashJoinTest, innerJoinSingleChunkExceedsRowLimit) {
+  // Set a low threshold so a single join result exceeds the limit.
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  auto savedMax = cudfConfig.batchSizeMaxThreshold;
+  cudfConfig.batchSizeMaxThreshold = 10;
+  SCOPE_EXIT {
+    cudfConfig.batchSizeMaxThreshold = savedMax;
+  };
+
+  // Many-to-many join: 10 probe rows all with key=1, 10 build rows all with
+  // key=1. The single inner_join call produces 10*10=100 output rows, well
+  // above the threshold of 10.
+  auto probeVectors = makeBatches(1, [&](int32_t /*unused*/) {
+    return makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int32_t>(10, [](auto /*row*/) { return 1; }),
+         makeFlatVector<int32_t>(10, [](auto row) { return row; })});
+  });
+  auto buildVectors = makeBatches(1, [&](int32_t /*unused*/) {
+    return makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int32_t>(10, [](auto /*row*/) { return 1; }),
+         makeFlatVector<int32_t>(10, [](auto row) { return row * 100; })});
+  });
+
+  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+      .numDrivers(1)
+      .injectSpill(false)
+      .probeKeys({"c0"})
+      .probeVectors(std::move(probeVectors))
+      .buildKeys({"u_c0"})
+      .buildVectors(std::move(buildVectors))
+      .buildProjections({"c0 AS u_c0", "c1 AS u_c1"})
+      .joinType(core::JoinType::kInner)
+      .joinOutputLayout({"c0", "c1", "u_c1"})
+      .referenceQuery(
+          "SELECT t.c0, t.c1, u.c1 FROM t INNER JOIN u ON t.c0 = u.c0")
+      .run();
 }
 
 } // namespace

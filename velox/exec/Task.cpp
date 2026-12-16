@@ -722,9 +722,25 @@ std::vector<std::shared_ptr<Task>> Task::getRunningTasks() {
   return tasks;
 }
 
+size_t Task::numRunningQueries() {
+  std::shared_lock guard{taskListLock()};
+  // The views point into the entries. An entry stays linked, and its task's
+  // members alive, while the lock is held: ~Task() unlinks the entry under
+  // the exclusive lock at the end of its body.
+  std::unordered_set<std::string_view> queryIds;
+  for (const auto& taskEntry : taskList()) {
+    if (!taskEntry.terminateRequested->load()) {
+      queryIds.emplace(taskEntry.queryId);
+    }
+  }
+  return queryIds.size();
+}
+
 void Task::addToTaskList() {
   VELOX_CHECK(!taskListEntry_.listHook.is_linked());
   taskListEntry_.taskPtr = shared_from_this();
+  taskListEntry_.queryId = queryCtx_->queryId();
+  taskListEntry_.terminateRequested = &terminateRequested_;
 
   std::unique_lock guard{taskListLock()};
   taskList().push_back(taskListEntry_);
@@ -1517,6 +1533,13 @@ bool Task::initializePartitionOutput() {
         entry,
         "No output buffer manager registered for transport '{}'",
         transport);
+    // So is a transport that cannot carry the rows this task produces.
+    VELOX_USER_CHECK(
+        entry->carries(partitionedOutputNode->outputType()),
+        "Output transport '{}' cannot carry the output of plan node {}: {}",
+        transport,
+        partitionedOutputNode->id(),
+        partitionedOutputNode->outputType()->toString());
     auto manager = entry->manager;
     {
       std::lock_guard<std::timed_mutex> l(mutex_);
@@ -4274,6 +4297,15 @@ Task::makeExchangeClient(
   // An unavailable transport is a plan configuration error.
   VELOX_USER_CHECK_NOT_NULL(
       entry, "No exchange client registered for transport '{}'", transport);
+  if (exchangeNode != nullptr) {
+    // So is a transport that cannot carry the rows this exchange receives.
+    VELOX_USER_CHECK(
+        entry->carries(exchangeNode->outputType()),
+        "Exchange transport '{}' cannot carry the output of plan node {}: {}",
+        transport,
+        exchangeNode->id(),
+        exchangeNode->outputType()->toString());
+  }
   if (planNode.is<core::MergeExchangeNode>()) {
     VELOX_USER_CHECK(
         entry->makeMergeExchangeOperator != nullptr,

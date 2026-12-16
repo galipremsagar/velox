@@ -17,10 +17,12 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
+#include "velox/experimental/cudf/exec/GlobalGroupingSetDefaults.h"
 #include "velox/experimental/cudf/exec/DecimalAggregationHostOps.h"
 #include "velox/experimental/cudf/exec/DecimalAggregationState.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
@@ -43,7 +45,9 @@
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cuda/std/numeric>
 
@@ -345,6 +349,82 @@ struct SimpleGroupbyAggregator final : GroupbyAggregator {
 
 using GroupbySumAggregator = SimpleGroupbyAggregator<
     &cudf::make_sum_aggregation<cudf::groupby_aggregation>>;
+
+// Patch 68: count_if = the sum of the boolean, as INT64. cuDF sums a BOOL8
+// column as a BOOL8 (the logical or), so the raw input is cast to INT64
+// first; the final step sums the INT64 partial counts as they are.
+struct GroupbyCountIfAggregator final : GroupbyAggregator {
+  GroupbyCountIfAggregator(
+      core::AggregationNode::Step step,
+      uint32_t inputIndex,
+      VectorPtr constant,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex)
+      : GroupbyAggregator(
+            step,
+            inputIndex,
+            std::move(constant),
+            resultType,
+            maskIndex) {}
+
+  void addGroupbyRequest(
+      cudf::table_view const& tbl,
+      std::vector<cudf::groupby::aggregation_request>& requests,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    VELOX_CHECK(
+        constant == nullptr, "count_if does not take a constant input");
+    auto& request = requests.emplace_back();
+    outputIndex_ = requests.size() - 1;
+    auto values = materializeMaskedInput(tbl, inputIndex, stream, mr);
+    if (values.type().id() == cudf::type_id::BOOL8) {
+      castInput_ = cudf::cast(
+          values, cudf::data_type{cudf::type_id::INT64}, stream, mr);
+      values = castInput_->view();
+    }
+    request.values = values;
+    request.aggregations.push_back(
+        cudf::make_sum_aggregation<cudf::groupby_aggregation>());
+  }
+
+  std::unique_ptr<cudf::column> makeOutputColumn(
+      std::vector<cudf::groupby::aggregation_result>& results,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    castInput_.reset();
+    return castResult(std::move(results[outputIndex_].results[0]), stream, mr);
+  }
+
+  std::unique_ptr<cudf::column> finalize(
+      std::unique_ptr<cudf::column> state,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
+    return castResult(std::move(state), stream, mr);
+  }
+
+ private:
+  // A count is never null: a group with no row counted (every row masked or
+  // null) is 0, where cuDF's SUM gives null.
+  std::unique_ptr<cudf::column> castResult(
+      std::unique_ptr<cudf::column> column,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) {
+    const auto cudfType = cudf_velox::veloxToCudfDataType(resultType);
+    if (column->type() != cudfType) {
+      column = cudf::cast(*column, cudfType, stream, mr);
+    }
+    if (column->null_count() > 0) {
+      cudf::numeric_scalar<int64_t> zero(0, /*is_valid=*/true, stream, mr);
+      column = cudf::replace_nulls(column->view(), zero, stream, mr);
+    }
+    return column;
+  }
+
+  size_t outputIndex_{0};
+  // The INT64 copy of a boolean input, alive until the groupby has run.
+  std::unique_ptr<cudf::column> castInput_;
+};
 using GroupbyMinAggregator = SimpleGroupbyAggregator<
     &cudf::make_min_aggregation<cudf::groupby_aggregation>>;
 using GroupbyMaxAggregator = SimpleGroupbyAggregator<
@@ -1306,11 +1386,188 @@ struct GroupbyArrayAggAggregator final : GroupbyAggregator {
   std::unique_ptr<cudf::column> purgedInput_;
 };
 
+// Patch 119: max_by and min_by. The value of the row whose compare key is the
+// greatest (least) of its group: ARGMAX (ARGMIN) over the compare column, which
+// skips NULL keys and takes the earlier of two equal keys as the CPU function
+// does, then a gather of the value, and of the key for a state, at that row.
+// The partial and intermediate state is the CPU function's row(V, C): NULL
+// for a group without a valid key, otherwise the value, NULL or not, and the
+// key of the chosen row. A FILTER mask null-injects the compare column alone,
+// so a masked-out row is skipped while a NULL value at the chosen row stays
+// NULL in the result, as on the CPU. The CPU orders a NaN key above every
+// other key and cuDF's comparator cannot order it at all, so the keys fed to
+// ARGMAX/ARGMIN have their NaNs replaced by +Infinity at every step, while the
+// state keeps the NaN for a CPU consumer. The replacement ties a NaN key with
+// a +Infinity key, and cuDF takes the earlier row of a tie, so two cases
+// still differ: a +Infinity key ahead of a NaN key for max_by (the GPU takes
+// the +Infinity row, the CPU the NaN row) and a NaN key ahead of a +Infinity
+// key for min_by (the GPU takes the NaN row, the CPU the +Infinity row).
+struct GroupbyMaxByAggregator final : GroupbyAggregator {
+  GroupbyMaxByAggregator(
+      core::AggregationNode::Step step,
+      uint32_t valueIndex,
+      uint32_t compareIndex,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex,
+      bool isMax)
+      : GroupbyAggregator(step, valueIndex, nullptr, resultType, maskIndex),
+        compareIndex_(compareIndex),
+        isMax_(isMax) {}
+
+  void addGroupbyRequest(
+      cudf::table_view const& tbl,
+      std::vector<cudf::groupby::aggregation_request>& requests,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    cudf::column_view compare;
+    if (exec::isRawInput(step)) {
+      valueView_ = tbl.column(inputIndex);
+      compareView_ = tbl.column(compareIndex_);
+      // The masked-out rows' keys are null-injected so ARGMAX skips them; the
+      // unmasked key is the one gathered into the state, and at the chosen
+      // row the mask was true, so the two agree.
+      compare = materializeMaskedInput(tbl, compareIndex_, stream, mr);
+    } else {
+      // The children of a NULL state are NULL: a GPU partial superimposes the
+      // state's NULLs onto them (makeState) and a CPU partial has them nulled
+      // on its way to the GPU (materializeForArrow), so ARGMAX over the key
+      // child skips the NULL states.
+      const auto state = tbl.column(inputIndex);
+      VELOX_CHECK(
+          state.type().id() == cudf::type_id::STRUCT,
+          "The max_by/min_by state is row(V, C)");
+      VELOX_CHECK_EQ(state.num_children(), 2);
+      valueView_ = state.child(0);
+      compareView_ = state.child(1);
+      compare = compareView_;
+    }
+    nanFreeCompare_ = cudf_velox::replaceNanCompareKeys(compare, stream, mr);
+    if (nanFreeCompare_) {
+      compare = nanFreeCompare_->view();
+    }
+    auto& request = requests.emplace_back();
+    outputIndex_ = requests.size() - 1;
+    request.values = compare;
+    request.aggregations.push_back(
+        isMax_ ? cudf::make_argmax_aggregation<cudf::groupby_aggregation>()
+               : cudf::make_argmin_aggregation<cudf::groupby_aggregation>());
+  }
+
+  std::unique_ptr<cudf::column> makeOutputColumn(
+      std::vector<cudf::groupby::aggregation_result>& results,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    auto argIndex = std::move(results[outputIndex_].results[0]);
+    std::vector<cudf::column_view> payload{valueView_};
+    if (exec::isPartialOutput(step)) {
+      payload.push_back(compareView_);
+    }
+    auto columns = cudf_velox::gatherAtArgIndex(
+        cudf::table_view{payload}, argIndex->view(), stream, mr);
+    if (!exec::isPartialOutput(step)) {
+      return castValue(std::move(columns[0]), stream, mr);
+    }
+    return makeState(std::move(columns), argIndex->view(), stream, mr);
+  }
+
+  std::unique_ptr<cudf::column> finalize(
+      std::unique_ptr<cudf::column> state,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    VELOX_CHECK_EQ(step, core::AggregationNode::Step::kFinal);
+    VELOX_CHECK(
+        state->type().id() == cudf::type_id::STRUCT,
+        "The max_by/min_by state is row(V, C)");
+    // The buffered state was built by makeState, which superimposed the NULL
+    // of a group without a valid key onto its value child.
+    auto contents = state->release();
+    VELOX_CHECK_EQ(contents.children.size(), 2);
+    return castValue(std::move(contents.children[0]), stream, mr);
+  }
+
+  void releaseInput() override {
+    GroupbyAggregator::releaseInput();
+    nanFreeCompare_.reset();
+  }
+
+ private:
+  // Builds the row(V, C) state from the gathered value and key: NULL where the
+  // group had no valid key, which the factory superimposes onto the children,
+  // as a CPU final sees a CPU partial's state.
+  std::unique_ptr<cudf::column> makeState(
+      std::vector<std::unique_ptr<cudf::column>> children,
+      cudf::column_view const& argIndex,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) {
+    const auto nullCount = argIndex.null_count();
+    auto nullMask = nullCount > 0
+        ? cudf::copy_bitmask(
+              argIndex, stream, cudf::memory_resources{mr, get_temp_mr()})
+        : cudf::create_null_mask(
+              0,
+              cudf::mask_state::UNALLOCATED,
+              stream,
+              cudf::memory_resources{mr, get_temp_mr()});
+    return cudf::make_structs_column(
+        argIndex.size(),
+        std::move(children),
+        nullCount,
+        std::move(nullMask),
+        stream,
+        mr);
+  }
+
+  // The gathered value has the input value's type, which is the result type;
+  // the cast covers a representation the Velox type maps differently.
+  std::unique_ptr<cudf::column> castValue(
+      std::unique_ptr<cudf::column> value,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) {
+    const auto cudfType = cudf_velox::veloxToCudfDataType(resultType);
+    if (!cudf::is_nested(value->type()) && value->type() != cudfType) {
+      value = cudf::cast(*value, cudfType, stream, mr);
+    }
+    return value;
+  }
+
+  // Post-permutation index of the compare key at the raw-input steps; at the
+  // other steps the state column sits at inputIndex.
+  const uint32_t compareIndex_;
+  const bool isMax_;
+  // Index of this aggregate's request in the groupby results.
+  uint32_t outputIndex_{0};
+  // The value and key columns of the input, viewed from addGroupbyRequest to
+  // makeOutputColumn (the input outlives both).
+  cudf::column_view valueView_;
+  cudf::column_view compareView_;
+  // The compare keys with their NaNs replaced, alive until releaseInput().
+  std::unique_ptr<cudf::column> nanFreeCompare_;
+};
+
 std::unique_ptr<GroupbyAggregator> createGroupbyAggregator(
     const ResolvedAggregateInfo& aggregate,
     const core::QueryConfig& queryConfig) {
   auto const& kind = aggregate.kind;
   auto prefix = cudf_velox::CudfConfig::getInstance().functionNamePrefix;
+  const auto originalName = cudf_velox::getOriginalName(kind);
+  if (originalName == prefix + "max_by" || originalName == prefix + "min_by") {
+    // Patch 119: ahead of the prefix matches below, which would take max_by
+    // for max and min_by for min. The raw-input steps read the value and the
+    // compare key, the others the one state column.
+    const bool rawInput = exec::isRawInput(aggregate.companionStep);
+    VELOX_CHECK_EQ(
+        aggregate.inputIndices.size(),
+        rawInput ? 2 : 1,
+        "{} takes a value and a compare key",
+        kind);
+    return std::make_unique<GroupbyMaxByAggregator>(
+        aggregate.companionStep,
+        aggregate.inputIndices[0],
+        aggregate.inputIndices[rawInput ? 1 : 0],
+        aggregate.resultType,
+        aggregate.maskIndex,
+        originalName == prefix + "max_by");
+  }
   if (kind.rfind(prefix + "sum", 0) == 0) {
     if (aggregate.isDecimalAggregate) {
       return std::make_unique<GroupbyDecimalSumAggregator>(
@@ -1321,6 +1578,39 @@ std::unique_ptr<GroupbyAggregator> createGroupbyAggregator(
           aggregate.maskIndex);
     }
     return std::make_unique<GroupbySumAggregator>(
+        aggregate.companionStep,
+        aggregate.inputIndex,
+        aggregate.constant,
+        aggregate.resultType,
+        aggregate.maskIndex);
+  } else if (kind.rfind(prefix + "count_if", 0) == 0) {
+    // Patch 68: the sum of the boolean as INT64; the final step sums the
+    // partial counts.
+    return std::make_unique<GroupbyCountIfAggregator>(
+        aggregate.companionStep,
+        aggregate.inputIndex,
+        aggregate.constant,
+        aggregate.resultType,
+        aggregate.maskIndex);
+  } else if (kind.rfind(prefix + "bool_or", 0) == 0) {
+    // Patch 68: the maximum of the booleans; bool_and the minimum.
+    return std::make_unique<GroupbyMaxAggregator>(
+        aggregate.companionStep,
+        aggregate.inputIndex,
+        aggregate.constant,
+        aggregate.resultType,
+        aggregate.maskIndex);
+  } else if (kind.rfind(prefix + "bool_and", 0) == 0) {
+    return std::make_unique<GroupbyMinAggregator>(
+        aggregate.companionStep,
+        aggregate.inputIndex,
+        aggregate.constant,
+        aggregate.resultType,
+        aggregate.maskIndex);
+  } else if (kind.rfind(prefix + "arbitrary", 0) == 0) {
+    // Patch 68: any non-null value of the group; the GPU takes the minimum,
+    // which is deterministic.
+    return std::make_unique<GroupbyMinAggregator>(
         aggregate.companionStep,
         aggregate.inputIndex,
         aggregate.constant,
@@ -1512,10 +1802,11 @@ std::vector<std::unique_ptr<GroupbyAggregator>> toGroupbyAggregators(
     core::AggregationNode::Step step,
     TypePtr const& outputType,
     std::vector<VectorPtr> const& constants,
+    std::vector<std::vector<uint32_t>> const& inputIndices,
     std::vector<std::optional<uint32_t>> const& maskChannels,
     const core::QueryConfig& queryConfig) {
   auto params = resolveAggregateInfos(
-      aggregationNode, step, outputType, constants, maskChannels);
+      aggregationNode, step, outputType, constants, inputIndices, maskChannels);
 
   std::vector<std::unique_ptr<GroupbyAggregator>> aggregators;
   aggregators.reserve(params.size());
@@ -1533,11 +1824,15 @@ toStreamingGroupbyAggregators(
     const TypePtr& outputType,
     const std::vector<VectorPtr>& constants,
     const std::vector<std::optional<uint32_t>>& maskChannels) {
+  // The streaming groupby runs at the final step alone, where every
+  // aggregate has one input column, its state: the indices derive from the
+  // aggregate ordinals.
   const auto params = resolveAggregateInfos(
       aggregationNode,
       aggregationNode.step(),
       outputType,
       constants,
+      /*inputIndices=*/{},
       maskChannels);
   const auto numKeys = aggregationNode.groupingKeys().size();
 
@@ -1578,30 +1873,54 @@ bool canGroupbyBeEvaluatedByCudf(
   // Get the aggregation step from the node
   auto step = aggregationNode.step();
 
-  // Check supported aggregation functions using step-aware aggregation registry
+  // Check supported aggregation functions using step-aware aggregation
+  // registry. Patch 119: each refusal names its reason, ahead of the generic
+  // line the adapter logs for the node.
   for (const auto& aggregate : aggregationNode.aggregates()) {
+    const auto& name = aggregate.call->name();
     // Use step-aware validation that handles partial/final/intermediate steps
     if (!canGroupbyAggregationBeEvaluatedByCudf(
             *aggregate.call, step, aggregate.rawInputTypes, queryCtx)) {
+      LOG_FALLBACK(
+          "Aggregate {} is not supported by cuDF at step {} with input types {} (call {}), PlanNode id: {}",
+          name,
+          core::AggregationNode::toName(step),
+          aggregateInputTypeNames(*aggregate.call),
+          aggregate.call->toString(),
+          aggregationNode.id());
       return false;
     }
 
     // `distinct` aggregations are not supported, in testing fails with "De-dup
     // before aggregation is not yet supported"
     if (aggregate.distinct) {
+      LOG_FALLBACK(
+          "DISTINCT {} is not supported by cuDF on this path at step {}, PlanNode id: {}",
+          name,
+          core::AggregationNode::toName(step),
+          aggregationNode.id());
       return false;
     }
 
     if (!sortingKeysSupportedByCudf(aggregate)) {
+      LOG_FALLBACK(
+          "ORDER BY in {} is not supported by cuDF, PlanNode id: {}",
+          name,
+          aggregationNode.id());
       return false;
     }
 
     if (!maskSupportedByCudf(
             aggregate, step, getGroupbyAggregationRegistry())) {
+      LOG_FALLBACK(
+          "FILTER mask of {} is not supported by cuDF at step {}, PlanNode id: {}",
+          name,
+          core::AggregationNode::toName(step),
+          aggregationNode.id());
       return false;
     }
 
-    if (isCountFunctionName(aggregate.call->name())) {
+    if (isCountFunctionName(name)) {
       continue;
     }
 
@@ -1609,6 +1928,11 @@ bool canGroupbyBeEvaluatedByCudf(
     for (const auto& input : aggregate.call->inputs()) {
       auto expandedInput = expandFieldReference(input, sourceNode);
       if (!canExprRunOnGpu(expandedInput, queryCtx, pool)) {
+        LOG_FALLBACK(
+            "Input {} of {} cannot be evaluated by cuDF, PlanNode id: {}",
+            expandedInput->toString(),
+            name,
+            aggregationNode.id());
         return false;
       }
     }
@@ -1617,6 +1941,9 @@ bool canGroupbyBeEvaluatedByCudf(
   // Check grouping key expressions
   if (!canGroupingKeysBeEvaluatedByCudf(
           aggregationNode.groupingKeys(), sourceNode, queryCtx, pool)) {
+    LOG_FALLBACK(
+        "A grouping key cannot be evaluated by cuDF, PlanNode id: {}",
+        aggregationNode.id());
     return false;
   }
 
@@ -1646,7 +1973,12 @@ CudfGroupby::CudfGroupby(
       isSingleStep_(
           aggregationNode->step() == core::AggregationNode::Step::kSingle),
       maxPartialAggregationMemoryUsage_(
-          driverCtx->queryConfig().maxPartialAggregationMemoryUsage()) {}
+          driverCtx->queryConfig().maxPartialAggregationMemoryUsage()) {
+  hasGlobalGroupingSets_ = hasDefaultGlobalGroupingSetOutput(*aggregationNode);
+  if (hasGlobalGroupingSets_) {
+    globalGroupingSetNode_ = aggregationNode;
+  }
+}
 
 bool CudfGroupby::initializeStreamingGroupby(
     const RowTypePtr& inputRowSchema,
@@ -1703,6 +2035,37 @@ cudf::table_view CudfGroupby::makeStreamingGroupbyInputView(
     aggregator->prepareInput(input, columns, stream);
   }
   return cudf::table_view{columns};
+}
+
+std::unique_ptr<cudf::groupby::streaming_groupby>
+CudfGroupby::createStreamingGroupbyWithRetry(
+    size_t& capacity,
+    size_t minCapacity) {
+  minCapacity = std::max<size_t>(minCapacity, 1);
+  while (true) {
+    try {
+      common::testutil::TestValue::adjust(
+          "CudfGroupby::createStreamingGroupbyWithRetry::beforeCreate",
+          &capacity);
+      return createStreamingGroupby(capacity);
+    } catch (const std::bad_alloc& e) {
+      // Under memory pressure (rmm::out_of_memory derives from std::bad_alloc)
+      // a table of the requested capacity may not be allocatable. A smaller
+      // table, at the price of more rebuilds later, beats failing the query.
+      // The fast path is unchanged; only the failure path retries.
+      if (capacity <= minCapacity) {
+        throw;
+      }
+      const size_t next = std::max(minCapacity, capacity / 2);
+      LOG(WARNING) << "streaming_groupby: could not allocate a hash table for "
+                   << capacity << " keys (" << e.what() << "); retrying with "
+                   << next;
+      capacity = next;
+      auto lockedStats = stats_.wlock();
+      lockedStats->addRuntimeStat(
+          std::string{kStreamingGroupbyCapacityRetriesStat}, RuntimeCounter(1));
+    }
+  }
 }
 
 std::unique_ptr<cudf::groupby::streaming_groupby>
@@ -1784,7 +2147,8 @@ void CudfGroupby::computeFinalGroupbyStreaming(CudfVectorPtr input) {
       // subsequent geometric growth.
       streamingGroupbyCapacity_ = scaleStreamingGroupbyCapacity(
           inputRows, capacityMultiplier, safeCapacity);
-      streamingGroupby_ = createStreamingGroupby(streamingGroupbyCapacity_);
+      streamingGroupby_ =
+          createStreamingGroupbyWithRetry(streamingGroupbyCapacity_, inputRows);
       streamingGroupby_->aggregate(preparedInput, stateStream);
       auto lockedStats = stats_.wlock();
       lockedStats->addRuntimeStat(
@@ -1813,7 +2177,9 @@ void CudfGroupby::computeFinalGroupbyStreaming(CudfVectorPtr input) {
         // insertion, aggregate the new batch into the replacement, then merge
         // the old valid state. The conservative distinct+rows bound guarantees
         // that neither operation can overflow the replacement.
-        auto replacement = createStreamingGroupby(newCapacity);
+        auto growCapacity = newCapacity;
+        auto replacement =
+            createStreamingGroupbyWithRetry(growCapacity, requiredCapacity);
         replacement->aggregate(preparedInput, stateStream);
         replacement->merge(*streamingGroupby_, stateStream);
         // streaming_groupby's destructor has no stream parameter. Ensure the
@@ -1821,7 +2187,7 @@ void CudfGroupby::computeFinalGroupbyStreaming(CudfVectorPtr input) {
         // it.
         stateStream.sync();
         streamingGroupby_ = std::move(replacement);
-        streamingGroupbyCapacity_ = newCapacity;
+        streamingGroupbyCapacity_ = growCapacity;
 
         auto lockedStats = stats_.wlock();
         lockedStats->addRuntimeStat(
@@ -1906,6 +2272,7 @@ void CudfGroupby::initialize() {
       aggregationNode_->step(),
       outputType_,
       aggregationInput.constants,
+      aggregationInput.inputIndices,
       aggregationInput.maskChannels,
       queryConfig);
   // Incremental aggregation re-aggregates the buffered state with every batch,
@@ -1933,23 +2300,28 @@ void CudfGroupby::initialize() {
 
     std::vector<VectorPtr> nullConstants(numAggregates_);
     // Non-raw steps carry no masks; pass an empty maskChannels so maskIndex
-    // stays nullopt there.
+    // stays nullopt there. The intermediate and final aggregators run over the
+    // buffered states, one column per aggregate after the keys: pass empty
+    // input indices so each aggregate's index derives from its ordinal.
     intermediateAggregators_ = toGroupbyAggregators(
         *aggregationNode_,
         core::AggregationNode::Step::kIntermediate,
         bufferedResultType_,
         nullConstants,
-        {},
+        /*inputIndices=*/{},
+        /*maskChannels=*/{},
         queryConfig);
 
     if (isSingleStep_) {
       // The kSingle streaming partial path runs for a kSingle masked query, so
-      // it must carry the raw-input mask channels.
+      // it must carry the raw-input mask channels, and it runs over the
+      // permuted input, so it takes the channel builder's input indices.
       partialAggregators_ = toGroupbyAggregators(
           *aggregationNode_,
           core::AggregationNode::Step::kPartial,
           bufferedResultType_,
           aggregationInput.constants,
+          aggregationInput.inputIndices,
           aggregationInput.maskChannels,
           queryConfig);
       finalAggregators_ = toGroupbyAggregators(
@@ -1957,7 +2329,8 @@ void CudfGroupby::initialize() {
           core::AggregationNode::Step::kFinal,
           outputType_,
           nullConstants,
-          {},
+          /*inputIndices=*/{},
+          /*maskChannels=*/{},
           queryConfig);
     }
   }
@@ -2125,6 +2498,7 @@ void CudfGroupby::computeSingleGroupbyIncrementally(CudfVectorPtr tbl) {
 }
 
 void CudfGroupby::doAddInput(RowVectorPtr input) {
+  totalInputRows_ += input->size();
   if (input->size() == 0) {
     return;
   }
@@ -2262,6 +2636,61 @@ CudfVectorPtr CudfGroupby::releaseAndResetBufferedResult() {
 }
 
 RowVectorPtr CudfGroupby::doGetOutput() {
+  auto output = doGetRegularOutput();
+  if (output == nullptr && finished_ && emitDefaultGlobalGroupingSetRows_) {
+    emitDefaultGlobalGroupingSetRows_ = false;
+    auto stream = cudfGlobalStreamPool().get_stream();
+    return makeDefaultGlobalGroupingSetOutput(
+        *globalGroupingSetNode_, outputType_, pool(), stream, get_output_mr());
+  }
+  return output;
+}
+
+bool CudfGroupby::shouldEmitDefaultGlobalGroupingSetRows() {
+  if (!hasGlobalGroupingSets_) {
+    return false;
+  }
+  // A single driver has no peers: decide from its own input.
+  if (operatorCtx_->numPeers() == 0) {
+    return totalInputRows_ == 0;
+  }
+  return electDefaultGlobalGroupingSetDriver();
+}
+
+bool CudfGroupby::electDefaultGlobalGroupingSetDriver() {
+  std::vector<ContinuePromise> promises;
+  std::vector<std::shared_ptr<exec::Operator>> peerOperators;
+  if (!operatorCtx_->allPeersArrived(&future_, promises, peerOperators)) {
+    // Not the last peer to finish: wait until the elected peer has read our
+    // input count; it emits the rows if nobody saw input.
+    VELOX_CHECK(future_.valid());
+    return false;
+  }
+  SCOPE_EXIT {
+    peerOperators.clear();
+    for (auto& promise : promises) {
+      promise.setValue();
+    }
+  };
+  // Every peer has finished noMoreInput(), so its count is final.
+  uint64_t totalInputRows = totalInputRows_;
+  for (const auto& peer : peerOperators) {
+    auto* groupby = peer->as<CudfGroupby>();
+    VELOX_CHECK_NOT_NULL(groupby);
+    totalInputRows += groupby->totalInputRows_;
+  }
+  return totalInputRows == 0;
+}
+
+exec::BlockingReason CudfGroupby::isBlocked(ContinueFuture* future) {
+  if (future_.valid()) {
+    *future = std::move(future_);
+    return exec::BlockingReason::kWaitForAggregationPeers;
+  }
+  return exec::BlockingReason::kNotBlocked;
+}
+
+RowVectorPtr CudfGroupby::doGetRegularOutput() {
   // Handle partial streaming groupby.
   if (isPartialOutput_ && incrementalAggregationEnabled_) {
     if (bufferedResult_ &&
@@ -2340,6 +2769,10 @@ RowVectorPtr CudfGroupby::doGetOutput() {
 
 void CudfGroupby::doNoMoreInput() {
   Operator::noMoreInput();
+  if (hasGlobalGroupingSets_) {
+    emitDefaultGlobalGroupingSetRows_ =
+        shouldEmitDefaultGlobalGroupingSetRows();
+  }
   if (isPartialOutput_ && inputs_.empty()) {
     finished_ = true;
   }
@@ -2366,7 +2799,7 @@ void CudfGroupby::doClose() {
 }
 
 bool CudfGroupby::isFinished() {
-  return finished_;
+  return finished_ && !emitDefaultGlobalGroupingSetRows_;
 }
 
 } // namespace facebook::velox::cudf_velox

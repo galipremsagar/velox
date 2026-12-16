@@ -15,6 +15,8 @@
  */
 #include "velox/experimental/ucx-exchange/tests/UcxExchangeTestBase.h"
 
+#include "velox/experimental/cudf/CudfConfig.h"
+
 #include <fmt/format.h>
 
 #include <limits>
@@ -22,6 +24,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/tests/utils/PortUtil.h"
+#include "velox/experimental/cudf/exec/GpuResources.h" // Patch 99-batching
 
 namespace facebook::velox::ucx_exchange {
 
@@ -88,6 +91,29 @@ void UcxExchangeTestBase::SetUp() {
   VLOG(0) << "creating pool";
   pool_ = facebook::velox::memory::memoryManager()->addLeafPool(
       "UcxTestMemoryPool");
+  // Patch 99-batching: see the header.
+  cudf_velox::setDeviceMemoryLowForTesting(false);
+  // Patch 122: the tests that count one getOutput() per producer page would
+  // depend on timing with the consumer-side merge on; it is pinned off here
+  // and a test of the merge sets its own target.
+  savedExchangeOutputBatchRows_ =
+      cudf_velox::CudfConfig::getInstance().exchangeOutputBatchRows;
+  cudf_velox::CudfConfig::getInstance().exchangeOutputBatchRows = 0;
+  // Patch 125: the CudfBatchConcat behind an exchange that feeds a GPU
+  // projection would turn the pages a case counts into one batch per driver;
+  // pinned off here, and the cases of the exchange-fed concat set it (with
+  // cudf.concat_optimization_enabled, which gates it) themselves.
+  savedExchangeBatchConcatEnabled_ =
+      cudf_velox::CudfConfig::getInstance().exchangeBatchConcatEnabled;
+  cudf_velox::CudfConfig::getInstance().exchangeBatchConcatEnabled = false;
+}
+
+void UcxExchangeTestBase::TearDown() {
+  cudf_velox::CudfConfig::getInstance().exchangeBatchConcatEnabled =
+      savedExchangeBatchConcatEnabled_;
+  cudf_velox::CudfConfig::getInstance().exchangeOutputBatchRows =
+      savedExchangeOutputBatchRows_;
+  cudf_velox::setDeviceMemoryLowForTesting(std::nullopt);
 }
 
 exec::Split UcxExchangeTestBase::remoteSplit(

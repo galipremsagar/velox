@@ -24,6 +24,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/FilterProject.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/Values.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -62,6 +63,16 @@ class AdapterOperatorTest : public OperatorTestBase {
     cudf_velox::unregisterCudf();
     cudf_velox::CudfConfig::getInstance().allowCpuFallback = true;
     cudf_velox::registerCudf();
+  }
+
+  // Returns a device-resident copy of 'input'.
+  RowVectorPtr uploadToDevice(const RowVectorPtr& input) {
+    auto stream = cudf::get_default_stream();
+    auto table = cudf_velox::with_arrow::toCudfTable(
+        input, pool(), stream, cudf::get_current_device_resource_ref());
+    const auto numRows = table->num_rows();
+    return std::make_shared<cudf_velox::CudfVector>(
+        pool(), asRowType(input->type()), numRows, std::move(table), stream);
   }
 
   bool savedCpuFallback_{true};
@@ -152,7 +163,8 @@ class AppendingAdapter : public cudf_velox::OperatorAdapter {
             operatorId,
             planNode->outputType(),
             ctx,
-            planNode->id() + "-from-velox"));
+            planNode->id() + "-from-velox",
+            std::vector<column_index_t>{}));
     appended.push_back(
         std::make_unique<cudf_velox::CudfToVelox>(
             operatorId,
@@ -197,6 +209,44 @@ class DecliningAdapter : public cudf_velox::OperatorAdapter {
       int32_t /*operatorId*/) const override {
     VELOX_FAIL(
         "createReplacements() must not be called for a declined operator");
+  }
+};
+
+// Keeps Values on the CPU. The built-in adapter runs a Values node of types
+// cuDF holds as CudfValues, which no CudfFromVelox follows.
+class CpuValuesAdapter : public cudf_velox::OperatorAdapter {
+ public:
+  CpuValuesAdapter() : cudf_velox::OperatorAdapter("CpuValues") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return dynamic_cast<const exec::Values*>(op) != nullptr;
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& /*planNode*/,
+      exec::DriverCtx* /*ctx*/) const override {
+    return false;
+  }
+
+  bool acceptsGpuInput() const override {
+    return false;
+  }
+
+  bool producesGpuOutput() const override {
+    return false;
+  }
+
+  bool keepOperator() const override {
+    return true;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& /*planNode*/,
+      exec::DriverCtx* /*ctx*/,
+      int32_t /*operatorId*/) const override {
+    return {};
   }
 };
 } // namespace
@@ -347,18 +397,48 @@ TEST_F(AdapterOperatorTest, keptOperatorGetsAppendedOperators) {
   EXPECT_EQ(projStats.operatorStats.count("CudfToVelox"), 1);
 }
 
+// Patch 116: a GPU batch larger than the batch a CPU operator produces is
+// handed to the CPU operator behind CudfToVelox in slices of that size, in
+// passthrough mode too; a Velox expression over millions of rows at once runs
+// several times slower per row than over 10,000.
+TEST_F(AdapterOperatorTest, toVeloxSlicesLargeBatchesForCpuOperators) {
+  constexpr vector_size_t kRows = 50'000;
+  auto data = makeRowVector(
+      {"c0"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+  core::PlanNodeId projNodeId;
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .project({"c0 * 2 as x"})
+                  .capturePlanNodeId(projNodeId)
+                  .planNode();
+
+  std::shared_ptr<exec::Task> task;
+  auto results = AssertQueryBuilder(plan)
+                     .config(core::QueryConfig::kMaxOutputBatchRows, "10000")
+                     .copyResults(pool(), task);
+  facebook::velox::test::assertEqualVectors(
+      makeRowVector(
+          {"x"},
+          {makeFlatVector<int64_t>(kRows, [](auto row) { return row * 2; })}),
+      results);
+
+  // The 50,000 rows reach CudfToVelox in a single GPU batch (Values emits
+  // its vector whole, and the GPU project hands on what it gets), and leave
+  // it in at least five slices of at most 10,000 rows.
+  auto stats = toPlanStats(task->taskStats());
+  const auto& toVelox = stats.at(projNodeId).operatorStats.at("CudfToVelox");
+  EXPECT_EQ(toVelox->outputRows, kRows);
+  EXPECT_GE(toVelox->outputVectors, 5);
+  EXPECT_GT(toVelox->outputVectors, toVelox->inputVectors);
+}
+
 TEST_F(AdapterOperatorTest, fromVeloxRejectsDeviceInput) {
-  // Values is classified as a CPU operator, so compile() places CudfFromVelox
+  // With Values classified as a CPU operator, compile() places CudfFromVelox
   // after it. A device-resident batch arriving there means the upstream
   // operator was misclassified.
-  auto uploadToDevice = [this](const RowVectorPtr& input) -> RowVectorPtr {
-    auto stream = cudf::get_default_stream();
-    auto table = cudf_velox::with_arrow::toCudfTable(
-        input, pool(), stream, cudf::get_current_device_resource_ref());
-    const auto numRows = table->num_rows();
-    return std::make_shared<cudf_velox::CudfVector>(
-        pool(), asRowType(input->type()), numRows, std::move(table), stream);
-  };
+  registerAdapterFirst(std::make_unique<CpuValuesAdapter>());
+
   auto deviceBatch = uploadToDevice(
       makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})}));
   auto plan =
@@ -376,4 +456,30 @@ TEST_F(AdapterOperatorTest, fromVeloxRejectsDeviceInput) {
   VELOX_ASSERT_THROW(
       AssertQueryBuilder(plan).copyResults(pool()),
       "CudfFromVelox received a device-resident CudfVector");
+}
+
+// A Values node that runs as CudfValues has no CudfFromVelox behind it, so
+// CudfValues itself rejects a device-resident vector of the node.
+TEST_F(AdapterOperatorTest, valuesRejectsDeviceInput) {
+  auto deviceBatch = uploadToDevice(
+      makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})}));
+  {
+    auto plan =
+        PlanBuilder().values({deviceBatch}).project({"c0 + 1 as x"}).planNode();
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan).copyResults(pool()),
+        "CudfValues received a device-resident CudfVector");
+  }
+  {
+    // The check applies to every vector, not only the first one.
+    auto hostBatch =
+        makeRowVector({"c0"}, {makeFlatVector<int64_t>({4, 5, 6})});
+    auto plan = PlanBuilder()
+                    .values({hostBatch, deviceBatch})
+                    .project({"c0 + 1 as x"})
+                    .planNode();
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan).copyResults(pool()),
+        "CudfValues received a device-resident CudfVector");
+  }
 }

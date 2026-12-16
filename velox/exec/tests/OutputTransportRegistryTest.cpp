@@ -302,5 +302,28 @@ TEST_F(OutputTransportRegistryFixture, isolatedQueryHasNoDefault) {
       nullptr);
 }
 
+// An entry made without a row type predicate carries every type.
+TEST(OutputTransportRegistryTest, entryCarriesEverythingByDefault) {
+  auto entry = makeEntry(std::make_shared<MockOutputBufferManager>());
+  ASSERT_NE(entry->carries, nullptr);
+  ASSERT_TRUE(entry->carries(ROW({"a"}, {BIGINT()})));
+  ASSERT_TRUE(entry->carries(ROW({})));
+}
+
+// The predicate given to make() answers for the entry.
+TEST(OutputTransportRegistryTest, entryForwardsRowTypePredicate) {
+  auto entry = OutputTransportEntry::make<MockOutputBufferManager>(
+      std::make_shared<MockOutputBufferManager>(),
+      [](int32_t,
+         DriverCtx*,
+         const std::shared_ptr<const core::PartitionedOutputNode>&,
+         bool,
+         const std::shared_ptr<MockOutputBufferManager>&)
+          -> std::unique_ptr<Operator> { return nullptr; },
+      [](const RowTypePtr& rowType) { return rowType->size() == 1; });
+  ASSERT_TRUE(entry->carries(ROW({"a"}, {BIGINT()})));
+  ASSERT_FALSE(entry->carries(ROW({"a", "b"}, {BIGINT(), VARCHAR()})));
+}
+
 } // namespace
 } // namespace facebook::velox::exec

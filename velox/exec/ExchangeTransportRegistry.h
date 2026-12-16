@@ -50,8 +50,14 @@ struct ExchangeTransportEntry {
   /// and sortingOrders().
   const ExchangeOperatorFactory makeMergeExchangeOperator;
 
+  /// Says whether this transport can carry rows of a given type. Never null:
+  /// make() substitutes "carries everything" when no predicate is given.
+  const TransportRowTypePredicate carries;
+
   /// Pairs a client factory with operator builders that receive its concrete
   /// client type. Leave 'buildMergeExchange' null if merging is unsupported.
+  /// 'carries' says which row types the transport can carry; null means every
+  /// type.
   template <typename TClient>
   static std::shared_ptr<ExchangeTransportEntry> make(
       std::function<std::shared_ptr<TClient>(
@@ -65,8 +71,8 @@ struct ExchangeTransportEntry {
           int32_t operatorId,
           DriverCtx* ctx,
           const std::shared_ptr<const core::ExchangeNode>& node,
-          const std::shared_ptr<TClient>& client)> buildMergeExchange =
-          nullptr) {
+          const std::shared_ptr<TClient>& client)> buildMergeExchange = nullptr,
+      TransportRowTypePredicate carries = nullptr) {
     VELOX_CHECK(
         makeClient != nullptr, "Exchange transport client factory is null");
     VELOX_CHECK(
@@ -110,20 +116,26 @@ struct ExchangeTransportEntry {
       };
     }
 
+    if (carries == nullptr) {
+      carries = [](const RowTypePtr&) { return true; };
+    }
     return std::shared_ptr<ExchangeTransportEntry>(new ExchangeTransportEntry(
         std::move(clientFactory),
         std::move(exchangeOperatorFactory),
-        std::move(mergeExchangeOperatorFactory)));
+        std::move(mergeExchangeOperatorFactory),
+        std::move(carries)));
   }
 
  private:
   ExchangeTransportEntry(
       ExchangeClientFactory makeClient,
       ExchangeOperatorFactory makeExchangeOperator,
-      ExchangeOperatorFactory makeMergeExchangeOperator)
+      ExchangeOperatorFactory makeMergeExchangeOperator,
+      TransportRowTypePredicate carries)
       : makeClient(std::move(makeClient)),
         makeExchangeOperator(std::move(makeExchangeOperator)),
-        makeMergeExchangeOperator(std::move(makeMergeExchangeOperator)) {}
+        makeMergeExchangeOperator(std::move(makeMergeExchangeOperator)),
+        carries(std::move(carries)) {}
 };
 
 /// Thread-safe exchange transport registry. Query-scoped methods use the

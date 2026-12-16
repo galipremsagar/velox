@@ -143,6 +143,10 @@ bool CudfIcebergSplitReader::isSplitSkipped() const {
   return skipSplit_;
 }
 
+bool CudfIcebergSplitReader::readIsShareable() const {
+  return icebergSplit_ == nullptr || icebergSplit_->deleteFiles.empty();
+}
+
 cudf::ast::expression const* CudfIcebergSplitReader::pushdownFilter() const {
   // The split is skipped, or everything is deferred, so push nothing.
   if (skipSplit_ or deferEverything()) {

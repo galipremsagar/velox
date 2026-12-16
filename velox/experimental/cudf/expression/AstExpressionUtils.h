@@ -264,6 +264,15 @@ bool isOpAndInputsSupported(
                  << " with input types size " << inputCudfDataTypes.size();
     return false;
   }
+  // libcudf's expression parser requires every operand of an operation to
+  // share one type_id (ast/expression_parser.cpp, "non-matching operand
+  // types"), and ast_operator_return_type() below dispatches on the first
+  // operand only, so it would not notice e.g. minus(TIMESTAMP_DAYS, INT64)
+  // (DATE - INTERVAL). Refuse mixed operand types here; the expression then
+  // goes to a registered function or to the CPU.
+  if (arity == 2 && inputCudfDataTypes[0].id() != inputCudfDataTypes[1].id()) {
+    return false;
+  }
   // check for a cuDF implementation of this op with these inputs
   try {
     // this will throw if no matching implementation is found
@@ -328,8 +337,20 @@ bool isAstExprSupported(const core::TypedExprPtr& expr) {
         stripPrefix(call->name(), CudfConfig::getInstance().functionNamePrefix);
     if (name == "in") {
       try {
+        // Patch 90: the AST IN takes a constant list only (a list of columns
+        // arrives as in(x, array_constructor(...)) and is rewritten to a
+        // chain of equalities before this; anything else is not for the AST).
+        if (len != 2 || !call->inputs()[1]->isConstantKind()) {
+          return false;
+        }
+        // Patch 145: a list the function evaluator probes as one set is not
+        // expanded here into an equality and a literal scalar per value,
+        // which cuDF pays for on every call (isInListSetMembership()).
+        if (isInListSetMembership(expr)) {
+          return false;
+        }
         const auto inputType = veloxToCudfDataType(call->inputs()[0]->type());
-        return len == 2 && isSupportedLiteral(call->inputs()[0]->type()) &&
+        return isSupportedLiteral(call->inputs()[0]->type()) &&
             isOpAndInputsSupported(Op::EQUAL, {inputType, inputType});
       } catch (...) {
         return false;
@@ -380,11 +401,17 @@ bool isAstExprSupported(const core::TypedExprPtr& expr) {
   }
 
   if (expr->isCastKind()) {
-    // Cast operations: only INTEGER, BIGINT, DOUBLE supported in pure AST
+    // Cast operations: only BIGINT and DOUBLE supported in pure AST.
     // Compare types, not kinds: DATE, DECIMAL and INTERVAL share kinds with
-    // INTEGER and BIGINT but are not plain integers.
+    // INTEGER and BIGINT but are not plain integers. Patch 89: a cast to
+    // INTEGER is not an AST operation (CAST_TO_INT64 makes an INT64, which
+    // then meets INT32 literals: "non-matching operand types", telemetry
+    // G02644), nor is a TRY_CAST (the AST cast has no NULL-on-failure).
+    if (expr->asUnchecked<core::CastTypedExpr>()->isTryCast()) {
+      return false;
+    }
     const auto& outputType = *expr->type();
-    if (outputType.equivalent(*INTEGER()) || outputType.equivalent(*BIGINT())) {
+    if (outputType.equivalent(*BIGINT())) {
       return isOpAndInputsSupported(Op::CAST_TO_INT64, inputCudfDataTypes);
     }
     if (outputType.equivalent(*DOUBLE())) {
@@ -669,7 +696,12 @@ cudf::ast::expression const& AstContext::pushExprToTree(
     }
     case core::ExprKind::kCast: {
       VELOX_CHECK_EQ(len, 1);
-      if (type->equivalent(*INTEGER()) || type->equivalent(*BIGINT())) {
+      // Patch 89: only a plain cast to BIGINT or DOUBLE is an AST operation
+      // (see isAstExprSupported); the others are precomputed.
+      if (expr->asUnchecked<core::CastTypedExpr>()->isTryCast()) {
+        return compileSubExpression();
+      }
+      if (type->equivalent(*BIGINT())) {
         auto const& op1 = pushExprToTree(expr->inputs()[0]);
         return tree.push(Operation{Op::CAST_TO_INT64, op1});
       } else if (type->equivalent(*DOUBLE())) {

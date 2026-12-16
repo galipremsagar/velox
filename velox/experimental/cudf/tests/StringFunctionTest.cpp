@@ -45,6 +45,20 @@ class CudfStringFunctionTest : public OperatorTestBase {
     cudf_velox::unregisterCudf();
     OperatorTestBase::TearDown();
   }
+
+  // Runs the projections on the GPU and on the CPU (cuDF unregistered) and
+  // asserts that the results agree: the reference where Presto and DuckDB
+  // differ (concat of a NULL).
+  void assertProjectMatchesVelox(
+      const std::vector<RowVectorPtr>& input,
+      const std::vector<std::string>& projections) {
+    auto plan = PlanBuilder().values(input).project(projections).planNode();
+    auto cudfResult = AssertQueryBuilder(plan).copyResults(pool());
+    cudf_velox::unregisterCudf();
+    auto veloxResult = AssertQueryBuilder(plan).copyResults(pool());
+    cudf_velox::registerCudf();
+    facebook::velox::test::assertEqualVectors(veloxResult, cudfResult);
+  }
 };
 
 // ---- LIKE tests -----------------------------------------------------------
@@ -396,32 +410,55 @@ TEST_F(CudfStringFunctionTest, concatMultipleLiterals) {
   assertQuery(plan, "SELECT concat('start-', c0, '-end') AS result FROM tmp");
 }
 
+// Patch 98-strings: concat is NULL where an argument is NULL, as in Presto and
+// on the Velox CPU (a vector function with the default null behaviour). DuckDB,
+// the reference of these tests before, concatenates a NULL as the empty
+// string, so the expectations are spelled out and the CPU result is the
+// reference.
 TEST_F(CudfStringFunctionTest, concatWithNullColumn) {
   auto input = makeRowVector(
       {makeNullableFlatVector<std::string>({"hello", std::nullopt, "foo"}),
        makeNullableFlatVector<std::string>({" world", "bar", std::nullopt})});
-  createDuckDbTable({input});
 
   auto plan = PlanBuilder()
                   .values({input})
                   .project({"concat(c0, c1) AS result"})
                   .planNode();
-
-  assertQuery(plan, "SELECT concat(c0, c1) AS result FROM tmp");
+  auto expected = makeRowVector(
+      {"result"},
+      {makeNullableFlatVector<std::string>(
+          {"hello world", std::nullopt, std::nullopt})});
+  AssertQueryBuilder(plan).assertResults(expected);
+  assertProjectMatchesVelox({input}, {"concat(c0, c1) AS result"});
 }
 
 TEST_F(CudfStringFunctionTest, concatAllNulls) {
   auto input = makeRowVector(
       {makeNullableFlatVector<std::string>({std::nullopt, std::nullopt}),
        makeNullableFlatVector<std::string>({std::nullopt, std::nullopt})});
-  createDuckDbTable({input});
 
   auto plan = PlanBuilder()
                   .values({input})
                   .project({"concat(c0, c1) AS result"})
                   .planNode();
+  auto expected = makeRowVector(
+      {"result"},
+      {makeNullableFlatVector<std::string>({std::nullopt, std::nullopt})});
+  AssertQueryBuilder(plan).assertResults(expected);
+  assertProjectMatchesVelox({input}, {"concat(c0, c1) AS result"});
+}
 
-  assertQuery(plan, "SELECT concat(c0, c1) AS result FROM tmp");
+// Patch 98-strings: a NULL constant argument makes every row NULL, as on the
+// CPU; ConcatFunction keeps it apart from the literal strings (the text of
+// such a constant would read "null").
+TEST_F(CudfStringFunctionTest, concatWithNullConstant) {
+  auto input = makeRowVector(
+      {makeNullableFlatVector<std::string>({"hello", std::nullopt, "foo"})});
+  assertProjectMatchesVelox(
+      {input},
+      {"concat(c0, CAST(NULL AS VARCHAR)) AS r0",
+       "concat(CAST(NULL AS VARCHAR), c0, '!') AS r1",
+       "concat('a', c0, CAST(NULL AS VARCHAR), 'b') AS r2"});
 }
 
 // Input: {"hello", "München"} + {" wörld", " Straße"}
@@ -596,8 +633,10 @@ TEST_F(CudfStringExprTest, concatWithNullArg) {
       "concat(c0, c1)",
       std::optional<std::string>("hello"),
       std::optional<std::string>(std::nullopt));
-  // Velox CPU, DuckDB, and cudf treat nulls as empty strings here.
-  EXPECT_EQ(result.value(), "hello");
+  // Patch 98-strings: NULL where an argument is NULL, as in Presto and on the
+  // Velox CPU (DuckDB concatenates a NULL as the empty string, and the GPU
+  // used to as well).
+  EXPECT_FALSE(result.has_value());
 }
 
 // concat("hello", " wörld") -> "hello wörld"

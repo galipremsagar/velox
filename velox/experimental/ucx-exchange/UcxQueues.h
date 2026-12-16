@@ -44,6 +44,11 @@ using UcxDataAvailableCallback = std::function<void(
     vector_size_t numRows,
     std::vector<int64_t> remainingBytes)>;
 
+/// Called once output-queue initialization determines whether the task can use
+/// the process-local exchange path. False means the task is broadcast or was
+/// terminated before initialization.
+using UcxIntraNodeEligibilityCallback = std::function<void(bool)>;
+
 struct UcxDataAvailable {
   UcxDataAvailableCallback callback{nullptr};
   std::shared_ptr<cudf::packed_columns> data;
@@ -191,16 +196,37 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
     return initialized_.load(std::memory_order_acquire);
   }
 
+  /// Patch 107: true once terminate() ran (the stall report tells a producer
+  /// queue that ended from one still waiting for its task).
+  bool isTerminated() {
+    std::lock_guard<std::mutex> l(mutex_);
+    return terminated_;
+  }
+
+  /// The task that owns this queue, once initializeTask() published it.
+  std::shared_ptr<exec::Task> task() const {
+    return isInitialized() ? task_ : nullptr;
+  }
+
+  /// Invokes 'callback' once task metadata is initialized and its output kind
+  /// is known. If initialization already completed, invokes it immediately.
+  /// A callback receives false if this queue is broadcast or is terminated
+  /// before initialization.
+  void notifyOnIntraNodeEligibility(UcxIntraNodeEligibilityCallback callback);
+
   /// @brief When we understand the final number of split groups (for grouped
   /// execution only), we need to update the number of producing drivers here.
   void updateNumDrivers(uint32_t newNumDrivers);
 
-  /// @brief Enqueues the data for the given destination. Currently, only
-  /// partitioned output mode is supported where the number of destinations is
-  /// fixed. Is is an error to provide a destination larger than the initial
-  /// number of destinations. This will change in the future and if destination
-  /// > numDestinations, then this will be dynamically adapted like it is done
-  /// in OutputQueue.
+  /// @brief Enqueues the data for the given destination. For partitioned
+  /// output the destination count is fixed and 'destination' must be below
+  /// it. Broadcast and arbitrary output use destination 0: broadcast copies
+  /// the data to every destination queue, arbitrary (Presto's
+  /// SCALED / ROUND_ROBIN partitioning, e.g. the exchange feeding a
+  /// TableWriter stage) hands each batch to the next live destination queue in
+  /// round-robin order, the push-model counterpart of exec::OutputBuffer's
+  /// shared ArbitraryBuffer. Destinations of both kinds may still register
+  /// through updateOutputBuffers() while the task runs.
   /// @param destination The destination, must be < numDestinations.
   /// @param data The data.
   /// @param numRows The number of rows in the data. Supplied by the producer
@@ -230,8 +256,10 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   void noMoreData();
 
   /// @brief Updates the number of destination buffers. For broadcast mode,
-  /// new destinations are backfilled with previously broadcast data.
-  /// Modeled on OutputBuffer::updateOutputBuffers().
+  /// new destinations are backfilled with previously broadcast data; for
+  /// arbitrary mode they start empty and receive later batches round-robin
+  /// (destinations added after the producers finished only get the end
+  /// marker). Modeled on OutputBuffer::updateOutputBuffers().
   void updateOutputBuffers(int numBuffers, bool noMoreBuffers);
 
   /// @brief Returns true if the OutputQueue is finished. Thread-safe.
@@ -244,9 +272,19 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// for 'destination' return empty results.
   void deleteResults(int destination);
 
-  /// Continues any possibly waiting producers. Called when the producer task
-  /// has an error or is cancelled.
-  void terminate();
+  /// Continues any possibly waiting producers and completes the pending
+  /// consumer fetches, those of published destinations and those still waiting
+  /// for their destination to be published. Called through
+  /// UcxOutputQueueManager::removeTask() once the producer task has ended. With
+  /// 'producerFailed' false the task finished, or the coordinator aborted it,
+  /// and every destination gets the end-of-stream marker. With it true the task
+  /// did not finish (it failed or was cancelled) and its output is incomplete:
+  /// the queued pages are dropped, no end marker is handed out, and the pending
+  /// fetches complete with nullptr for the exchange server to answer with the
+  /// failure that UcxOutputQueueManager::producerFailure() records for the
+  /// task. Either way, later getData() calls complete right away with nullptr
+  /// and later updateOutputBuffers() calls are ignored.
+  void terminate(bool producerFailed);
 
   std::string toString();
 
@@ -313,10 +351,16 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
       vector_size_t numRows,
       std::vector<UcxDataAvailable>& dataAvailableCbs);
 
+  // Index of the next live destination queue for arbitrary output,
+  // or -1 when every destination has already been deleted.
+  int32_t nextArbitraryDestinationLocked();
+
   // Returns true when no more destinations can be published. Requires mutex_.
   bool isDestinationCountFinalLocked() const;
 
   // Adds destination queues and restores broadcast data and end markers.
+  // Arbitrary queues start empty; a queue of either kind added after the
+  // producers finished gets the end marker right away.
   void addDestinationQueuesLocked(
       int32_t numDestinations,
       std::vector<UcxDataAvailable>& notifications);
@@ -336,6 +380,10 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // (canUseIntraNode) load with memory_order_acquire so kind_ and task_
   // written before the store are visible.
   std::atomic<bool> initialized_{false};
+
+  // Handshakes that arrived before initializeTask() wait here instead of
+  // permanently selecting the remote UCX path based on a placeholder queue.
+  std::vector<UcxIntraNodeEligibilityCallback> intraNodeEligibilityCallbacks_;
 
   // For broadcast: stores data for late-arriving destinations that need
   // backfill. Cleared once noMoreQueues_ is set.
@@ -359,6 +407,9 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // applies for non-partitioned output buffer type.
   bool noMoreQueues_{false};
 
+  // Round-robin cursor over 'queues_' for arbitrary output.
+  int32_t arbitraryNext_{0};
+
   // For governing multi-threaded access.
   std::mutex mutex_;
 
@@ -371,7 +422,11 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   std::unordered_map<int, std::unique_ptr<UcxDestinationQueue>> pendingQueues_;
 
   // Set by terminate() when this output queue is shut down, including on task
-  // completion, failure, or cancellation. Later getData() reports EOS, and
+  // completion, failure, or cancellation. Later getData() completes right away
+  // with nullptr: the end of the stream, or, for a producer that did not
+  // finish, the failure UcxOutputQueueManager::producerFailure() records (its
+  // destinations hold no end marker, so nothing would ever fire an installed
+  // callback). notifyOnIntraNodeEligibility() then answers false, and
   // updateOutputBuffers() ignores further updates.
   bool terminated_{false};
 

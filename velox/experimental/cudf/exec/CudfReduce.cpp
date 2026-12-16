@@ -22,6 +22,7 @@
 #include "velox/experimental/cudf/exec/DecimalAggregationState.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
@@ -38,10 +39,14 @@
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/approx_distinct_count.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/stream_compaction.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/traits.hpp>
+
+#include <algorithm>
 
 namespace {
 
@@ -96,6 +101,51 @@ using facebook::velox::cudf_velox::validateIntermediateColumnType;
 DEFINE_SIMPLE_REDUCE_AGGREGATOR(Sum, sum)
 DEFINE_SIMPLE_REDUCE_AGGREGATOR(Min, min)
 DEFINE_SIMPLE_REDUCE_AGGREGATOR(Max, max)
+
+// Patch 68: count_if = the sum of the boolean as INT64. cuDF sums a BOOL8
+// column as a BOOL8 (the logical or), so a boolean input is cast to INT64
+// first; the final step sums the INT64 partial counts as they are.
+struct ReduceCountIfAggregator : ReduceAggregator {
+  ReduceCountIfAggregator(
+      core::AggregationNode::Step step,
+      uint32_t inputIndex,
+      VectorPtr constant,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex)
+      : ReduceAggregator(step, inputIndex, constant, resultType, maskIndex) {}
+
+  std::unique_ptr<cudf::column> doReduce(
+      cudf::table_view const& input,
+      TypePtr const& outputType,
+      vector_size_t /* inputRowCount */,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    auto const aggRequest =
+        cudf::make_sum_aggregation<cudf::reduce_aggregation>();
+    auto const cudfOutputType = cudf_velox::veloxToCudfDataType(outputType);
+    auto const injected = cudf_velox::materializeMaskedColumn(
+        input, inputIndex, maskIndex, stream, get_temp_mr());
+    cudf::column_view reduceInput =
+        injected ? injected->view() : input.column(inputIndex);
+    std::unique_ptr<cudf::column> asInt64;
+    if (reduceInput.type().id() == cudf::type_id::BOOL8) {
+      asInt64 = cudf::cast(
+          reduceInput,
+          cudf::data_type{cudf::type_id::INT64},
+          stream,
+          get_temp_mr());
+      reduceInput = asInt64->view();
+    }
+    auto const resultScalar = cudf::reduce(
+        reduceInput, *aggRequest, cudfOutputType, stream, get_temp_mr());
+    if (!resultScalar->is_valid(stream)) {
+      // A count is never null: nothing counted is 0.
+      cudf::numeric_scalar<int64_t> zero(0, /*is_valid=*/true, stream, mr);
+      return cudf::make_column_from_scalar(zero, 1, stream, mr);
+    }
+    return cudf::make_column_from_scalar(*resultScalar, 1, stream, mr);
+  }
+};
 
 struct ReduceCountAggregator : ReduceAggregator {
   ReduceCountAggregator(
@@ -795,16 +845,193 @@ struct ApproxDistinctAggregator : ReduceAggregator {
   std::int32_t precision_;
 };
 
+// Patch 119: global max_by and min_by, as GroupbyMaxByAggregator computes them
+// per group (see its comment for the NULL, tie, mask and NaN rules). The row
+// comes from cudf::reduce ARGMAX/ARGMIN, whose numeric path (booleans,
+// integers, floats) replaces a NULL key by the operator's identity instead of
+// skipping it, so a NULL at an earlier row ties with a valid key equal to the
+// identity (false for max_by over booleans, true for min_by) and wins. The
+// rows with a NULL key, or a NULL state, are dropped first; over the remaining
+// rows the index is exact and a tie goes to the first row. The value and the
+// key are gathered from those rows at the index; -1, no valid key, gathers a
+// NULL row of either, whatever its type.
+struct ReduceMaxByAggregator : ReduceAggregator {
+  ReduceMaxByAggregator(
+      core::AggregationNode::Step step,
+      uint32_t valueIndex,
+      uint32_t compareIndex,
+      const TypePtr& resultType,
+      std::optional<uint32_t> maskIndex,
+      bool isMax)
+      : ReduceAggregator(step, valueIndex, nullptr, resultType, maskIndex),
+        compareIndex_(compareIndex),
+        isMax_(isMax) {}
+
+  std::unique_ptr<cudf::column> doReduce(
+      cudf::table_view const& input,
+      TypePtr const& outputType,
+      vector_size_t /* inputRowCount */,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) override {
+    // The value, the key and, at a merge step, the state, whose NULL excludes
+    // its row as a NULL key does.
+    std::vector<cudf::column_view> columns;
+    std::vector<cudf::size_type> validityKeys;
+    std::unique_ptr<cudf::column> maskedCompare;
+    if (exec::isRawInput(step)) {
+      columns.push_back(input.column(inputIndex));
+      // A masked-out row has its key null-injected and goes with the NULL
+      // keys.
+      maskedCompare = cudf_velox::materializeMaskedColumn(
+          input, compareIndex_, maskIndex, stream, get_temp_mr());
+      columns.push_back(
+          maskedCompare ? maskedCompare->view() : input.column(compareIndex_));
+      validityKeys = {1};
+    } else {
+      const auto state = input.column(inputIndex);
+      VELOX_CHECK(
+          state.type().id() == cudf::type_id::STRUCT,
+          "The max_by/min_by state is row(V, C)");
+      VELOX_CHECK_EQ(state.num_children(), 2);
+      columns.push_back(state.child(0));
+      columns.push_back(state.child(1));
+      columns.push_back(state);
+      validityKeys = {1, 2};
+    }
+    cudf::table_view rows{columns};
+    std::unique_ptr<cudf::table> compacted;
+    if (std::any_of(
+            validityKeys.begin(), validityKeys.end(), [&](auto key) {
+              return columns[key].has_nulls();
+            })) {
+      compacted = cudf::drop_nulls(
+          rows,
+          validityKeys,
+          static_cast<cudf::size_type>(validityKeys.size()),
+          stream,
+          get_temp_mr());
+      rows = compacted->view();
+    }
+
+    cudf::size_type index = -1;
+    std::unique_ptr<cudf::column> nanFreeCompare;
+    if (rows.num_rows() > 0) {
+      auto compare = rows.column(1);
+      nanFreeCompare =
+          cudf_velox::replaceNanCompareKeys(compare, stream, get_temp_mr());
+      if (nanFreeCompare) {
+        compare = nanFreeCompare->view();
+      }
+      auto const aggRequest = isMax_
+          ? cudf::make_argmax_aggregation<cudf::reduce_aggregation>()
+          : cudf::make_argmin_aggregation<cudf::reduce_aggregation>();
+      auto const result = cudf::reduce(
+          compare,
+          *aggRequest,
+          cudf::data_type{cudf::type_id::INT32},
+          stream,
+          get_temp_mr());
+      if (result->is_valid(stream)) {
+        index = static_cast<cudf::numeric_scalar<cudf::size_type> const&>(
+                    *result)
+                    .value(stream);
+      }
+    }
+
+    // One gather at the index yields the one-row value and key.
+    cudf::numeric_scalar<cudf::size_type> indexScalar(
+        index, /*is_valid=*/true, stream, get_temp_mr());
+    auto const gatherMap =
+        cudf::make_column_from_scalar(indexScalar, 1, stream, get_temp_mr());
+    const bool isState = exec::isPartialOutput(step);
+    std::vector<cudf::column_view> payload{rows.column(0)};
+    if (isState) {
+      payload.push_back(rows.column(1));
+    }
+    auto gathered = cudf::gather(
+        cudf::table_view{payload},
+        gatherMap->view(),
+        cudf::out_of_bounds_policy::NULLIFY,
+        cudf::negative_index_policy::NOT_ALLOWED,
+        stream,
+        cudf::memory_resources{mr, get_temp_mr()});
+    auto gatheredColumns = gathered->release();
+    if (!isState) {
+      auto value = std::move(gatheredColumns[0]);
+      const auto cudfType = cudf_velox::veloxToCudfDataType(outputType);
+      if (!cudf::is_nested(value->type()) && value->type() != cudfType) {
+        value = cudf::cast(*value, cudfType, stream, mr);
+      }
+      return value;
+    }
+    // The row(V, C) state: NULL, children included, without a valid key.
+    const bool isNull = index < 0;
+    return cudf::make_structs_column(
+        /*num_rows=*/1,
+        std::move(gatheredColumns),
+        /*null_count=*/isNull ? 1 : 0,
+        cudf::create_null_mask(
+            /*size=*/1,
+            isNull ? cudf::mask_state::ALL_NULL
+                   : cudf::mask_state::UNALLOCATED,
+            stream,
+            cudf::memory_resources{mr, get_temp_mr()}),
+        stream,
+        mr);
+  }
+
+ private:
+  // Post-permutation index of the compare key at the raw-input steps; at the
+  // other steps the state column sits at inputIndex.
+  const uint32_t compareIndex_;
+  const bool isMax_;
+};
+
 std::unique_ptr<ReduceAggregator> createReduceAggregator(
     const ResolvedAggregateInfo& p) {
   auto const& kind = p.kind;
   auto prefix = cudf_velox::CudfConfig::getInstance().functionNamePrefix;
+  const auto originalName = cudf_velox::getOriginalName(kind);
+  if (originalName == prefix + "max_by" || originalName == prefix + "min_by") {
+    // Patch 119: ahead of the prefix matches below, which would take max_by
+    // for max and min_by for min.
+    const bool rawInput = exec::isRawInput(p.companionStep);
+    VELOX_CHECK_EQ(
+        p.inputIndices.size(),
+        rawInput ? 2 : 1,
+        "{} takes a value and a compare key",
+        kind);
+    return std::make_unique<ReduceMaxByAggregator>(
+        p.companionStep,
+        p.inputIndices[0],
+        p.inputIndices[rawInput ? 1 : 0],
+        p.resultType,
+        p.maskIndex,
+        originalName == prefix + "max_by");
+  }
   if (kind.rfind(prefix + "sum", 0) == 0) {
     if (p.isDecimalAggregate) {
       return std::make_unique<ReduceDecimalSumAggregator>(
           p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
     }
     return std::make_unique<ReduceSumAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "count_if", 0) == 0) {
+    // Patch 68: the sum of the boolean as INT64; the final step sums the
+    // partial counts.
+    return std::make_unique<ReduceCountIfAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "bool_or", 0) == 0) {
+    // Patch 68: the maximum of the booleans; bool_and the minimum.
+    return std::make_unique<ReduceMaxAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "bool_and", 0) == 0) {
+    return std::make_unique<ReduceMinAggregator>(
+        p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
+  } else if (kind.rfind(prefix + "arbitrary", 0) == 0) {
+    // Patch 68: any non-null value of the group; the GPU takes the minimum,
+    // which is deterministic.
+    return std::make_unique<ReduceMinAggregator>(
         p.companionStep, p.inputIndex, p.constant, p.resultType, p.maskIndex);
   } else if (kind.rfind(prefix + "count", 0) == 0) {
     VELOX_CHECK(p.countInputKind.has_value());
@@ -844,9 +1071,10 @@ std::vector<std::unique_ptr<ReduceAggregator>> toReduceAggregators(
     core::AggregationNode::Step step,
     TypePtr const& outputType,
     std::vector<VectorPtr> const& constants,
+    std::vector<std::vector<uint32_t>> const& inputIndices,
     std::vector<std::optional<uint32_t>> const& maskChannels) {
   auto params = resolveAggregateInfos(
-      aggregationNode, step, outputType, constants, maskChannels);
+      aggregationNode, step, outputType, constants, inputIndices, maskChannels);
 
   std::vector<std::unique_ptr<ReduceAggregator>> aggregators;
   aggregators.reserve(params.size());
@@ -876,29 +1104,53 @@ bool canReduceBeEvaluatedByCudf(
   // Get the aggregation step from the node
   auto step = aggregationNode.step();
 
-  // Check supported aggregation functions using reduce registry
+  // Check supported aggregation functions using reduce registry. Patch 119:
+  // each refusal names its reason, ahead of the generic line the adapter logs
+  // for the node.
   for (const auto& aggregate : aggregationNode.aggregates()) {
+    const auto& name = aggregate.call->name();
     // Use step-aware validation that handles partial/final/intermediate steps
     if (!canReduceAggregationBeEvaluatedByCudf(
             *aggregate.call, step, aggregate.rawInputTypes, queryCtx)) {
+      LOG_FALLBACK(
+          "Aggregate {} is not supported by cuDF at step {} with input types {} (call {}), PlanNode id: {}",
+          name,
+          core::AggregationNode::toName(step),
+          aggregateInputTypeNames(*aggregate.call),
+          aggregate.call->toString(),
+          aggregationNode.id());
       return false;
     }
 
     // `distinct` aggregations are not supported, in testing fails with "De-dup
     // before aggregation is not yet supported"
     if (aggregate.distinct) {
+      LOG_FALLBACK(
+          "DISTINCT {} is not supported by cuDF on this path at step {}, PlanNode id: {}",
+          name,
+          core::AggregationNode::toName(step),
+          aggregationNode.id());
       return false;
     }
 
     if (!sortingKeysSupportedByCudf(aggregate)) {
+      LOG_FALLBACK(
+          "ORDER BY in {} is not supported by cuDF, PlanNode id: {}",
+          name,
+          aggregationNode.id());
       return false;
     }
 
     if (!maskSupportedByCudf(aggregate, step, getReduceAggregationRegistry())) {
+      LOG_FALLBACK(
+          "FILTER mask of {} is not supported by cuDF at step {}, PlanNode id: {}",
+          name,
+          core::AggregationNode::toName(step),
+          aggregationNode.id());
       return false;
     }
 
-    if (isCountFunctionName(aggregate.call->name())) {
+    if (isCountFunctionName(name)) {
       continue;
     }
 
@@ -906,6 +1158,11 @@ bool canReduceBeEvaluatedByCudf(
     for (const auto& input : aggregate.call->inputs()) {
       auto expandedInput = expandFieldReference(input, sourceNode);
       if (!canExprRunOnGpu(expandedInput, queryCtx, pool)) {
+        LOG_FALLBACK(
+            "Input {} of {} cannot be evaluated by cuDF, PlanNode id: {}",
+            expandedInput->toString(),
+            name,
+            aggregationNode.id());
         return false;
       }
     }
@@ -951,6 +1208,7 @@ void CudfReduce::initialize() {
       aggregationNode_->step(),
       outputType_,
       aggregationInput.constants,
+      aggregationInput.inputIndices,
       aggregationInput.maskChannels);
 
   aggregationNode_.reset();

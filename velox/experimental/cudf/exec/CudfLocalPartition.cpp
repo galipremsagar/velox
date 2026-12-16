@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfLocalPartition.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
+#include "velox/experimental/cudf/exec/VeloxHashPartition.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/core/PlanNode.h"
@@ -32,11 +34,11 @@
 namespace facebook::velox::cudf_velox {
 
 namespace {
-// Remote UCX output uses DEFAULT_HASH_SEED. Reusing that hash locally makes
-// divisible partition counts correlate (e.g. four remote partitions -> two
-// local drivers), leaving local drivers empty. Keep one distinct local seed
-// across operators so equal keys and paired local join inputs remain colocated.
-constexpr auto kLocalExchangeHashSeed = cudf::DEFAULT_HASH_SEED ^ 0x9e3779b9U;
+// Hash partitioning follows velox::exec::HashPartitionFunction exactly (see
+// VeloxHashPartition.h): the remote exchange uses the raw Velox hash and the
+// local exchange Velox's re-mixed localExchangeHash(), which keeps the two
+// uncorrelated (no empty local drivers for divisible partition counts) and
+// lets CPU and GPU producers of one exchange agree on every key's consumer.
 
 template <class... Deriveds, class Base>
 bool isAnyOf(const Base* p) {
@@ -71,6 +73,57 @@ bool CudfLocalPartition::shouldReplace(
   return false;
 }
 
+namespace {
+
+// Where the rows of a plan node go.
+enum class RowConsumer {
+  kNotFound, // the node is not in this subtree
+  kPassThrough, // only filters and projections so far
+  kJoinBuild, // the build side of a hash join
+  kOther, // anything else
+};
+
+// Finds 'targetId' below 'node' and classifies the first node above it that
+// is not a filter or a projection.
+RowConsumer findRowConsumer(
+    const core::PlanNode& node,
+    const core::PlanNodeId& targetId) {
+  const auto& sources = node.sources();
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto& source = sources[i];
+    if (source == nullptr) {
+      continue;
+    }
+    const auto below = source->id() == targetId
+        ? RowConsumer::kPassThrough
+        : findRowConsumer(*source, targetId);
+    if (below == RowConsumer::kNotFound) {
+      continue;
+    }
+    if (below != RowConsumer::kPassThrough) {
+      return below;
+    }
+    if (dynamic_cast<const core::HashJoinNode*>(&node) != nullptr) {
+      return i == 1 ? RowConsumer::kJoinBuild : RowConsumer::kOther;
+    }
+    if (dynamic_cast<const core::ProjectNode*>(&node) != nullptr ||
+        dynamic_cast<const core::FilterNode*>(&node) != nullptr) {
+      return RowConsumer::kPassThrough;
+    }
+    return RowConsumer::kOther;
+  }
+  return RowConsumer::kNotFound;
+}
+
+} // namespace
+
+bool localPartitionFeedsJoinBuild(
+    const core::PlanNodePtr& planRoot,
+    const core::PlanNodeId& localPartitionId) {
+  return planRoot != nullptr &&
+      findRowConsumer(*planRoot, localPartitionId) == RowConsumer::kJoinBuild;
+}
+
 CudfLocalPartition::CudfLocalPartition(
     int32_t operatorId,
     exec::DriverCtx* ctx,
@@ -88,54 +141,49 @@ CudfLocalPartition::CudfLocalPartition(
       queues_{
           ctx->task->getLocalExchangeQueues(ctx->splitGroupId, planNode->id())},
       numPartitions_{queues_.size()} {
-  // Following is IMO a hacky way to get the partition key indices. It is to
-  // workaround the fact that the partition spec constructs the hash function
-  // directly and has no public methods to get the partition key indices.
-
-  // When the operator is of type kRepartition, the partition spec is a string
-  // in the format "HASH(key1, key2, ...)"
-  // We're going to extract the keys between HASH( and ) and find their indices
-  // in the output row type.
-
-  // When operator is of type kGather, we don't need to store any partition key
-  // indices because we're going to merge all the incoming streams together.
-
-  // Get partition function specification string
+  // The partition keys come from the spec object: exec::HashPartitionFunctionSpec
+  // exposes its key channels (kConstantChannel for a constant key) and the
+  // constant values, so a spec such as HASH(c0, 'literal') or the key-less
+  // HASH() is handled exactly as the Velox LocalPartition handles it.
   std::string spec = planNode->partitionFunctionSpec().toString();
   auto* hashFunctionSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
       &planNode->partitionFunctionSpec());
 
-  // Only parse keys if it's a hash function
   if (hashFunctionSpec) {
-    // Extract keys between HASH( and )
-    size_t start = spec.find("HASH(") + 5;
-    size_t end = spec.find(")", start);
-    if (start != std::string::npos && end != std::string::npos) {
-      std::string keysStr = spec.substr(start, end - start);
-
-      // Split by comma to get individual keys.
-      std::vector<std::string> keys;
-      size_t pos = 0;
-      while ((pos = keysStr.find(",")) != std::string::npos) {
-        std::string key = keysStr.substr(0, pos);
-        keys.push_back(key);
-        keysStr.erase(0, pos + 1);
+    const auto& inputType = hashFunctionSpec->inputType();
+    const auto& rowType = planNode->outputType();
+    const auto& constants = hashFunctionSpec->constValues();
+    size_t constIndex = 0;
+    for (const auto channel : hashFunctionSpec->keyChannels()) {
+      if (channel == kConstantChannel) {
+        VELOX_CHECK_LT(
+            constIndex,
+            constants.size(),
+            "constant partition key value missing");
+        const auto& value = constants[constIndex++];
+        hashKeyChannels_.push_back(kConstantChannel);
+        hashKeyTypes_.push_back(value->type());
+        hashKeyConstants_.push_back(value);
+        continue;
       }
-      keys.push_back(keysStr); // Add the last key.
-
-      // Find field indices for each key.
-      const auto& rowType = planNode->outputType();
-      for (const auto& key : keys) {
-        auto trimmedKey = key;
-        // Trim whitespace
-        trimmedKey.erase(0, trimmedKey.find_first_not_of(" "));
-        trimmedKey.erase(trimmedKey.find_last_not_of(" ") + 1);
-
-        auto fieldIndex = rowType->getChildIdx(trimmedKey);
-        partitionKeyIndices_.push_back(fieldIndex);
-      }
+      const auto fieldIndex = rowType->getChildIdx(inputType->nameOf(channel));
+      hashKeyChannels_.push_back(fieldIndex);
+      hashKeyTypes_.push_back(rowType->childAt(fieldIndex));
+      partitionKeyIndices_.push_back(fieldIndex);
     }
+    VELOX_CHECK_EQ(
+        constIndex, constants.size(), "unused constant partition key values");
     partitionFunctionType_ = PartitionFunctionType::kHash;
+    // Patch 142: a join build merges the batches of all its drivers into one
+    // table per task, so which driver gets which key does not matter: hand
+    // whole batches round, instead of hashing, scattering and deep-copying
+    // every batch into one piece per driver.
+    if (numPartitions_ > 1 &&
+        CudfConfig::getInstance().joinBuildLocalPartitionPassThrough &&
+        localPartitionFeedsJoinBuild(
+            ctx->task->planFragment().planNode, planNode->id())) {
+      partitionFunctionType_ = PartitionFunctionType::kRoundRobin;
+    }
   } else if (
       dynamic_cast<const exec::RoundRobinPartitionFunctionSpec*>(
           &planNode->partitionFunctionSpec()) &&
@@ -146,7 +194,8 @@ CudfLocalPartition::CudfLocalPartition(
     partitionFunctionType_ = PartitionFunctionType::kRoundRobinRow;
   }
   VELOX_CHECK(
-      numPartitions_ == 1 || partitionKeyIndices_.size() > 0 ||
+      numPartitions_ == 1 ||
+      partitionFunctionType_ == PartitionFunctionType::kHash ||
       partitionFunctionType_ == PartitionFunctionType::kRoundRobin ||
       partitionFunctionType_ == PartitionFunctionType::kRoundRobinRow);
 
@@ -210,21 +259,32 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
       enqueuePartition(partition, cudfVector);
       return;
     }
+    if (partitionFunctionType_ == PartitionFunctionType::kHash) {
+      // HASH() without keys or with constant keys only: one queue for every
+      // row, as exec::HashPartitionFunction assigns it.
+      if (const auto single = veloxConstantKeysPartition(
+              hashKeyChannels_,
+              hashKeyConstants_,
+              static_cast<uint32_t>(numPartitions_),
+              /*localExchange=*/true)) {
+        enqueuePartition(static_cast<int>(*single), cudfVector);
+        return;
+      }
+    }
     auto [partitionedTable, partitionOffsets] = [&]() {
       auto tableView = cudfVector->getTableView();
-      // Use cudf hash partitioning
+      // Partition exactly as the Velox LocalPartition would (its local
+      // exchange hash), so that CPU and GPU producers of one local exchange
+      // agree on the consumer of every key.
       if (partitionFunctionType_ == PartitionFunctionType::kHash) {
-        std::vector<cudf::size_type> partitionKeyIndices;
-        for (const auto& idx : partitionKeyIndices_) {
-          partitionKeyIndices.push_back(static_cast<cudf::size_type>(idx));
-        }
-
-        return cudf::hash_partition(
+        return veloxHashPartition(
             tableView,
-            partitionKeyIndices,
-            numPartitions_,
-            cudf::hash_id::HASH_MURMUR3,
-            kLocalExchangeHashSeed,
+            hashKeyChannels_,
+            hashKeyTypes_,
+            hashKeyConstants_,
+            static_cast<uint32_t>(numPartitions_),
+            /*localExchange=*/true,
+            pool(),
             stream,
             get_temp_mr());
       } else if (

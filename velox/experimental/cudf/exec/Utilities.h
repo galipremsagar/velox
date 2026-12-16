@@ -27,8 +27,52 @@
 
 namespace facebook::velox::cudf_velox {
 
+/// Returns the maximum number of rows allowed in a single cuDF batch.
+/// Defaults to cudf::size_type max - 1 (~2.1B); overridable via
+/// CudfConfig::batchSizeMaxThreshold, which is capped at the same value: a
+/// strings or lists gather of exactly size_type max rows overflows the
+/// rows + 1 entries of its offsets column.
+size_t maxBatchRows();
+
+/// Patch 55: index pairs a join step may produce
+/// (CudfConfig::joinMaxPairsPerBatch), capped at cudf::size_type max - 1.
+size_t joinMaxPairsPerBatch();
+
+/// Patch 55: estimated bytes of one materialized join output batch
+/// (CudfConfig::joinOutputBatchBytes).
+size_t joinOutputBatchBytes();
+
+/// Patch 55: estimated device bytes per row of 'table': fixed-width columns by
+/// their type size, strings by their average length (at least 8 bytes),
+/// lists and structs from their children, anything else 8 bytes. At least 1,
+/// so it can divide a byte budget. Reads the string columns' sizes on
+/// 'stream'.
+int64_t estimateRowBytes(
+    const cudf::table_view& table,
+    cuda::stream_ref stream);
+
+/// Patch 140: concatenates 'views' like cudf::concatenate, never handing more
+/// than 1'024 inputs to one call (more are concatenated in groups first), so
+/// that the result does not depend on how cuDF copies many small strings
+/// columns of 2 GiB or more in total.
+[[nodiscard]] std::unique_ptr<cudf::table> concatenateBounded(
+    const std::vector<cudf::table_view>& views,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
+
 // Concatenate a vector of cuDF tables into a single table
 [[nodiscard]] std::unique_ptr<cudf::table> concatenateTables(
+    std::vector<std::unique_ptr<cudf::table>> tables,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
+
+/// Batched variant of concatenateTables that groups consecutive input tables
+/// into output tables of at most maxBatchRows() rows. A single input table is
+/// moved through as-is, so an input that already exceeds the limit is emitted
+/// unchanged (table views cannot be split). All input tables must be on
+/// 'stream'.
+[[nodiscard]] std::vector<std::unique_ptr<cudf::table>>
+concatenateTablesBatched(
     std::vector<std::unique_ptr<cudf::table>> tables,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
@@ -222,6 +266,24 @@ void orderCudfVectorDeallocationsAfterStream(
     std::span<const CudfVectorPtr> vectors,
     std::span<const cuda::stream_ref> inputStreams,
     cuda::stream_ref stream);
+
+/// Patch 94: the two halves of orderCudfVectorDeallocationsAfterStream() for a
+/// consumer whose work on @p stream may throw (cudf::concatenate, cudf::merge).
+/// rebindCudfVectorDeallocationsToStream() is host-only: call it once @p stream
+/// waits on the inputs' streams (cudf::detail::join_streams) and before the
+/// work is enqueued, so that the inputs' stream-ordered frees follow that work
+/// whether it returns or throws. It returns false when a vector could not be
+/// rebound; then run orderStreamsAfterStreamNoThrow() over the inputs' streams
+/// after the work, from a scope guard so that it also runs on unwind: it makes
+/// them wait for an event recorded on @p stream (a host wait on @p stream when
+/// that fails) and never throws.
+bool rebindCudfVectorDeallocationsToStream(
+    std::span<const CudfVectorPtr> vectors,
+    cuda::stream_ref stream);
+
+void orderStreamsAfterStreamNoThrow(
+    std::span<const cuda::stream_ref> streams,
+    cuda::stream_ref stream) noexcept;
 
 /// Creates an all-null cuDF column of \p numRows for the given Velox \p type.
 /// Supports cuDF-compatible scalar types and nested Velox ARRAY and ROW types.

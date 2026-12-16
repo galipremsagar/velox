@@ -36,6 +36,8 @@ inline constexpr std::string_view kStreamingGroupbyUsedStat{
     "streamingGroupbyUsed"};
 inline constexpr std::string_view kStreamingGroupbyRebuildsStat{
     "streamingGroupbyRebuilds"};
+inline constexpr std::string_view kStreamingGroupbyCapacityRetriesStat{
+    "streamingGroupbyCapacityRetries"};
 
 // Type-specific adapter between Velox final-aggregation state and libcudf's
 // flattened streaming_groupby request/result interface. prepareInput() must be
@@ -149,15 +151,20 @@ struct GroupbyAggregator {
 };
 
 /// Factory functions for creating groupby aggregators from plan nodes.
-/// 'maskChannels' carries the post-permutation mask column index per
-/// aggregate; pass the raw-input mask channels for raw base/partial steps and
-/// an empty vector for intermediate/final steps. 'queryConfig' supplies the
-/// session properties an aggregate's semantics depend on.
+/// 'inputIndices' carries the post-permutation indices of each aggregate's
+/// input columns for aggregators that run over the permuted input; pass an
+/// empty vector for aggregators that run over the buffered states (one state
+/// column per aggregate after the grouping keys). 'maskChannels' carries the
+/// post-permutation mask column index per aggregate; pass the raw-input mask
+/// channels for raw base/partial steps and an empty vector for
+/// intermediate/final steps. 'queryConfig' supplies the session properties an
+/// aggregate's semantics depend on.
 std::vector<std::unique_ptr<GroupbyAggregator>> toGroupbyAggregators(
     core::AggregationNode const& aggregationNode,
     core::AggregationNode::Step step,
     TypePtr const& outputType,
     std::vector<VectorPtr> const& constants,
+    std::vector<std::vector<uint32_t>> const& inputIndices,
     std::vector<std::optional<uint32_t>> const& maskChannels,
     const core::QueryConfig& queryConfig);
 
@@ -195,9 +202,7 @@ class CudfGroupby : public CudfOperatorBase {
     return !noMoreInput_;
   }
 
-  exec::BlockingReason isBlocked(ContinueFuture* /* unused */) override {
-    return exec::BlockingReason::kNotBlocked;
-  }
+  exec::BlockingReason isBlocked(ContinueFuture* future) override;
 
   bool isFinished() override;
 
@@ -205,6 +210,18 @@ class CudfGroupby : public CudfOperatorBase {
   void doAddInput(RowVectorPtr input) override;
 
   RowVectorPtr doGetOutput() override;
+
+  // The regular output; doGetOutput() appends the default rows of the global
+  // grouping sets once it is drained.
+  RowVectorPtr doGetRegularOutput();
+
+  // Default rows of the global grouping sets (GROUPING SETS with (), ROLLUP,
+  // CUBE) on a raw-input step with no input, as exec::HashAggregation emits
+  // them: the last driver of the pipeline to finish its input decides, from
+  // the input counts of all peers, whether the default rows are due and emits
+  // them once (see GlobalGroupingSetDefaults.h).
+  bool shouldEmitDefaultGlobalGroupingSetRows();
+  bool electDefaultGlobalGroupingSetDriver();
 
   void doNoMoreInput() override;
 
@@ -238,6 +255,12 @@ class CudfGroupby : public CudfOperatorBase {
   std::unique_ptr<cudf::groupby::streaming_groupby> createStreamingGroupby(
       size_t capacity);
 
+  // createStreamingGroupby, retrying with half the capacity (down to
+  // 'minCapacity') when the hash table cannot be allocated. 'capacity' is
+  // updated to the capacity actually used so later growth continues from it.
+  std::unique_ptr<cudf::groupby::streaming_groupby>
+  createStreamingGroupbyWithRetry(size_t& capacity, size_t minCapacity);
+
   void computeFinalGroupbyStreaming(CudfVectorPtr input);
 
   CudfVectorPtr finalizeStreamingGroupby();
@@ -266,6 +289,15 @@ class CudfGroupby : public CudfOperatorBase {
   bool streamingGroupbyEnabled_{false};
   const int64_t maxPartialAggregationMemoryUsage_;
   int64_t numInputRows_ = 0;
+
+  // Global grouping set defaults: cumulative input rows (numInputRows_ is
+  // reset at every partial flush), the election result and the peer barrier.
+  bool hasGlobalGroupingSets_{false};
+  // Kept for the default rows: aggregationNode_ is released after initialize().
+  std::shared_ptr<const core::AggregationNode> globalGroupingSetNode_;
+  uint64_t totalInputRows_{0};
+  bool emitDefaultGlobalGroupingSetRows_{false};
+  ContinueFuture future_{ContinueFuture::makeEmpty()};
 
   bool finished_ = false;
   size_t numAggregates_;

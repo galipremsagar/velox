@@ -19,8 +19,9 @@
 #include <velox/exec/OutputBufferManager.h>
 #include <velox/exec/Task.h>
 #include <functional>
+#include <optional>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #include "velox/experimental/ucx-exchange/UcxQueues.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -59,7 +60,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
 
   /// @brief Updates the number of destination buffers for a task.
   /// For broadcast mode, new destinations are backfilled with previously
-  /// broadcast data.
+  /// broadcast data; for arbitrary mode they start empty and receive later
+  /// batches round-robin.
   bool updateOutputBuffers(
       const std::string& taskId,
       int numBuffers,
@@ -96,13 +98,18 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// @brief
   void deleteResults(std::string_view taskId, int destination);
 
+  /// Fails the task that owns the output queue of 'taskId' with 'error'.
+  /// Used for failures on the communicator thread, which no driver observes.
+  void failTask(std::string_view taskId, const std::exception_ptr& error);
+
   /// @brief Asynchronously returns data through 'notify', immediately if
   /// available. Keeps unpublished readers pending until task initialization or
   /// a buffer update publishes their destination. Published broadcast readers
   /// receive earlier data and the end marker. Invokes 'notify' with nullptr
   /// when the final destination count excludes the reader, results have been
   /// deleted, or the task has terminated. Negative destinations also receive
-  /// nullptr.
+  /// nullptr. Whether a nullptr for a removed task stands for the end of the
+  /// stream or for a producer failure is what producerFailure() tells.
   /// @param taskId The unique taskId.
   /// @param destination The destination.
   /// @param notify The callback function.
@@ -118,9 +125,55 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// source's destructive move would corrupt data for other servers).
   bool canUseIntraNode(std::string_view taskId);
 
+  /// Resolves whether a task can use process-local exchange after its real
+  /// output kind is known. If the task is still represented by a placeholder,
+  /// callback invocation is deferred until initializeTask() or removeTask().
+  void notifyOnIntraNodeEligibility(
+      std::string_view taskId,
+      UcxIntraNodeEligibilityCallback callback);
+
   /// @brief Removes the queue for the given task from the queue manager.
-  /// Calls "terminate" on the queue to awake waiting producers.
+  /// Calls "terminate" on the queue to awake waiting producers and to complete
+  /// the pending consumer fetches. How they complete depends on how the task
+  /// ended, decided here from exec::Task::state() and kept for
+  /// producerFailure(): a task in kFinished hands out the end-of-stream
+  /// marker, and so does one the coordinator aborted (kAborted), whose
+  /// consumers are torn down by the same decision; a task in kFailed, one
+  /// cancelled before it finished (kCanceled: on a presto_cpp worker only the
+  /// local abandoned-task cleanup cancels, so its consumers may be live), one
+  /// still kRunning, or one that never published its metadata (a placeholder
+  /// queue) is reported as failed, so that no consumer completes on its
+  /// partial output and the query cannot end FINISHED with a wrong result.
   void removeTask(const std::string& taskId) override;
+
+  /// Returns why the consumers of 'taskId' must fail when the task was removed
+  /// through removeTask() without having finished: the producer's own error
+  /// text when it has one (bounded to kMaxProducerErrorBytes), otherwise a
+  /// description of how its output queue went. Returns nullopt for a task that
+  /// is live, that finished, that the coordinator aborted, or that is unknown
+  /// here. The exchange server consults this whenever a fetch yields nullptr,
+  /// so a fetch pending at removeTask() and a fetch arriving after it get the
+  /// same answer.
+  std::optional<std::string> producerFailure(std::string_view taskId);
+
+  /// Patch 107: drops the "removed" record of 'taskId' (removeTask() keeps it
+  /// so that late consumers are answered); for tests that reuse task ids.
+  void forgetRemovedTask(std::string_view taskId);
+
+  /// Patch 107: one token describing what a consumer's server sees of the
+  /// producer 'taskId', for the stall report: "queue=placeholder|initialized
+  /// [,terminated] task=<state>", or "queue=removed[(failed)]" once the task
+  /// is gone, or "queue=none".
+  std::string describeProducer(std::string_view taskId);
+
+  /// Patch 111: the producer's state for a server that waits on its queue:
+  /// kGone (no queue: removed or never created), kPlaceholder (a queue the
+  /// server created ahead of the task), kRunning (initialized, task running),
+  /// kEnded (initialized, task finished / aborted / failed / cancelled: its
+  /// output will not grow), kTerminated (queue terminated: the end or the
+  /// failure is on its way).
+  enum class ProducerState { kGone, kPlaceholder, kRunning, kEnded, kTerminated };
+  ProducerState producerState(std::string_view taskId);
 
   /// @brief Returns the queue statistics of the queue associated with the given
   /// task. Returns nullopt when the specified output queue doesn't exist.
@@ -149,9 +202,14 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
       std::mutex>
       queues_;
 
-  // Tracks removed tasks so late readers receive EOS instead of waiting on
+  // Tasks that have been removed via removeTask(), each with the failure its
+  // consumers are told about, or nullopt when they get the end-of-stream
+  // marker (see producerFailure()). Lets a late reader of a removed task
+  // complete right away, with EOS or with that failure, instead of waiting on
   // a recreated placeholder.
-  folly::Synchronized<std::unordered_set<std::string>, std::mutex>
+  folly::Synchronized<
+      std::unordered_map<std::string, std::optional<std::string>>,
+      std::mutex>
       removedTasks_;
 };
 

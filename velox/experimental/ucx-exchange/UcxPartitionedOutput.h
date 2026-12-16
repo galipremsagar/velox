@@ -38,9 +38,10 @@ class UcxPartitionedOutput : public exec::Operator,
   static constexpr int64_t kDefaultTargetRowsPerChunk = 10'000;
 
   /// @param eagerFlush Send every batch as soon as it arrives instead of
-  /// waiting for kUcxPartitionedOutputBatchRows rows. LocalPlanner sets it
-  /// below a small partial LIMIT; the partitioned_output_eager_flush session
-  /// property has the same effect.
+  /// waiting for kUcxPartitionedOutputBatchRows rows or
+  /// kUcxPartitionedOutputBatchBytes bytes. LocalPlanner sets it below a small
+  /// partial LIMIT; the partitioned_output_eager_flush session property has
+  /// the same effect.
   /// @param queueManager Output queue manager the partitions are enqueued to.
   /// Comes from the same exec::OutputTransportEntry that builds this operator,
   /// and must be the process-wide instance used by UcxExchangeServer. Held
@@ -132,8 +133,28 @@ class UcxPartitionedOutput : public exec::Operator,
       cudf::table_view tableView,
       cuda::stream_ref stream);
 
+  // Sends the whole payload (rows, or only the row count of a column-less
+  // payload) to one destination: a HASH spec without keys or with constant
+  // keys only routes everything there, as exec::HashPartitionFunction does.
+  void enqueueAllToDestination(
+      cudf::table_view tableView,
+      vector_size_t numRows,
+      size_t destination,
+      cuda::stream_ref stream);
+
   const std::weak_ptr<UcxOutputQueueManager> queueManager_;
+  // Real (column) partition keys as indices into the output layout: the set
+  // exec::PartitionedOutput::collectNullRows() scans (constants are skipped).
   std::vector<column_index_t> partitionKeyIndices_;
+  // The HASH spec's full key list in key order, as indices into the output
+  // layout or kConstantChannel for a constant key, with the Velox type of each
+  // key and the values of the constant keys (exec::HashPartitionFunctionSpec
+  // convention). The GPU partitioner needs them to hash exactly as
+  // exec::HashPartitionFunction does.
+  std::vector<column_index_t> hashKeyChannels_;
+  std::vector<TypePtr> hashKeyTypes_;
+  std::vector<VectorPtr> hashKeyConstants_;
+  bool isHashSpec_{false};
   const size_t numPartitions_;
 
   // True when rows with a null partition key, plus one arbitrary row, must
@@ -162,12 +183,27 @@ class UcxPartitionedOutput : public exec::Operator,
   /// Concatenates pending inputs and partitions/enqueues the merged result.
   void flushPending();
 
+  /// Patch 99-batching: whether addInput() flushes now: eager flush, the row
+  /// target, the byte cap, or device memory low while inputs pend.
+  bool shouldFlushPending() const;
+
   /// Accumulated CudfVectors awaiting flush.
   std::vector<cudf_velox::CudfVectorPtr> pendingInputs_;
   /// Total rows across pendingInputs_.
   int64_t pendingRows_{0};
+  /// Patch 99-batching: estimated device bytes (CudfVector::estimateFlatSize)
+  /// across pendingInputs_.
+  int64_t pendingBytes_{0};
   /// Configured row threshold for flushing (from QueryConfig).
   const int64_t targetRowsPerChunk_;
+  /// Patch 99-batching: configured byte cap for flushing (from QueryConfig,
+  /// kUcxPartitionedOutputBatchBytes); 0 or less is off.
+  const int64_t targetBytesPerChunk_;
+  /// Patch 99-batching: fraction of the device memory below which the pending
+  /// inputs are flushed as they arrive (from QueryConfig,
+  /// CudfConfig::kCudfBatchFlushFreeFraction, else the process default); 0 or
+  /// less turns the pressure flush off.
+  const double flushFreeFraction_;
   // Flush every batch regardless of targetRowsPerChunk_; see the constructor.
   const bool eagerFlush_;
 };

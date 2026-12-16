@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "velox/exec/ExchangeFactory.h"
+
 namespace facebook::velox::ucx_exchange {
 
 /// Registers the UCX transport on both sides of an exchange edge under
@@ -33,7 +35,13 @@ namespace facebook::velox::ucx_exchange {
 /// exec::Task rather than silently downgrading to the in-memory transport; the
 /// coordinator is responsible for only naming kUcx where the workers register
 /// it.
-void registerUcxTransports();
+///
+/// 'carries' says which row types the transport can carry: UCX pages are cuDF
+/// tables, so registerCudf() passes cuDF's type support. Null means every
+/// type. A planner that resolves an edge against the registries keeps an edge
+/// the transport cannot carry on another transport, and exec::Task rejects a
+/// plan that names kUcx for one anyway.
+void registerUcxTransports(exec::TransportRowTypePredicate carries = nullptr);
 
 /// Removes both kUcx registrations, undoing registerUcxTransports(). Leaves
 /// every other transport alone, including the built-in in-memory default.

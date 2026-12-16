@@ -14,11 +14,25 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/UcxExchangeServer.h"
+#include <fmt/format.h>
 #include <glog/logging.h>
+#include <rmm/cuda_stream.hpp>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <unordered_map>
 #include "cuda_runtime.h"
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/testutil/TestValue.h"
+#include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
+#include "velox/experimental/ucx-exchange/UcxCodecPipeline.h"
+#include "velox/experimental/ucx-exchange/UcxColumnCodec.h"
+#include "velox/experimental/ucx-exchange/UcxCompression.h"
+#include "velox/experimental/ucx-exchange/UcxCompressionCostModel.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -35,13 +49,133 @@ serverStateNames() {
               {UcxExchangeServer::ServerState::WaitingForDataFromQueue,
                "WaitingForDataFromQueue"},
               {UcxExchangeServer::ServerState::DataReady, "DataReady"},
+              {UcxExchangeServer::ServerState::WaitingForCompression,
+               "WaitingForCompression"},
+              {UcxExchangeServer::ServerState::CompressionReady,
+               "CompressionReady"},
               {UcxExchangeServer::ServerState::WaitingForSendComplete,
                "WaitingForSendComplete"},
               {UcxExchangeServer::ServerState::WaitingForIntraNodeRetrieve,
                "WaitingForIntraNodeRetrieve"},
+              {UcxExchangeServer::ServerState::WaitingForFinalMetaSend,
+               "WaitingForFinalMetaSend"},
               {UcxExchangeServer::ServerState::Done, "Done"},
           };
   return kNames;
+}
+
+bool meetsCompressionMinimum(std::size_t bytes) {
+  const auto minimum =
+      cudf_velox::CudfConfig::getInstance().exchangeCompressionMinBytes;
+  return minimum <= 0 || bytes >= static_cast<std::size_t>(minimum);
+}
+
+constexpr std::size_t kLargeAdvancedCodecMinBytes = 128u << 20;
+
+bool isPackedCompressionMode(std::string_view mode) {
+  return mode == "column" || mode == "column-adaptive" || mode == "for" ||
+      mode == "column-dict-pfor" || mode == "column-adaptive-dict-pfor" ||
+      mode == "column-freq-pfor" || mode == "column-adaptive-freq-pfor" ||
+      mode == "column-freq-pfor-min128" ||
+      mode == "column-adaptive-freq-pfor-min128";
+}
+
+bool isAdaptiveCompressionMode(std::string_view mode) {
+  return mode == "column-adaptive" || mode == "column-adaptive-dict-pfor" ||
+      mode == "column-adaptive-freq-pfor" ||
+      mode == "column-adaptive-freq-pfor-min128";
+}
+
+bool enablesAdvancedCodecs(std::string_view mode) {
+  return mode == "column-dict-pfor" || mode == "column-adaptive-dict-pfor" ||
+      mode == "column-freq-pfor" || mode == "column-adaptive-freq-pfor" ||
+      mode == "column-freq-pfor-min128" ||
+      mode == "column-adaptive-freq-pfor-min128";
+}
+
+std::size_t advancedCodecMinBytes(std::string_view mode) {
+  return mode == "column-freq-pfor-min128" ||
+          mode == "column-adaptive-freq-pfor-min128"
+      ? kLargeAdvancedCodecMinBytes
+      : 0;
+}
+
+UcxCompressionCostModel& compressionCostModel() {
+  return UcxCompressionCostModel::instance(
+      cudf_velox::CudfConfig::getInstance().exchangeCompressionSafetyMargin);
+}
+
+void logPackedCompressionAttempt(
+    uint64_t workerId,
+    const std::string& taskId,
+    uint32_t destination,
+    uint32_t sequenceNumber,
+    const std::string& mode,
+    const PackedCompressResult::Stats& stats,
+    bool accepted,
+    double seconds) {
+  if (!VLOG_IS_ON(1)) {
+    return;
+  }
+  const auto regions = stats.raw.regions + stats.byteRans.regions +
+      stats.frameOfReference.regions + stats.deltaFrameOfReference.regions +
+      stats.dictionaryPfor.regions + stats.frequencyPfor.regions +
+      stats.deltaFrequencyPfor.regions;
+  const auto wireBytes = accepted ? stats.candidateBytes : stats.inputBytes;
+  VLOG(1) << "[UCX-CODEC-ATTEMPT] worker=" << workerId << " task=" << taskId
+          << " destination=" << destination << " seq=" << sequenceNumber
+          << " mode=" << mode << " attempted=" << stats.attempted
+          << " accepted=" << accepted << " inputBytes=" << stats.inputBytes
+          << " candidateBytes=" << stats.candidateBytes
+          << " wireBytes=" << wireBytes << " seconds=" << seconds
+          << " regions=" << regions << " rawRegions=" << stats.raw.regions
+          << " rawInputBytes=" << stats.raw.inputBytes
+          << " rawCandidateBytes=" << stats.raw.candidateBytes
+          << " ransRegions=" << stats.byteRans.regions
+          << " ransInputBytes=" << stats.byteRans.inputBytes
+          << " ransCandidateBytes=" << stats.byteRans.candidateBytes
+          << " forRegions=" << stats.frameOfReference.regions
+          << " forInputBytes=" << stats.frameOfReference.inputBytes
+          << " forCandidateBytes=" << stats.frameOfReference.candidateBytes
+          << " deltaRegions=" << stats.deltaFrameOfReference.regions
+          << " deltaInputBytes=" << stats.deltaFrameOfReference.inputBytes
+          << " deltaCandidateBytes="
+          << stats.deltaFrameOfReference.candidateBytes
+          << " dictPforRegions=" << stats.dictionaryPfor.regions
+          << " dictPforInputBytes=" << stats.dictionaryPfor.inputBytes
+          << " dictPforCandidateBytes=" << stats.dictionaryPfor.candidateBytes
+          << " freqPforRegions=" << stats.frequencyPfor.regions
+          << " freqPforInputBytes=" << stats.frequencyPfor.inputBytes
+          << " freqPforCandidateBytes=" << stats.frequencyPfor.candidateBytes
+          << " deltaFreqPforRegions=" << stats.deltaFrequencyPfor.regions
+          << " deltaFreqPforInputBytes=" << stats.deltaFrequencyPfor.inputBytes
+          << " deltaFreqPforCandidateBytes="
+          << stats.deltaFrequencyPfor.candidateBytes
+          << " residualRansAttempts=" << stats.residualRansAttempts
+          << " residualRansAccepted=" << stats.residualRansAccepted
+          << " residualRansInputBytes=" << stats.residualRansInputBytes
+          << " residualRansCandidateBytes=" << stats.residualRansCandidateBytes;
+}
+
+void logBlobCompressionAttempt(
+    uint64_t workerId,
+    const std::string& taskId,
+    uint32_t destination,
+    uint32_t sequenceNumber,
+    const CompressResult::Stats& stats,
+    bool accepted,
+    double seconds) {
+  if (!VLOG_IS_ON(1)) {
+    return;
+  }
+  const auto wireBytes = accepted ? stats.candidateBytes : stats.inputBytes;
+  VLOG(1) << "[UCX-CODEC-ATTEMPT] worker=" << workerId << " task=" << taskId
+          << " destination=" << destination << " seq=" << sequenceNumber
+          << " mode=ans"
+          << " attempted=" << stats.attempted << " accepted=" << accepted
+          << " inputBytes=" << stats.inputBytes
+          << " candidateBytes=" << stats.candidateBytes
+          << " wireBytes=" << wireBytes << " seconds=" << seconds;
 }
 } // namespace
 
@@ -65,13 +199,156 @@ struct MetaSendContext {
 
 struct DataSendContext {
   std::shared_ptr<cudf::packed_columns> data;
+  // Compressed payload when exchange compression kicked in; kept alive with
+  // the context until the DMA completes. When set, the send transfers this
+  // buffer instead of data->gpu_data.
+  std::shared_ptr<rmm::device_buffer> compressedData;
+};
+
+struct UcxExchangeServer::SharedCompressionWork {
+  using Completion =
+      std::function<void(std::shared_ptr<const AsyncCompressionResult>)>;
+
+  explicit SharedCompressionWork(
+      const std::shared_ptr<cudf::packed_columns>& input)
+      : input(input) {}
+
+  void subscribe(Completion completion) {
+    std::shared_ptr<const AsyncCompressionResult> readyResult;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (result) {
+        readyResult = result;
+      } else {
+        completions.push_back(std::move(completion));
+        return;
+      }
+    }
+    completion(std::move(readyResult));
+  }
+
+  void complete(std::shared_ptr<const AsyncCompressionResult> value) {
+    std::vector<Completion> readyCompletions;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      VELOX_CHECK_NULL(result);
+      result = value;
+      readyCompletions = std::move(completions);
+    }
+    for (auto& completion : readyCompletions) {
+      completion(value);
+    }
+  }
+
+  std::weak_ptr<cudf::packed_columns> input;
+  std::mutex mutex;
+  std::shared_ptr<const AsyncCompressionResult> result;
+  std::vector<Completion> completions;
 };
 
 void UcxExchangeServer::setState(ServerState newState) {
   auto oldState = state_.exchange(newState, std::memory_order_seq_cst);
+  stateSinceNs_.store(steadyClockNanos(), std::memory_order_relaxed);
   VLOG(2) << (isIntraNodeTransfer_ ? "[INTRA]" : "[REMOTE]") << " [ExSrv "
           << partitionKey_.toString() << " seq=" << sequenceNumber_ << "] "
           << toName(oldState) << " -> " << toName(newState);
+}
+
+std::string UcxExchangeServer::stallDescription(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::seconds threshold) const {
+  const auto state = state_.load(std::memory_order_relaxed);
+  if (state == ServerState::Done) {
+    return {};
+  }
+  const auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         now.time_since_epoch())
+                         .count();
+  const std::chrono::nanoseconds inState{
+      nowNs - stateSinceNs_.load(std::memory_order_relaxed)};
+  if (inState < threshold) {
+    return {};
+  }
+  // sequenceNumber_ is written on the progress thread only; a stale value in
+  // this report is acceptable.
+  // Patch 107: what the producer side looks like from here, so a report of
+  // servers stuck in WaitingForDataFromQueue says whether their task's queue
+  // is a placeholder (the task never initialized its output), initialized
+  // and alive, or terminated, and what state the task is in.
+  const std::string producer = queueMgr_
+      ? queueMgr_->describeProducer(partitionKey_.taskId)
+      : std::string("queue=none");
+  return fmt::format(
+      "[ExSrv {} {} seq={} in {} for {} s; {}]",
+      isIntraNodeTransfer_ ? "intra" : "remote",
+      partitionKey_.toString(),
+      sequenceNumber_,
+      toName(state),
+      std::chrono::duration_cast<std::chrono::seconds>(inState).count(),
+      producer);
+}
+
+// Patch 111: see the header.
+void UcxExchangeServer::onStallScan(std::chrono::steady_clock::time_point now) {
+  const auto timeoutMs = cudf_velox::CudfConfig::getInstance()
+                             .exchangeServerStallTimeoutMs;
+  if (timeoutMs <= 0 || closed_.load(std::memory_order_acquire) ||
+      state_.load(std::memory_order_relaxed) !=
+          ServerState::WaitingForDataFromQueue ||
+      queueMgr_ == nullptr) {
+    return;
+  }
+  const auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         now.time_since_epoch())
+                         .count();
+  const auto inStateMs =
+      (nowNs - stateSinceNs_.load(std::memory_order_relaxed)) / 1'000'000;
+  if (inStateMs < timeoutMs) {
+    return;
+  }
+  using PS = UcxOutputQueueManager::ProducerState;
+  const auto producer = queueMgr_->producerState(partitionKey_.taskId);
+  if (producer == PS::kRunning || producer == PS::kTerminated) {
+    // A slow producer, or one whose end is already on its way: leave it.
+    return;
+  }
+  LOG(WARNING) << "[ExSrv " << partitionKey_.toString() << "] waited "
+               << inStateMs << " ms for data from a producer that is "
+               << (producer == PS::kGone        ? "gone"
+                       : producer == PS::kEnded ? "ended"
+                                                : "a placeholder nobody initialized")
+               << " (cudf.exchange_server_stall_timeout_ms=" << timeoutMs
+               << "): removing its output queue to end the wait";
+  // removeTask() terminates the queue (or records a removed placeholder) and
+  // completes this server's pending fetch with nullptr; the fetch callback
+  // then reports the producer failure or the end of the stream.
+  queueMgr_->removeTask(partitionKey_.taskId);
+}
+
+void UcxExchangeServer::failProducerSend(
+    std::string_view what,
+    ucs_status_t status) {
+  // Not 'message': VELOX_FAIL declares a local of that name.
+  const auto reason = fmt::format(
+      "UCX exchange send of the {} of page {} from task {} to {} failed: {}",
+      what,
+      sequenceNumber_,
+      partitionKey_.taskId,
+      partitionKey_.toString(),
+      ucs_status_string(status));
+  if (status == UCS_ERR_CANCELED) {
+    // The cancellation close() issues while shutting the server down.
+    VLOG(1) << reason;
+    return;
+  }
+  LOG(WARNING) << reason;
+  if (queueMgr_) {
+    try {
+      VELOX_FAIL("{}", reason);
+    } catch (const VeloxException&) {
+      queueMgr_->failTask(partitionKey_.taskId, std::current_exception());
+    }
+  }
 }
 
 // This constructor is private
@@ -164,6 +441,16 @@ void UcxExchangeServer::process() {
       // to do
       break;
     case ServerState::DataReady:
+      if (shouldPipelineCompression()) {
+        startCompression();
+      } else {
+        sendData();
+      }
+      break;
+    case ServerState::WaitingForCompression:
+      // Completion is published by the codec executor.
+      break;
+    case ServerState::CompressionReady:
       sendData();
       break;
     case ServerState::WaitingForSendComplete:
@@ -192,6 +479,10 @@ void UcxExchangeServer::process() {
         }
       }
       break;
+    case ServerState::WaitingForFinalMetaSend:
+      // The metadata send callback moves the server to Done once the final
+      // message has left. Nothing to do.
+      break;
     case ServerState::Done:
       close();
       if (endpointRef_) {
@@ -200,6 +491,15 @@ void UcxExchangeServer::process() {
       }
       break;
   };
+}
+
+void UcxExchangeServer::onProcessError(const std::exception_ptr& error) {
+  // The exception happened on the communicator thread, where no driver
+  // would otherwise observe it; route it to the task that owns the queue.
+  if (queueMgr_) {
+    queueMgr_->failTask(partitionKey_.taskId, error);
+  }
+  close();
 }
 
 void UcxExchangeServer::close() {
@@ -255,6 +555,268 @@ std::shared_ptr<UcxExchangeServer> UcxExchangeServer::getSelfPtr() {
   return shared_from_this();
 }
 
+bool UcxExchangeServer::endpointAllowsCompression() {
+  VELOX_CHECK_NOT_NULL(endpointRef_);
+  if (!cudaIpcTransport_) {
+    cudaIpcTransport_ = endpointRef_->usesTransport("cuda_ipc");
+  }
+  const bool allowCudaIpc =
+      cudf_velox::CudfConfig::getInstance().exchangeCompressionAllowCudaIpc;
+  // Patch 99-failover: a page in managed memory (the fallback of
+  // cudf.managed_failover_enabled) travels through cuda_copy whatever lanes
+  // the endpoint has, never through cuda_ipc, so the IPC veto does not apply
+  // to it (see compressionAllowedForEndpoint()). The page is probed only
+  // while the failover is installed: without it no page is managed, and the
+  // gate costs what it did before.
+  const bool managedPage = cudf_velox::managedFailoverInstalled() &&
+      dataPtr_ && dataPtr_->gpu_data &&
+      isManagedMemory(dataPtr_->gpu_data->data());
+  const bool allowed = compressionAllowedForEndpoint(
+      cudaIpcTransport_, allowCudaIpc, managedPage);
+  VLOG(1) << "[UCX-COMPRESSION-TRANSPORT] cudaIpcKnown="
+          << cudaIpcTransport_.has_value()
+          << " cudaIpc=" << cudaIpcTransport_.value_or(true)
+          << " allowCudaIpc=" << allowCudaIpc
+          << " managedPage=" << managedPage << " allowed=" << allowed;
+  return allowed;
+}
+
+const UcxCompressionCostModel::Decision&
+UcxExchangeServer::compressionDecision() {
+  VELOX_CHECK_NOT_NULL(dataPtr_);
+  if (!compressionDecision_) {
+    compressionDecision_ = compressionCostModel().decide(
+        partitionKey_.taskId, dataPtr_->gpu_data->size());
+    const auto& decision = *compressionDecision_;
+    VLOG(1) << "[UCX-COMPRESSION-DECISION] worker="
+            << communicator_->getWorkerId() << " task=" << partitionKey_.taskId
+            << " destination=" << partitionKey_.destination
+            << " seq=" << sequenceNumber_ << " action="
+            << UcxCompressionCostModel::actionName(decision.action)
+            << " rawBytes=" << dataPtr_->gpu_data->size()
+            << " encodeSamples=" << decision.encodeSamples
+            << " transferSamples=" << decision.transferSamples
+            << " decodeSamples=" << decision.decodeSamples
+            << " candidateRatio=" << decision.candidateRatio
+            << " effectiveTransferBps="
+            << decision.effectiveTransferBytesPerSecond
+            << " transferSavedSeconds="
+            << decision.estimatedTransferSavedSeconds
+            << " codecSeconds=" << decision.estimatedCodecSeconds;
+  }
+  return *compressionDecision_;
+}
+
+std::pair<std::shared_ptr<UcxExchangeServer::SharedCompressionWork>, bool>
+UcxExchangeServer::acquireSharedCompressionWork(
+    const std::shared_ptr<cudf::packed_columns>& input) {
+  static std::mutex registryMutex;
+  static std::unordered_map<
+      const cudf::packed_columns*,
+      std::weak_ptr<SharedCompressionWork>>
+      registry;
+  static std::size_t acquisitions{0};
+
+  std::lock_guard<std::mutex> lock(registryMutex);
+  if (++acquisitions % 1024 == 0) {
+    for (auto it = registry.begin(); it != registry.end();) {
+      if (it->second.expired()) {
+        it = registry.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  const auto key = input.get();
+  auto it = registry.find(key);
+  if (it != registry.end()) {
+    if (auto work = it->second.lock()) {
+      if (work->input.lock() == input) {
+        return {std::move(work), false};
+      }
+    }
+    registry.erase(it);
+  }
+
+  auto work = std::make_shared<SharedCompressionWork>(input);
+  registry.emplace(key, work);
+  return {std::move(work), true};
+}
+
+bool UcxExchangeServer::shouldPipelineCompression() {
+  if (!codecPipelineEnabled() || isIntraNodeTransfer_ || !dataPtr_ ||
+      !dataPtr_->gpu_data || dataPtr_->gpu_data->size() == 0 ||
+      !meetsCompressionMinimum(dataPtr_->gpu_data->size())) {
+    return false;
+  }
+
+  const auto& mode = cudf_velox::CudfConfig::getInstance().exchangeCompression;
+  if (!isPackedCompressionMode(mode) && mode != "ans") {
+    return false;
+  }
+
+  if (!endpointAllowsCompression()) {
+    return false;
+  }
+
+  return !isAdaptiveCompressionMode(mode) ||
+      compressionDecision().action != UcxCompressionCostModel::Action::kRaw;
+}
+
+void UcxExchangeServer::startCompression() {
+  std::lock_guard<std::recursive_mutex> lock(dataMutex_);
+  VELOX_CHECK(getState() == ServerState::DataReady);
+  VELOX_CHECK_NOT_NULL(dataPtr_);
+
+  auto input = dataPtr_;
+  const auto mode = cudf_velox::CudfConfig::getInstance().exchangeCompression;
+  int device = 0;
+  auto cudaStatus = cudaGetDevice(&device);
+  VELOX_CHECK(
+      cudaStatus == cudaSuccess,
+      "Failed to get codec CUDA device: {}",
+      cudaGetErrorString(cudaStatus));
+
+  setState(ServerState::WaitingForCompression);
+  std::weak_ptr<UcxExchangeServer> weak = weak_from_this();
+  auto [work, ownsCompression] = acquireSharedCompressionWork(input);
+  compressionWork_ = work;
+  work->subscribe(
+      [weak, input](std::shared_ptr<const AsyncCompressionResult> result) {
+        if (auto self = weak.lock()) {
+          self->onCompressionComplete(input, std::move(result));
+        }
+      });
+  if (!ownsCompression) {
+    VLOG(1) << "@" << partitionKey_.taskId
+            << " reusing broadcast compression for destination "
+            << partitionKey_.destination << " sequence " << sequenceNumber_;
+    return;
+  }
+
+  const auto taskId = partitionKey_.taskId;
+  const auto destination = partitionKey_.destination;
+  const auto sequenceNumber = sequenceNumber_;
+  const auto workerId = communicator_->getWorkerId();
+  submitCodecTask([work,
+                   input,
+                   mode,
+                   device,
+                   workerId,
+                   taskId,
+                   destination,
+                   sequenceNumber]() mutable {
+    auto result = std::make_shared<AsyncCompressionResult>();
+    PackedCompressResult::Stats packedStats;
+    CompressResult::Stats blobStats;
+    bool packedMode = false;
+    bool accepted = false;
+    const auto start = std::chrono::steady_clock::now();
+    try {
+      auto status = cudaSetDevice(device);
+      VELOX_CHECK(
+          status == cudaSuccess,
+          "Failed to set codec CUDA device {}: {}",
+          device,
+          cudaGetErrorString(status));
+      static thread_local rmm::cuda_stream codecStream;
+
+      if (isPackedCompressionMode(mode)) {
+        packedMode = true;
+        auto packed = mode == "for"
+            ? compressPackedFor(
+                  input->gpu_data->data(), input->gpu_data->size(), codecStream)
+            : compressPacked(
+                  input->metadata->data(),
+                  input->gpu_data->data(),
+                  input->gpu_data->size(),
+                  codecStream,
+                  0.02,
+                  enablesAdvancedCodecs(mode),
+                  advancedCodecMinBytes(mode));
+        packedStats = packed.stats;
+        accepted = packed.used;
+        if (packed.used) {
+          serializeRegions(packed, input->gpu_data->size(), result->descriptor);
+          result->data =
+              std::make_shared<rmm::device_buffer>(std::move(packed.data));
+        }
+      } else if (mode == "ans") {
+        auto compressed = compressBlob(
+            input->gpu_data->data(), input->gpu_data->size(), codecStream);
+        blobStats = compressed.stats;
+        accepted = compressed.used;
+        if (compressed.used) {
+          result->data =
+              std::make_shared<rmm::device_buffer>(std::move(compressed.data));
+          result->descriptor.reserve(2 + compressed.segSizes.size());
+          result->descriptor.push_back(
+              static_cast<int64_t>(ExchangeCodec::kByteRans));
+          result->descriptor.push_back(
+              static_cast<int64_t>(input->gpu_data->size()));
+          for (auto size : compressed.segSizes) {
+            result->descriptor.push_back(size);
+          }
+        }
+      }
+    } catch (...) {
+      result->error = std::current_exception();
+    }
+    result->seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    if (!result->error) {
+      if (packedMode) {
+        if (isAdaptiveCompressionMode(mode)) {
+          compressionCostModel().recordEncode(
+              taskId,
+              packedStats.inputBytes,
+              packedStats.candidateBytes,
+              result->seconds);
+        }
+        logPackedCompressionAttempt(
+            workerId,
+            taskId,
+            destination,
+            sequenceNumber,
+            mode,
+            packedStats,
+            accepted,
+            result->seconds);
+      } else {
+        logBlobCompressionAttempt(
+            workerId,
+            taskId,
+            destination,
+            sequenceNumber,
+            blobStats,
+            accepted,
+            result->seconds);
+      }
+    }
+
+    work->complete(std::move(result));
+  });
+}
+
+void UcxExchangeServer::onCompressionComplete(
+    const std::shared_ptr<cudf::packed_columns>& input,
+    std::shared_ptr<const AsyncCompressionResult> result) {
+  if (closed_.load(std::memory_order_acquire)) {
+    return;
+  }
+  {
+    std::lock_guard<std::recursive_mutex> lock(dataMutex_);
+    if (getState() != ServerState::WaitingForCompression || dataPtr_ != input) {
+      return;
+    }
+    compressionResult_ = std::move(result);
+    setState(ServerState::CompressionReady);
+  }
+  communicator_->addToWorkQueue(getSelfPtr());
+}
+
 void UcxExchangeServer::sendData() {
   std::lock_guard<std::recursive_mutex> lock(dataMutex_);
 
@@ -291,17 +853,26 @@ void UcxExchangeServer::sendData() {
       setState(ServerState::WaitingForIntraNodeRetrieve);
       communicator_->addToWorkQueue(getSelfPtr());
     } else {
-      // Data pointer is null, so no more data will be coming.
-      // Publish atEnd marker to registry
+      // Data pointer is null, so no more data will be coming. Publish the
+      // atEnd marker to the registry, unless the producer task ended without
+      // finishing: its output is then incomplete and the consumer must fail
+      // rather than take what it received for the whole stream, so the entry
+      // carries the failure instead (see UcxOutputQueueManager::removeTask()).
+      const auto failure = queueMgr_->producerFailure(partitionKey_.taskId);
       VLOG(3) << "@" << partitionKey_.taskId
-              << " Intra-node transfer: publishing atEnd for sequence "
-              << sequenceNumber_;
+              << " Intra-node transfer: publishing "
+              << (failure.has_value() ? "producer failure" : "atEnd")
+              << " for sequence " << sequenceNumber_;
 
       IntraNodeTransferKey key{
           partitionKey_.taskId, partitionKey_.destination, sequenceNumber_};
       intraNodeRetrieveFuture_ =
           IntraNodeTransferRegistry::getInstance()->publish(
-              key, nullptr, /*numRows=*/0, /*atEnd=*/true);
+              key,
+              nullptr,
+              /*numRows=*/0,
+              /*atEnd=*/!failure.has_value(),
+              failure);
       intraNodeAtEndPublished_ = true;
 
       queueMgr_->deleteResults(partitionKey_.taskId, partitionKey_.destination);
@@ -314,6 +885,21 @@ void UcxExchangeServer::sendData() {
     // REMOTE EXCHANGE PATH: Use UCXX for metadata and data transfer
     std::shared_ptr<MetadataMsg> metadataMsg = std::make_shared<MetadataMsg>();
 
+    // Compressed payload for this chunk, when compression is enabled and
+    // pays. Wire descriptor rides in remainingBytes:
+    // [codecId, uncompressedBytes, segSize0, segSize1, ...].
+    std::shared_ptr<rmm::device_buffer> compressedData;
+
+    std::shared_ptr<const AsyncCompressionResult> prepared;
+    if (getState() == ServerState::CompressionReady) {
+      prepared = std::move(compressionResult_);
+      VELOX_CHECK_NOT_NULL(prepared);
+      if (prepared->error) {
+        std::rethrow_exception(prepared->error);
+      }
+      compressedData = prepared->data;
+    }
+
     if (dataPtr_) {
       // Copy metadata (not move) because in broadcast mode, the same
       // packed_columns may be shared across multiple destination queues.
@@ -323,6 +909,152 @@ void UcxExchangeServer::sendData() {
       metadataMsg->dataSizeBytes = dataPtr_->gpu_data->size();
       metadataMsg->numRows = dataNumRows_;
       metadataMsg->remainingBytes = {};
+      if (prepared) {
+        metadataMsg->remainingBytes = prepared->descriptor;
+        if (compressedData) {
+          VLOG(1) << "@" << partitionKey_.taskId << " encodeGBps="
+                  << dataPtr_->gpu_data->size() /
+                  std::max(prepared->seconds, 1e-9) / 1e9
+                  << " bytes=" << dataPtr_->gpu_data->size() << " pipelined=1";
+          VLOG(1) << "@" << partitionKey_.taskId
+                  << " pipeline-compressed chunk " << sequenceNumber_ << ": "
+                  << dataPtr_->gpu_data->size() << " -> "
+                  << compressedData->size() << " bytes";
+        }
+      } else {
+        const auto& compressionMode =
+            cudf_velox::CudfConfig::getInstance().exchangeCompression;
+        const auto inputBytes = dataPtr_->gpu_data->size();
+        const bool configuredPacked = isPackedCompressionMode(compressionMode);
+        const bool configuredBlob = compressionMode == "ans";
+        const bool compressionAllowed =
+            (configuredPacked || configuredBlob) && endpointAllowsCompression();
+        const bool packedMode = compressionAllowed && configuredPacked;
+        const bool blobMode = compressionAllowed && configuredBlob;
+        const bool eligible = meetsCompressionMinimum(inputBytes);
+        const bool adaptive = isAdaptiveCompressionMode(compressionMode);
+        const bool selectedRaw = adaptive && eligible && inputBytes > 0 &&
+            compressionDecision().action ==
+                UcxCompressionCostModel::Action::kRaw;
+        if (inputBytes > 0 && (!eligible || selectedRaw) &&
+            (packedMode || blobMode)) {
+          if (packedMode) {
+            PackedCompressResult::Stats stats;
+            stats.inputBytes = inputBytes;
+            logPackedCompressionAttempt(
+                communicator_->getWorkerId(),
+                partitionKey_.taskId,
+                partitionKey_.destination,
+                sequenceNumber_,
+                compressionMode,
+                stats,
+                false,
+                0.0);
+          } else {
+            CompressResult::Stats stats;
+            stats.inputBytes = inputBytes;
+            logBlobCompressionAttempt(
+                communicator_->getWorkerId(),
+                partitionKey_.taskId,
+                partitionKey_.destination,
+                sequenceNumber_,
+                stats,
+                false,
+                0.0);
+          }
+        } else if (packedMode && inputBytes > 0) {
+          static rmm::cuda_stream columnStream;
+          auto encodeStart = std::chrono::steady_clock::now();
+          auto packed = compressionMode == "for"
+              ? compressPackedFor(
+                    dataPtr_->gpu_data->data(),
+                    dataPtr_->gpu_data->size(),
+                    columnStream)
+              : compressPacked(
+                    dataPtr_->metadata->data(),
+                    dataPtr_->gpu_data->data(),
+                    dataPtr_->gpu_data->size(),
+                    columnStream,
+                    0.02,
+                    enablesAdvancedCodecs(compressionMode),
+                    advancedCodecMinBytes(compressionMode));
+          const double encSeconds =
+              std::chrono::duration<double>(
+                  std::chrono::steady_clock::now() - encodeStart)
+                  .count();
+          if (adaptive) {
+            compressionCostModel().recordEncode(
+                partitionKey_.taskId,
+                packed.stats.inputBytes,
+                packed.stats.candidateBytes,
+                encSeconds);
+          }
+          logPackedCompressionAttempt(
+              communicator_->getWorkerId(),
+              partitionKey_.taskId,
+              partitionKey_.destination,
+              sequenceNumber_,
+              compressionMode,
+              packed.stats,
+              packed.used,
+              encSeconds);
+          if (packed.used) {
+            VLOG(1) << "@" << partitionKey_.taskId << " encodeGBps="
+                    << dataPtr_->gpu_data->size() / encSeconds / 1e9
+                    << " bytes=" << dataPtr_->gpu_data->size();
+            compressedData =
+                std::make_shared<rmm::device_buffer>(std::move(packed.data));
+            serializeRegions(
+                packed,
+                dataPtr_->gpu_data->size(),
+                metadataMsg->remainingBytes);
+            VLOG(1) << "@" << partitionKey_.taskId
+                    << " column-compressed chunk " << sequenceNumber_ << ": "
+                    << dataPtr_->gpu_data->size() << " -> "
+                    << compressedData->size() << " bytes ("
+                    << packed.regions.size() << " regions)";
+          }
+        } else if (blobMode && inputBytes > 0) {
+          // Dedicated stream: the blob is already synchronized by the producer
+          // and compressBlob synchronizes before returning, so the compressed
+          // buffer is settled before the UCX hand-off below.
+          static rmm::cuda_stream compressionStream;
+          auto encodeStart = std::chrono::steady_clock::now();
+          auto compressed = compressBlob(
+              dataPtr_->gpu_data->data(),
+              dataPtr_->gpu_data->size(),
+              compressionStream);
+          const double encSeconds =
+              std::chrono::duration<double>(
+                  std::chrono::steady_clock::now() - encodeStart)
+                  .count();
+          logBlobCompressionAttempt(
+              communicator_->getWorkerId(),
+              partitionKey_.taskId,
+              partitionKey_.destination,
+              sequenceNumber_,
+              compressed.stats,
+              compressed.used,
+              encSeconds);
+          if (compressed.used) {
+            compressedData = std::make_shared<rmm::device_buffer>(
+                std::move(compressed.data));
+            metadataMsg->remainingBytes.reserve(2 + compressed.segSizes.size());
+            metadataMsg->remainingBytes.push_back(
+                static_cast<int64_t>(ExchangeCodec::kByteRans));
+            metadataMsg->remainingBytes.push_back(
+                static_cast<int64_t>(dataPtr_->gpu_data->size()));
+            for (auto segSize : compressed.segSizes) {
+              metadataMsg->remainingBytes.push_back(segSize);
+            }
+            VLOG(1) << "@" << partitionKey_.taskId << " compressed chunk "
+                    << sequenceNumber_ << ": " << dataPtr_->gpu_data->size()
+                    << " -> " << compressedData->size() << " bytes";
+          }
+        }
+      }
+      metadataMsg->dataSizeBytes =
+          compressedData ? compressedData->size() : dataPtr_->gpu_data->size();
       metadataMsg->atEnd = false;
     } else {
       VLOG(3) << "@" << partitionKey_.taskId << " Final exchange for "
@@ -331,7 +1063,22 @@ void UcxExchangeServer::sendData() {
       metadataMsg->dataSizeBytes = 0;
       metadataMsg->numRows = 0;
       metadataMsg->remainingBytes = {};
-      metadataMsg->atEnd = true;
+      // A producer task that ended without finishing left its output
+      // incomplete. Its consumer must fail rather than take the pages it has
+      // for the whole stream, so the final message carries the failure and
+      // does not claim the end of the stream: a receiver built without the
+      // failure trailer then keeps waiting, as it does under HTTP, instead
+      // of finishing (see UcxOutputQueueManager::removeTask()).
+      if (auto failure = queueMgr_->producerFailure(partitionKey_.taskId)) {
+        VLOG(1) << "@" << partitionKey_.taskId
+                << " Reporting producer failure to " << partitionKey_.toString()
+                << ": " << *failure;
+        metadataMsg->atEnd = false;
+        metadataMsg->producerFailed = true;
+        metadataMsg->producerError = std::move(*failure);
+      } else {
+        metadataMsg->atEnd = true;
+      }
     }
 
     auto [serializedMetadata, serMetaSize] = metadataMsg->serialize();
@@ -346,11 +1093,35 @@ void UcxExchangeServer::sendData() {
       completedRequests_.push_back(std::move(metaRequest_));
     }
 
+    // The final message of the partition (the end of the stream, or the
+    // producer failure) has no data behind it, so its send completion is what
+    // finishes this server. The state is set before the send is posted: a
+    // small eager send can complete inline, firing the callback before
+    // build() returns. Moving to Done only from the callback keeps the
+    // message from being cancelled while it is still pending (Done ->
+    // process() -> close() cancels an incomplete metaRequest_), which a
+    // backed-up or still connecting endpoint could otherwise suffer.
+    const bool finalMessage = dataPtr_ == nullptr;
+    if (finalMessage) {
+      setState(ServerState::WaitingForFinalMetaSend);
+    }
+
     // Wrap the serialized metadata in a context so the callback can release
     // it after the send completes, while the Request (and context shell)
     // stays alive for UCP wireup replay.
     auto metaCtx = std::make_shared<MetaSendContext>();
-    metaCtx->metadata = serializedMetadata;
+    // Patch 29b: copy the serialized metadata into a persistent, registered
+    // buffer; the context keeps a reference that the completion callback
+    // drops, while metaSendBuf_ keeps the buffer (and its registration) alive.
+    {
+      auto& buf = metaSendBuf_[sequenceNumber_ & 1];
+      if (!buf) {
+        buf = std::shared_ptr<uint8_t>(
+            new uint8_t[kMaxMetaBufSize], [](uint8_t* p) { delete[] p; });
+      }
+      std::memcpy(buf.get(), serializedMetadata.get(), serMetaSize);
+      metaCtx->metadata = buf;
+    }
 
     metaRequest_ =
         endpointRef_->endpoint_
@@ -358,7 +1129,8 @@ void UcxExchangeServer::sendData() {
                 metaCtx->metadata.get(), serMetaSize, ucxx::Tag{metadataTag})
             .callbackFunction([tid = partitionKey_.toString(),
                                metadataTag,
-                               weakMeta](
+                               weakMeta,
+                               finalMessage](
                                   ucs_status_t status,
                                   std::shared_ptr<void> arg) {
               // Release the metadata buffer from the context. The context
@@ -377,15 +1149,21 @@ void UcxExchangeServer::sendData() {
                     << " metadata send callback called after close, ignoring";
                 return;
               }
+              common::testutil::TestValue::adjust(
+                  "facebook::velox::ucx_exchange::UcxExchangeServer::metadataSendComplete",
+                  &status);
               if (status == UCS_OK) {
                 VLOG(3) << "@" << self->partitionKey_.taskId
                         << " metadata successfully sent to " << tid
                         << " with tag: " << std::hex << metadataTag;
+                if (finalMessage) {
+                  // The end of the stream, or the producer failure, has
+                  // left: this server is finished with its partition.
+                  self->setState(ServerState::Done);
+                  self->communicator_->addToWorkQueue(self);
+                }
               } else {
-                VLOG(0) << "@" << self->partitionKey_.taskId
-                        << " Error in sendData, send metadata "
-                        << ucs_status_string(status)
-                        << " failed for task: " << tid;
+                self->failProducerSend("metadata", status);
                 self->setState(ServerState::Done);
                 self->communicator_->addToWorkQueue(self);
               }
@@ -396,7 +1174,8 @@ void UcxExchangeServer::sendData() {
     // send the data chunk (if any)
     if (dataPtr_) {
       sendStart_ = std::chrono::high_resolution_clock::now();
-      bytes_ = dataPtr_->gpu_data->size();
+      bytes_ =
+          compressedData ? compressedData->size() : dataPtr_->gpu_data->size();
 
       VLOG(3) << "@" << partitionKey_.taskId
               << " Sending rmm::buffer: " << std::hex
@@ -421,13 +1200,16 @@ void UcxExchangeServer::sendData() {
       // stays alive for UCP wireup replay.
       auto dataCtx = std::make_shared<DataSendContext>();
       dataCtx->data = dataPtr_;
+      dataCtx->compressedData = compressedData;
 
+      void* sendPtr = compressedData ? compressedData->data()
+                                     : dataCtx->data->gpu_data->data();
+      const std::size_t sendBytes = compressedData
+          ? compressedData->size()
+          : dataCtx->data->gpu_data->size();
       dataRequest_ =
           endpointRef_->endpoint_
-              ->tagSendBuilder(
-                  dataCtx->data->gpu_data->data(),
-                  dataCtx->data->gpu_data->size(),
-                  ucxx::Tag{dataTag})
+              ->tagSendBuilder(sendPtr, sendBytes, ucxx::Tag{dataTag})
               .callbackFunction(
                   [weakData](ucs_status_t status, std::shared_ptr<void> arg) {
                     // Release the GPU data buffer from the context. The DMA has
@@ -436,6 +1218,7 @@ void UcxExchangeServer::sendData() {
                     // Request.
                     auto ctx = std::static_pointer_cast<DataSendContext>(arg);
                     auto dataHolder = std::move(ctx->data);
+                    auto compressedHolder = std::move(ctx->compressedData);
 
                     if (auto self = weakData.lock()) {
                       self->sendComplete(status, arg);
@@ -446,13 +1229,13 @@ void UcxExchangeServer::sendData() {
               .callbackData(dataCtx)
               .build();
     } else {
-      // Data pointer is null, so no more data will be coming.
+      // Data pointer is null, so no more data will be coming. The server
+      // moves to Done from the metadata send callback, once the final message
+      // has left (see finalMessage above).
       VLOG(3) << "@" << partitionKey_.taskId
               << " Finished transferring partition for task "
               << partitionKey_.toString();
       queueMgr_->deleteResults(partitionKey_.taskId, partitionKey_.destination);
-      setState(ServerState::Done);
-      communicator_->addToWorkQueue(getSelfPtr());
     }
   }
 }
@@ -466,15 +1249,47 @@ void UcxExchangeServer::sendComplete(
             << " sendComplete called after close, ignoring";
     return;
   }
-  if (status == UCS_OK) {
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::sendComplete",
+      &status);
+  // A consumer that closed before the end of its stream matches the pages
+  // still sent to it with receives that take nothing (UcxExchangeSource
+  // draining). UCX 1.22 completes the sender with UCS_OK in that case; a
+  // version that reports the receiver's truncation instead has not lost the
+  // page to a live consumer either, so the stream goes on to its end.
+  const bool discarded = status == UCS_ERR_MESSAGE_TRUNCATED;
+  if (status == UCS_OK || discarded) {
     std::lock_guard<std::recursive_mutex> lock(dataMutex_);
     VELOX_CHECK_NOT_NULL(dataPtr_, "dataPtr_ is null");
 
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = end - sendStart_;
+    const double seconds = std::chrono::duration<double>(duration).count();
     auto micros =
         std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
     auto throughput = (micros > 0) ? (bytes_ / micros) : 0;
+
+    if (discarded) {
+      VLOG(1) << "@" << partitionKey_.taskId << " page " << sequenceNumber_
+              << " to " << partitionKey_.toString()
+              << " was discarded by its closed consumer";
+    } else {
+      VLOG(1) << "[UCX-TRANSFER-SAMPLE] worker="
+              << communicator_->getWorkerId()
+              << " task=" << partitionKey_.taskId
+              << " destination=" << partitionKey_.destination
+              << " seq=" << sequenceNumber_
+              << " rawBytes=" << dataPtr_->gpu_data->size()
+              << " wireBytes=" << bytes_ << " seconds=" << seconds;
+
+      const auto& compressionMode =
+          cudf_velox::CudfConfig::getInstance().exchangeCompression;
+      if (isAdaptiveCompressionMode(compressionMode) &&
+          meetsCompressionMinimum(dataPtr_->gpu_data->size())) {
+        compressionCostModel().recordTransfer(
+            partitionKey_.taskId, bytes_, seconds);
+      }
+    }
 
     VLOG(3) << "@" << partitionKey_.taskId << " duration: "
             << std::chrono::duration_cast<std::chrono::milliseconds>(duration)
@@ -486,13 +1301,13 @@ void UcxExchangeServer::sendComplete(
     this->sequenceNumber_++;
     dataPtr_.reset(); // release memory.
     dataNumRows_ = 0;
+    compressionWork_.reset();
+    compressionDecision_.reset();
     VLOG(3) << "@" << partitionKey_.taskId
             << " Releasing dataPtr_ in sendComplete.";
     setState(ServerState::ReadyToTransfer);
   } else {
-    VLOG(3) << "@" << partitionKey_.taskId
-            << " Error in sendComplete, send complete "
-            << ucs_status_string(status);
+    failProducerSend("data", status);
     setState(ServerState::Done);
   }
   communicator_->addToWorkQueue(getSelfPtr());

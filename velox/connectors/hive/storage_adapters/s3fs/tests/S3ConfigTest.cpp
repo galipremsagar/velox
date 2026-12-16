@@ -17,6 +17,7 @@
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Config.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/config/Config.h"
+#include "velox/connectors/hive/storage_adapters/s3fs/S3DirectReceive.h"
 
 #include <gtest/gtest.h>
 
@@ -37,11 +38,17 @@ TEST(S3ConfigTest, defaultConfig) {
   ASSERT_EQ(s3Config.iamRole(), std::nullopt);
   ASSERT_EQ(s3Config.iamRoleSessionName(), "velox-session");
   ASSERT_EQ(s3Config.payloadSigningPolicy(), "Never");
-  ASSERT_EQ(s3Config.cacheKey("foo", config), "foo");
+  ASSERT_EQ(
+      s3Config.cacheKey("foo", config),
+      "s3:v2:0::3:foo:8:disabled:4:true:5:false");
   ASSERT_EQ(s3Config.bucket(), "");
   ASSERT_EQ(s3Config.useIMDS(), true);
   ASSERT_EQ(s3Config.minPartSize(), 10485760);
   ASSERT_EQ(s3Config.useFips(), std::nullopt);
+  ASSERT_EQ(s3Config.directReceiveMode(), S3DirectReceiveMode::DISABLED);
+  ASSERT_EQ(
+      s3Config.effectiveDirectReceiveMode(), S3DirectReceiveMode::DISABLED);
+  ASSERT_FALSE(s3Config.adaptiveTcpMss());
 }
 
 TEST(S3ConfigTest, overrideConfig) {
@@ -61,7 +68,10 @@ TEST(S3ConfigTest, overrideConfig) {
        "my-credentials-provider"},
       {S3Config::baseConfigKey(S3Config::Keys::kIMDSEnabled), "false"},
       {S3Config::baseConfigKey(S3Config::Keys::kMultipartMinPartSize), "20MB"},
-      {S3Config::baseConfigKey(S3Config::Keys::kUseFips), "true"}};
+      {S3Config::baseConfigKey(S3Config::Keys::kUseFips), "true"},
+      {S3Config::baseConfigKey(S3Config::Keys::kAdaptiveTcpMss), "true"},
+      {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+       "preferred"}};
   auto configBase =
       std::make_shared<config::ConfigBase>(std::move(configFromFile));
   auto s3Config = S3Config("bucket", configBase);
@@ -75,13 +85,133 @@ TEST(S3ConfigTest, overrideConfig) {
   ASSERT_EQ(s3Config.iamRole(), std::optional("iam"));
   ASSERT_EQ(s3Config.iamRoleSessionName(), "velox");
   ASSERT_EQ(s3Config.payloadSigningPolicy(), "RequestDependent");
-  ASSERT_EQ(s3Config.cacheKey("foo", configBase), "endpoint-foo");
-  ASSERT_EQ(s3Config.cacheKey("bar", configBase), "endpoint-bar");
+  ASSERT_EQ(
+      s3Config.cacheKey("foo", configBase),
+      "s3:v2:8:endpoint:3:foo:9:preferred:5:false:4:true");
+  ASSERT_EQ(
+      s3Config.cacheKey("bar", configBase),
+      "s3:v2:8:endpoint:3:bar:9:preferred:5:false:4:true");
   ASSERT_EQ(s3Config.bucket(), "bucket");
   ASSERT_EQ(s3Config.credentialsProvider(), "my-credentials-provider");
   ASSERT_EQ(s3Config.useIMDS(), false);
   ASSERT_EQ(s3Config.minPartSize(), 20971520);
   ASSERT_EQ(s3Config.useFips(), true);
+  ASSERT_EQ(s3Config.directReceiveMode(), S3DirectReceiveMode::PREFERRED);
+  ASSERT_TRUE(s3Config.adaptiveTcpMss());
+  // Plain HTTP resolves PREFERRED to CALLER_BUFFER.
+  ASSERT_EQ(
+      s3Config.effectiveDirectReceiveMode(),
+      S3DirectReceiveMode::CALLER_BUFFER);
+}
+
+TEST(S3ConfigTest, directReceiveModeValidation) {
+  for (const auto& [value, expected] :
+       std::vector<std::pair<std::string, S3DirectReceiveMode>>{
+           {"disabled", S3DirectReceiveMode::DISABLED},
+           {"CALLER-BUFFER", S3DirectReceiveMode::CALLER_BUFFER},
+           {"preferred", S3DirectReceiveMode::PREFERRED},
+           {"required", S3DirectReceiveMode::REQUIRED},
+       }) {
+    auto properties = std::make_shared<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{
+            {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+             value}});
+    EXPECT_EQ(S3Config("bucket", properties).directReceiveMode(), expected);
+  }
+
+  auto properties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+           "sometimes"}});
+  VELOX_ASSERT_USER_THROW(
+      S3Config("bucket", properties),
+      "Expected disabled, caller-buffer, preferred, or required");
+}
+
+TEST(S3ConfigTest, directReceiveTransportValidation) {
+  auto requiredWithoutTls = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {S3Config::baseConfigKey(S3Config::Keys::kSSLEnabled), "false"},
+          {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+           "required"}});
+  VELOX_ASSERT_USER_THROW(
+      S3Config("bucket", requiredWithoutTls),
+      "s3.direct-receive-mode=required requires s3.ssl.enabled=true");
+
+  auto preferredWithTls = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+           "preferred"}});
+  EXPECT_EQ(
+      S3Config("bucket", preferredWithTls).effectiveDirectReceiveMode(),
+      S3DirectReceiveMode::PREFERRED);
+}
+
+TEST(S3ConfigTest, directReceivePolicyIsPartOfFileSystemCacheIdentity) {
+  auto makeProperties = [](std::string mode, std::string ssl) {
+    return std::make_shared<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{
+            {S3Config::baseConfigKey(S3Config::Keys::kEndpoint), "endpoint"},
+            {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+             std::move(mode)},
+            {S3Config::baseConfigKey(S3Config::Keys::kSSLEnabled),
+             std::move(ssl)}});
+  };
+
+  EXPECT_EQ(
+      "s3:v2:8:endpoint:6:bucket:8:disabled:4:true:5:false",
+      S3Config::cacheKey("bucket", makeProperties("disabled", "true")));
+  EXPECT_EQ(
+      "s3:v2:8:endpoint:6:bucket:13:caller-buffer:4:true:5:false",
+      S3Config::cacheKey("bucket", makeProperties("caller-buffer", "true")));
+  EXPECT_EQ(
+      "s3:v2:8:endpoint:6:bucket:9:preferred:4:true:5:false",
+      S3Config::cacheKey("bucket", makeProperties("PREFERRED", "TRUE")));
+  EXPECT_EQ(
+      "s3:v2:8:endpoint:6:bucket:9:preferred:5:false:5:false",
+      S3Config::cacheKey("bucket", makeProperties("preferred", "false")));
+
+  auto disabledProperties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  EXPECT_NE(
+      S3Config::cacheKey("bucket", makeProperties("preferred", "true")),
+      S3Config::cacheKey(
+          "endpoint-bucket-direct-receive-preferred-ssl-true",
+          disabledProperties));
+
+  auto adaptiveProperties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {S3Config::baseConfigKey(S3Config::Keys::kEndpoint), "endpoint"},
+          {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+           "preferred"},
+          {S3Config::baseConfigKey(S3Config::Keys::kSSLEnabled), "true"},
+          {S3Config::baseConfigKey(S3Config::Keys::kAdaptiveTcpMss), "true"}});
+  EXPECT_NE(
+      S3Config::cacheKey("bucket", makeProperties("preferred", "true")),
+      S3Config::cacheKey("bucket", adaptiveProperties));
+}
+
+TEST(S3ConfigTest, bucketPolicyOverrideIsPartOfFileSystemCacheIdentity) {
+  std::string_view bucket = "bucket";
+  // Bucket-specific policy keys, including one spelled with the deprecated
+  // prefix, override the base keys for that bucket only.
+  auto configBase = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {S3Config::baseConfigKey(S3Config::Keys::kEndpoint), "endpoint"},
+          {S3Config::baseConfigKey(S3Config::Keys::kDirectReceiveMode),
+           "disabled"},
+          {S3Config::bucketConfigKey(S3Config::Keys::kDirectReceiveMode, bucket),
+           "caller-buffer"},
+          {"hive.s3.bucket.bucket.adaptive-tcp-mss-enabled", "true"}});
+  EXPECT_EQ(
+      S3Config::cacheKey(bucket, configBase),
+      "s3:v2:8:endpoint:6:bucket:13:caller-buffer:4:true:4:true");
+  EXPECT_EQ(
+      S3Config::cacheKey("other", configBase),
+      "s3:v2:8:endpoint:5:other:8:disabled:4:true:5:false");
+  auto s3Config = S3Config(bucket, configBase);
+  EXPECT_EQ(s3Config.directReceiveMode(), S3DirectReceiveMode::CALLER_BUFFER);
+  EXPECT_TRUE(s3Config.adaptiveTcpMss());
 }
 
 TEST(S3ConfigTest, overrideBucketConfig) {
@@ -127,8 +257,10 @@ TEST(S3ConfigTest, overrideBucketConfig) {
   ASSERT_EQ(s3Config.payloadSigningPolicy(), "Always");
   ASSERT_EQ(
       s3Config.cacheKey(bucket, configBase),
-      "bucket.s3-region.amazonaws.com-bucket");
-  ASSERT_EQ(s3Config.cacheKey("foo", configBase), "endpoint-foo");
+      "s3:v2:30:bucket.s3-region.amazonaws.com:6:bucket:8:disabled:5:false:5:false");
+  ASSERT_EQ(
+      s3Config.cacheKey("foo", configBase),
+      "s3:v2:8:endpoint:3:foo:8:disabled:5:false:5:false");
   ASSERT_EQ(s3Config.credentialsProvider(), "override-credentials-provider");
   ASSERT_EQ(s3Config.useIMDS(), false);
   ASSERT_EQ(s3Config.minPartSize(), 20971520);
@@ -155,7 +287,9 @@ TEST(S3ConfigTest, deprecatedPrefixFallback) {
   ASSERT_EQ(s3Config.secretKey(), std::optional("secret"));
   ASSERT_EQ(s3Config.payloadSigningPolicy(), "Always");
   // cacheKey also honors the deprecated endpoint key.
-  ASSERT_EQ(s3Config.cacheKey(bucket, configBase), "endpoint-bucket");
+  ASSERT_EQ(
+      s3Config.cacheKey(bucket, configBase),
+      "s3:v2:8:endpoint:6:bucket:8:disabled:4:true:5:false");
   // The log settings that RegisterS3FileSystem reads honor the fallback too.
   ASSERT_EQ(
       S3Config::configValue(*configBase, S3Config::kS3LogLevel),
@@ -163,6 +297,28 @@ TEST(S3ConfigTest, deprecatedPrefixFallback) {
   ASSERT_EQ(
       S3Config::configValue(*configBase, S3Config::kS3LogLocation),
       std::optional("/tmp/logs"));
+}
+
+TEST(S3ConfigTest, deprecatedPrefixDirectReceivePolicy) {
+  // Deployments that still spell the policy keys with the deprecated prefix
+  // get the same configuration and the same filesystem cache identity.
+  std::unordered_map<std::string, std::string> configFromFile = {
+      {"hive.s3.endpoint", "endpoint"},
+      {"hive.s3.ssl.enabled", "false"},
+      {"hive.s3.direct-receive-mode", "caller-buffer"},
+      {"hive.s3.adaptive-tcp-mss-enabled", "true"},
+  };
+  auto configBase =
+      std::make_shared<config::ConfigBase>(std::move(configFromFile));
+  auto s3Config = S3Config("bucket", configBase);
+  ASSERT_EQ(s3Config.directReceiveMode(), S3DirectReceiveMode::CALLER_BUFFER);
+  ASSERT_EQ(
+      s3Config.effectiveDirectReceiveMode(),
+      S3DirectReceiveMode::CALLER_BUFFER);
+  ASSERT_TRUE(s3Config.adaptiveTcpMss());
+  ASSERT_EQ(
+      s3Config.cacheKey("bucket", configBase),
+      "s3:v2:8:endpoint:6:bucket:13:caller-buffer:5:false:4:true");
 }
 
 TEST(S3ConfigTest, canonicalPrefixWins) {
@@ -175,7 +331,9 @@ TEST(S3ConfigTest, canonicalPrefixWins) {
       std::make_shared<config::ConfigBase>(std::move(configFromFile));
   auto s3Config = S3Config("bucket", configBase);
   ASSERT_EQ(s3Config.endpoint(), std::optional("canonical"));
-  ASSERT_EQ(s3Config.cacheKey("bucket", configBase), "canonical-bucket");
+  ASSERT_EQ(
+      s3Config.cacheKey("bucket", configBase),
+      "s3:v2:9:canonical:6:bucket:8:disabled:4:true:5:false");
 
   ASSERT_EQ(
       S3Config::configValue(

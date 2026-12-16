@@ -16,21 +16,30 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstUtils.h"
 #include "velox/experimental/cudf/expression/prestosql/UnixtimeFunctions.h"
 
 #include "velox/common/base/Exceptions.h"
 
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
+#include "velox/type/tz/TimeZoneMap.h"
+#include "velox/vector/SimpleVector.h"
+
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/column/scalar_column_view.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -109,46 +118,12 @@ std::unique_ptr<cudf::column> transformWithTicksPerSecond(
   return std::move(transformed->release().front());
 }
 
-// Repeats fromUnixtime() in velox/functions/prestosql/DateTimeImpl.h and
-// scales its millisecond result to the unit.
+// from_unixtime is the precompiled kernel aot::fromUnixtime() of
+// AotFunctionKernels.cu (patch 39), which repeats fromUnixtime() in
+// velox/functions/prestosql/DateTimeImpl.h and scales its millisecond result to
+// the unit.
 // TODO: Reuse fromUnixtime() and toUnixtime() from a compiled kernel once
 // DateTimeImpl.h builds under nvcc (#17266), and drop these copies.
-constexpr std::string_view kFromUnixtimeUdf = R"***(
-__device__ cudf::errc velox_from_unixtime(
-    int64_t* out, double unixtime, int64_t ticksPerSecond) {
-  constexpr int64_t kMaxMillis = 9'223'372'036'854'775'807LL;
-  constexpr int64_t kMinMillis = -kMaxMillis - 1;
-  constexpr int64_t kMaxSeconds = kMaxMillis / 1'000;
-  constexpr int64_t kMinSeconds = kMinMillis / 1'000 - 1;
-  int64_t millis;
-  if (isnan(unixtime)) {
-    millis = 0;
-  } else if (unixtime >= static_cast<double>(kMaxSeconds)) {
-    millis = kMaxMillis;
-  } else if (unixtime <= static_cast<double>(kMinSeconds)) {
-    millis = kMinMillis;
-  } else {
-    double seconds = floor(unixtime);
-    long long fraction = llround((unixtime - seconds) * 1'000.0);
-    if (fraction == 1'000) {
-      seconds += 1.0;
-      fraction = 0;
-    }
-    millis = static_cast<int64_t>(seconds) * 1'000 + fraction;
-  }
-  if (ticksPerSecond == 1) {
-    *out = millis / 1'000 - (millis % 1'000 < 0 ? 1 : 0);
-    return cudf::errc::SUCCESS;
-  }
-  const int64_t ticksPerMilli = ticksPerSecond / 1'000;
-  if (millis > kMaxMillis / ticksPerMilli ||
-      millis < kMinMillis / ticksPerMilli) {
-    return cudf::errc::ARITHMETIC_OVERFLOW;
-  }
-  *out = millis * ticksPerMilli;
-  return cudf::errc::SUCCESS;
-}
-)***";
 
 // Repeats toUnixtime() in velox/functions/prestosql/DateTimeImpl.h: the floor
 // of the seconds plus the non-negative nanoseconds, added as doubles in that
@@ -171,12 +146,85 @@ __device__ void velox_to_unixtime(
 
 } // namespace
 
+// Patch 128: see UnixtimeFunctions.h. FromUnixtimeRow (AotFunctionKernels.cu)
+// flags a millisecond past kMaxMillis / ticksPerMilli, the whole of INT64 in
+// the milliseconds unit, and the seconds unit keeps the floor of the
+// millisecond and never flags; the bound is that limit in whole seconds.
+std::optional<int64_t> FromUnixtimeFunction::maxSecondsForUnit(
+    cudf::type_id unit) {
+  const int64_t ticksPerSecond =
+      kTimestampUnits[unitIndex(cudf::data_type{unit})].ticksPerSecond;
+  if (ticksPerSecond <= 1'000) {
+    return std::nullopt;
+  }
+  const int64_t ticksPerMilli = ticksPerSecond / 1'000;
+  return (std::numeric_limits<int64_t>::max() / ticksPerMilli) / 1'000;
+}
+
+namespace {
+
+std::optional<int64_t> constantBigintValue(const core::TypedExprPtr& expr) {
+  if (expr == nullptr || !expr->isConstantKind() ||
+      !expr->type()->isBigint()) {
+    return std::nullopt;
+  }
+  const auto* constExpr = expr->asUnchecked<core::ConstantTypedExpr>();
+  if (constExpr->hasValueVector()) {
+    const auto& vector = constExpr->valueVector();
+    if (vector->isNullAt(0)) {
+      return std::nullopt;
+    }
+    return vector->as<SimpleVector<int64_t>>()->valueAt(0);
+  }
+  if (constExpr->value().isNull()) {
+    return std::nullopt;
+  }
+  return constExpr->value().value<int64_t>();
+}
+
+// Patch 69: the zone key of a from_unixtime call's constant zone arguments
+// (a zone name, or hours and minutes of a fixed offset), as the CPU resolves
+// them; nullopt when they are not constant or name no zone.
+std::optional<int16_t> constantZoneKey(const core::TypedExprPtr& expr) {
+  const auto& inputs = expr->inputs();
+  if (inputs.size() == 2) {
+    const auto zone = constantVarcharValue(inputs[1]);
+    if (!zone.has_value()) {
+      return std::nullopt;
+    }
+    const auto key = tz::getTimeZoneID(
+        std::string_view(zone->data(), zone->size()), /*failOnError=*/false);
+    return key >= 0 ? std::optional<int16_t>(key) : std::nullopt;
+  }
+  if (inputs.size() == 3) {
+    const auto hours = constantBigintValue(inputs[1]);
+    const auto minutes = constantBigintValue(inputs[2]);
+    if (!hours.has_value() || !minutes.has_value()) {
+      return std::nullopt;
+    }
+    try {
+      return tz::getTimeZoneID(
+          static_cast<int32_t>(*hours * 60 + *minutes));
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
 bool FromUnixtimeFunction::canEvaluate(const core::TypedExprPtr& expr) {
-  if (expr->inputs().size() != 1 || !expr->type()->isTimestamp()) {
+  const auto& inputs = expr->inputs();
+  if (inputs.empty() || inputs[0]->isConstantKind() ||
+      !inputs[0]->type()->isDouble()) {
     return false;
   }
-  const auto& input = expr->inputs()[0];
-  return !input->isConstantKind() && input->type()->isDouble();
+  if (inputs.size() == 1) {
+    return expr->type()->isTimestamp();
+  }
+  return isTimestampWithTimeZoneType(expr->type()) &&
+      constantZoneKey(expr).has_value();
 }
 
 FromUnixtimeFunction::FromUnixtimeFunction(
@@ -186,31 +234,51 @@ FromUnixtimeFunction::FromUnixtimeFunction(
       canEvaluate(expr),
       "from_unixtime expression cannot be evaluated by "
       "prestosql::FromUnixtimeFunction");
-  timestampType_ = veloxToCudfDataType(expr->type());
-  ticksPerSecond_ = makeTicksPerSecondScalar(
-      kTimestampUnits[unitIndex(timestampType_)].ticksPerSecond);
+  zoned_ = isTimestampWithTimeZoneType(expr->type());
+  if (zoned_) {
+    // The packed value holds milliseconds: the kernel writes them directly.
+    timestampType_ = cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS};
+    timeZoneKey_ = static_cast<int64_t>(*constantZoneKey(expr)) & kTimezoneMask;
+  } else {
+    timestampType_ = veloxToCudfDataType(expr->type());
+  }
+  ticksPerSecond_ = kTimestampUnits[unitIndex(timestampType_)].ticksPerSecond;
+  // Patch 39: zeroed and synchronized once here, on this thread's default
+  // stream, as the scalars of these constructors are.
+  errorFlag_ = std::make_unique<aot::DeviceErrorFlag>(
+      getDefaultStreamForCurrentThread(), get_temp_mr());
 }
 
 ColumnOrView FromUnixtimeFunction::eval(
     std::vector<ColumnOrView>& inputColumns,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
-  std::unique_ptr<cudf::column> ticks;
-  try {
-    ticks = transformWithTicksPerSecond(
-        kFromUnixtimeUdf,
-        asView(inputColumns[0]),
-        *ticksPerSecond_,
-        cudf::data_type{cudf::type_id::INT64},
+  // Patch 39: one precompiled kernel. A millisecond outside the range of the
+  // unit, the kernel's only error, sets errorFlag_, which checkDeviceErrors()
+  // turns into the user error once the batch is done; nothing waits here.
+  auto ticks = aot::fromUnixtime(
+      asView(inputColumns[0]), ticksPerSecond_, errorFlag_->data(), stream, mr);
+  errorFlag_->recordAfterLaunch(stream);
+  if (zoned_) {
+    // Patch 69: pack(millis, zoneKey) = millis << kMillisShift | key, the
+    // TIMESTAMP WITH TIME ZONE the CPU gives for the zone.
+    const auto int64 = cudf::data_type{cudf::type_id::INT64};
+    cudf::numeric_scalar<int64_t> shift(
+        kMillisShift, /*is_valid=*/true, stream, get_temp_mr());
+    auto packed = cudf::binary_operation(
+        ticks->view(),
+        shift,
+        cudf::binary_operator::SHIFT_LEFT,
+        int64,
         stream,
-        mr);
-  } catch (const cudf::evaluation_error&) {
-    // The kernel's only error is a millisecond outside the range of the unit.
-    VELOX_USER_FAIL(
-        "from_unixtime result is out of range for the cuDF timestamp unit "
-        "set by {}: {}",
-        CudfConfig::kCudfTimestampUnit,
-        kTimestampUnits[unitIndex(timestampType_)].name);
+        timeZoneKey_ == 0 ? mr : get_temp_mr());
+    if (timeZoneKey_ == 0) {
+      return packed;
+    }
+    cudf::numeric_scalar<int64_t> key(
+        timeZoneKey_, /*is_valid=*/true, stream, get_temp_mr());
+    return cudf::binary_operation(
+        packed->view(), key, cudf::binary_operator::BITWISE_OR, int64, stream, mr);
   }
   // The kernel writes the ticks of timestampType_, so the timestamp column
   // takes over the INT64 buffers as they are.
@@ -225,12 +293,27 @@ ColumnOrView FromUnixtimeFunction::eval(
       nullCount);
 }
 
+void FromUnixtimeFunction::checkDeviceErrors(bool wait) const {
+  const auto status =
+      wait ? std::optional<int32_t>(errorFlag_->wait()) : errorFlag_->poll();
+  if (status.has_value() && *status != 0) {
+    VELOX_USER_FAIL(
+        "from_unixtime result is out of range for the cuDF timestamp unit "
+        "set by {}: {}",
+        CudfConfig::kCudfTimestampUnit,
+        kTimestampUnits[unitIndex(timestampType_)].name);
+  }
+}
+
 bool ToUnixtimeFunction::canEvaluate(const core::TypedExprPtr& expr) {
   if (expr->inputs().size() != 1 || !expr->type()->isDouble()) {
     return false;
   }
   const auto& input = expr->inputs()[0];
-  return !input->isConstantKind() && input->type()->isTimestamp();
+  // Patch 98-datetime: the TIMESTAMP WITH TIME ZONE form too.
+  return !input->isConstantKind() &&
+      (input->type()->isTimestamp() ||
+       isTimestampWithTimeZoneType(input->type()));
 }
 
 ToUnixtimeFunction::ToUnixtimeFunction(
@@ -240,6 +323,7 @@ ToUnixtimeFunction::ToUnixtimeFunction(
       canEvaluate(expr),
       "to_unixtime expression cannot be evaluated by "
       "prestosql::ToUnixtimeFunction");
+  zoned_ = isTimestampWithTimeZoneType(expr->inputs()[0]->type());
   for (size_t unit = 0; unit < kTimestampUnits.size(); ++unit) {
     ticksPerSecond_[unit] =
         makeTicksPerSecondScalar(kTimestampUnits[unit].ticksPerSecond);
@@ -251,6 +335,26 @@ ColumnOrView ToUnixtimeFunction::eval(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
   const auto input = asView(inputColumns[0]);
+  if (zoned_) {
+    // Patch 98-datetime: (double)unpackMillisUtc(value) / 1000, the one
+    // division the CPU performs, so the result agrees to the last bit.
+    VELOX_CHECK(
+        input.type().id() == cudf::type_id::INT64,
+        "to_unixtime expects the packed INT64 of TIMESTAMP WITH TIME ZONE");
+    auto tempMr = get_temp_mr();
+    auto millis = aot::unpackMillisUtc(input, stream, tempMr);
+    auto seconds = cudf::cast(
+        millis->view(), cudf::data_type{cudf::type_id::FLOAT64}, stream, tempMr);
+    cudf::numeric_scalar<double> millisPerSecond(
+        1'000.0, /*is_valid=*/true, stream, tempMr);
+    return cudf::binary_operation(
+        seconds->view(),
+        millisPerSecond,
+        cudf::binary_operator::DIV,
+        cudf::data_type{cudf::type_id::FLOAT64},
+        stream,
+        mr);
+  }
   // A timestamp column that a reader produced can carry a unit other than the
   // configured one, so the tick count of a second follows the column.
   return transformWithTicksPerSecond(

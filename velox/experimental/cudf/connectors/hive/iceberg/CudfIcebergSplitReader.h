@@ -76,6 +76,9 @@ class CudfIcebergSplitReader : public CudfSplitReader {
   // Override to report a split the filter rejects as skipped.
   bool isSplitSkipped() const override;
 
+  /// Patch 117: a split with delete files has rows of its own.
+  bool readIsShareable() const override;
+
   // Skip Parquet pushdown when the subfield filter must run after reading.
   cudf::ast::expression const* pushdownFilter() const override;
 
@@ -84,6 +87,17 @@ class CudfIcebergSplitReader : public CudfSplitReader {
 
   // Override to apply Iceberg deletes after reading a cudf table chunk.
   std::optional<TableChunk> readNextChunk() override;
+
+  // Patch 127: every per-chunk call of this reader takes stream_ (the delete
+  // mask, the deletion-vector and positional bitmaps, the equality-delete
+  // join, the deferred filter); the one second pool stream, the equality
+  // delete file's read in directReadEqualityDeleteFile(), runs at split
+  // preparation and is host-synced before the first chunk. The scan scope
+  // stays off for this reader until a delete-file scan has run under the
+  // scoped fence with cudf.deferred_free_fence_poison_on_free on the box.
+  bool nextUsesOneStream() const override {
+    return false;
+  }
 
   // Clear delete readers, column injection, and the base reader state.
   void resetSplit() override;

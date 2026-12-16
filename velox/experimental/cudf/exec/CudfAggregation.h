@@ -90,7 +90,14 @@ CountInputKind getCountInputKind(
 struct ResolvedAggregateInfo {
   core::AggregationNode::Step companionStep;
   std::string kind;
+  // Post-permutation index of the aggregate's first (for most aggregates,
+  // only) input column.
   uint32_t inputIndex;
+  // Patch 119: post-permutation index of every input column of the aggregate
+  // in call order, inputIndex first. max_by and min_by have two at the
+  // raw-input steps (the value and the compare key); every aggregate has one
+  // at the intermediate and final steps, its state column.
+  std::vector<uint32_t> inputIndices;
   VectorPtr constant;
   TypePtr resultType;
   std::optional<CountInputKind> countInputKind;
@@ -105,6 +112,11 @@ struct ResolvedAggregateInfo {
 
 // Parse aggregate inputs from the aggregation node and resolve companion steps,
 // original names, and result types. Returns one entry per aggregate.
+// 'inputIndices' carries the post-permutation index of every input column per
+// aggregate (AggregationInputChannels::inputIndices) when the aggregators run
+// over the permuted input; callers whose aggregators run over the buffered
+// states (grouping keys followed by one state column per aggregate) pass an
+// empty vector and the index of aggregate i is derived as numKeys + i.
 // 'maskChannels' carries the post-permutation mask column index per aggregate
 // (parallel to aggregationNode.aggregates()); resolved maskIndex is gated to
 // raw-input steps only.
@@ -113,6 +125,7 @@ std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
     core::AggregationNode::Step step,
     TypePtr const& outputType,
     std::vector<VectorPtr> const& constants,
+    std::vector<std::vector<uint32_t>> const& inputIndices,
     std::vector<std::optional<uint32_t>> const& maskChannels);
 
 // Returns a copy of 'values' where rows with a false or null 'mask' entry are
@@ -146,23 +159,54 @@ std::unique_ptr<cudf::column> maskToValidityColumn(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
+// Patch 119: gathers the rows of 'payload' at the ARGMAX/ARGMIN result
+// 'argIndex' (INT32, NULL for a group without a valid compare key) and returns
+// one column per payload column, NULL where the index is NULL. cudf::gather
+// takes no nullable map, and the word under a NULL index is the sentinel -1 or
+// an in-range index of a row the group skipped (a null-key row), so the index
+// validity is applied to every gathered column after the gather; a nested
+// column then has the elements under its new NULLs purged.
+std::vector<std::unique_ptr<cudf::column>> gatherAtArgIndex(
+    cudf::table_view const& payload,
+    cudf::column_view const& argIndex,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
+
+// Patch 119: returns a copy of a REAL or DOUBLE compare column of max_by or
+// min_by with its NaNs replaced by +Infinity, which orders them above every
+// other key as the CPU function does but ties with a +Infinity key; nullptr
+// for a column of any other type, which serves as it is.
+std::unique_ptr<cudf::column> replaceNanCompareKeys(
+    cudf::column_view const& compare,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
+
+// The types of the inputs of 'call', comma separated, for fallback messages.
+std::string aggregateInputTypeNames(const core::CallTypedExpr& call);
+
 // Result of buildAggregationInputChannels: a channel permutation that places
-// grouping keys first, followed by aggregate input columns in aggregate order,
-// then one mask channel per masked raw-input aggregate; plus per-aggregate
-// constants and per-aggregate mask indices.
+// grouping keys first, followed by the aggregate input columns in aggregate
+// order (every input of an aggregate, in call order), then one mask channel
+// per masked raw-input aggregate; plus per-aggregate constants, input indices
+// and mask indices.
 struct AggregationInputChannels {
   std::vector<column_index_t> channels;
   std::vector<VectorPtr> constants;
+  // Patch 119: per-aggregate post-permutation indices of its input columns,
+  // in call order. Parallel to aggregationNode.aggregates().
+  std::vector<std::vector<uint32_t>> inputIndices;
   // Per-aggregate post-permutation index of the mask column, or nullopt.
   // Parallel to aggregationNode.aggregates().
   std::vector<std::optional<uint32_t>> maskChannels;
 };
 
 // Build the input channel permutation for an aggregation node.  The returned
-// channels vector contains grouping key channels first, then one channel per
-// aggregate (resolved from the aggregate's input expression).  Constants are
-// stored in the parallel constants vector (nullptr when the aggregate uses a
-// column, non-null when it uses a constant).
+// channels vector contains grouping key channels first, then the channels of
+// each aggregate's inputs (resolved from the aggregate's input expressions;
+// one for most aggregates, two for max_by and min_by).  Constants are stored
+// in the parallel constants vector (nullptr when the aggregate uses a column,
+// non-null when it uses a constant; an aggregate of several inputs never has
+// one, see canAggregationBeEvaluatedByRegistry).
 AggregationInputChannels buildAggregationInputChannels(
     core::AggregationNode const& aggregationNode,
     exec::OperatorCtx const& operatorCtx,

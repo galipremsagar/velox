@@ -36,6 +36,18 @@ cudf::data_type veloxToCudfDataType(const TypePtr& type);
 /// Returns true if every leaf type in \p type can be represented in cuDF.
 bool isTypeSupportedByCudf(const TypePtr& type);
 
+/// Patch 65: true when cuDF can hold a column of this type as a payload: every
+/// type it supports, and a top-level TIMESTAMP WITH TIME ZONE, which the GPU
+/// expressions, the Parquet reader and the host conversions carry as the
+/// packed INT64 of TimestampWithTimeZoneType. Held is not compared: an
+/// operator that groups, joins or marks distinct on one keeps its own gate,
+/// since the CPU compares those by the instant alone (the zone in the low
+/// bits does not take part) while cuDF would compare the packed value.
+bool isTypeHeldByCudf(const TypePtr& type);
+
+/// Every column of 'rowType' satisfies isTypeHeldByCudf().
+bool isRowTypeHeldByCudf(const RowTypePtr& rowType);
+
 namespace with_arrow {
 
 std::unique_ptr<cudf::table> toCudfTable(
@@ -44,6 +56,21 @@ std::unique_ptr<cudf::table> toCudfTable(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
     std::optional<std::string> timestampTimeZone = std::nullopt);
+
+/// Patch 146: same as above with TIMESTAMP columns exported in the unit of
+/// 'timestampType' (TIMESTAMP_SECONDS to TIMESTAMP_NANOSECONDS) instead of
+/// cudf.timestamp_unit, for a caller whose batches must carry the unit of
+/// another producer: the cuDF Hive data source hands on the rows the Velox
+/// reader read in the unit the cuDF Parquet reader gives its own batches.
+/// Exporting in the unit, rather than casting afterwards, keeps a timestamp
+/// out of the nanosecond range convertible.
+std::unique_ptr<cudf::table> toCudfTable(
+    const facebook::velox::RowVectorPtr& veloxTable,
+    facebook::velox::memory::MemoryPool* pool,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    std::optional<std::string> timestampTimeZone,
+    cudf::type_id timestampType);
 
 facebook::velox::RowVectorPtr toVeloxColumn(
     const cudf::table_view& table,

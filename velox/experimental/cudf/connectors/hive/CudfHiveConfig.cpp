@@ -21,6 +21,7 @@
 
 #include <cudf/types.hpp>
 
+#include <cmath>
 #include <optional>
 
 namespace facebook::velox::cudf_velox::connector::hive {
@@ -154,6 +155,198 @@ bool CudfHiveConfig::serializeIoRequestsSession(
       config_->get<bool>(kSerializeIoRequests, false));
 }
 
+bool CudfHiveConfig::kvikioHostCacheEnabled() const {
+  return config_->get<bool>(kKvikioHostCacheEnabled, false);
+}
+
+bool CudfHiveConfig::kvikioHostCacheEnabledSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kKvikioHostCacheEnabledSession,
+      config_->get<bool>(kKvikioHostCacheEnabled, false));
+}
+
+bool CudfHiveConfig::kvikioHostCacheDecompressedSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kKvikioHostCacheDecompressedSession,
+      config_->get<bool>(kKvikioHostCacheDecompressed, false));
+}
+
+uint32_t CudfHiveConfig::kvikioHostCacheDecompressedMaxPageRowsSession(
+    const config::ConfigBase* session) const {
+  const auto rows = session->get<int32_t>(
+      kKvikioHostCacheDecompressedMaxPageRowsSession,
+      config_->get<int32_t>(kKvikioHostCacheDecompressedMaxPageRows, 0));
+  VELOX_USER_CHECK_GE(rows, 0, "Negative Parquet page row limit");
+  return static_cast<uint32_t>(rows);
+}
+
+bool CudfHiveConfig::kvikioHostCacheDecompressedPageSplitVerifySession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kKvikioHostCacheDecompressedPageSplitVerifySession,
+      config_->get<bool>(kKvikioHostCacheDecompressedPageSplitVerify, false));
+}
+
+bool CudfHiveConfig::kvikioHostCacheDecompressedSingleCopySession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kKvikioHostCacheDecompressedSingleCopySession,
+      config_->get<bool>(kKvikioHostCacheDecompressedSingleCopy, false));
+}
+
+bool CudfHiveConfig::kvikioHostCacheDecompressedStringsOnlySession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kKvikioHostCacheDecompressedStringsOnlySession,
+      config_->get<bool>(kKvikioHostCacheDecompressedStringsOnly, false));
+}
+
+bool CudfHiveConfig::hostRowGroupPruning() const {
+  return config_->get<bool>(kHostRowGroupPruning, true);
+}
+
+bool CudfHiveConfig::hostRowGroupPruningSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kHostRowGroupPruningSession,
+      config_->get<bool>(kHostRowGroupPruning, true));
+}
+
+bool CudfHiveConfig::filterFirstScanSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kFilterFirstScanSession, config_->get<bool>(kFilterFirstScan, false));
+}
+
+bool CudfHiveConfig::smallSplitCpuReadSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kSmallSplitCpuReadSession, config_->get<bool>(kSmallSplitCpuRead, true));
+}
+
+uint64_t CudfHiveConfig::smallSplitMaxRowsSession(
+    const config::ConfigBase* session) const {
+  // Three times the rows of the largest file the Velox reader is known to
+  // read faster than the cuDF reader's fixed cost per split (41,876 rows), and
+  // a quarter of the smallest file known to decode faster on the device
+  // (552,640 rows).
+  constexpr uint64_t kDefaultRows = 131'072;
+  return session->get<uint64_t>(
+      kSmallSplitMaxRowsSession,
+      config_->get<uint64_t>(kSmallSplitMaxRows, kDefaultRows));
+}
+
+uint64_t CudfHiveConfig::smallSplitMaxBytesSession(
+    const config::ConfigBase* session) const {
+  // Bounds the host memory of one split's rows and of the batch copied to the
+  // device; a split of the row bound with wide strings stays on the device.
+  constexpr uint64_t kDefaultBytes = 32ULL << 20;
+  return session->get<uint64_t>(
+      kSmallSplitMaxBytesSession,
+      config_->get<uint64_t>(kSmallSplitMaxBytes, kDefaultBytes));
+}
+
+bool CudfHiveConfig::smallSplitCpuReadCoalesceSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kSmallSplitCpuReadCoalesceSession,
+      config_->get<bool>(kSmallSplitCpuReadCoalesce, true));
+}
+
+bool CudfHiveConfig::smallSplitProjectedBatchSizeSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kSmallSplitProjectedBatchSizeSession,
+      config_->get<bool>(kSmallSplitProjectedBatchSize, false));
+}
+
+bool CudfHiveConfig::smallSplitCpuReadPreloadRowsSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kSmallSplitCpuReadPreloadRowsSession,
+      config_->get<bool>(kSmallSplitCpuReadPreloadRows, false));
+}
+
+std::string CudfHiveConfig::footerCacheDir() const {
+  return config_->get<std::string>(kFooterCacheDir, "");
+}
+
+std::size_t CudfHiveConfig::footerCacheTailBytes() const {
+  return config_->get<std::size_t>(kFooterCacheTailBytes, 256 << 10);
+}
+
+std::size_t CudfHiveConfig::footerCacheMaxFiles() const {
+  return config_->get<std::size_t>(kFooterCacheMaxFiles, 65536);
+}
+
+uint64_t CudfHiveConfig::parsedFooterCacheBytesSession(
+    const config::ConfigBase* session) const {
+  // Room for the footers and page indexes of several thousand files (a wide
+  // or many-paged file takes 100 to 250 KB decoded). The memory is plain heap
+  // that no Velox pool accounts for, and it is used only as files are seen.
+  constexpr uint64_t kDefaultBytes = 2ULL << 30;
+  return session->get<uint64_t>(
+      kParsedFooterCacheBytesSession,
+      config_->get<uint64_t>(kParsedFooterCacheBytes, kDefaultBytes));
+}
+
+bool CudfHiveConfig::keySketchEnabledSession(
+    const config::ConfigBase* session) const {
+  return session->get<bool>(
+      kKeySketchEnabledSession, config_->get<bool>(kKeySketchEnabled, false));
+}
+
+double CudfHiveConfig::keySketchBitsPerKeySession(
+    const config::ConfigBase* session) const {
+  // One false answer in about 10,000 tests: a list of 150 values then reads
+  // one row group in 70 for nothing.
+  constexpr double kDefaultBitsPerKey = 26.4;
+  const auto bitsPerKey = session->get<double>(
+      kKeySketchBitsPerKeySession,
+      config_->get<double>(kKeySketchBitsPerKey, kDefaultBitsPerKey));
+  VELOX_USER_CHECK_GT(
+      bitsPerKey, 0.0, "{} must be positive", kKeySketchBitsPerKey);
+  VELOX_USER_CHECK(
+      std::isfinite(bitsPerKey), "{} must be finite", kKeySketchBitsPerKey);
+  return bitsPerKey;
+}
+
+uint64_t CudfHiveConfig::keySketchMaxValuesSession(
+    const config::ConfigBase* session) const {
+  constexpr uint64_t kDefaultValues = 10'000;
+  return session->get<uint64_t>(
+      kKeySketchMaxValuesSession,
+      config_->get<uint64_t>(kKeySketchMaxValues, kDefaultValues));
+}
+
+uint64_t CudfHiveConfig::keySketchMaxChunkBytesSession(
+    const config::ConfigBase* session) const {
+  constexpr uint64_t kDefaultBytes = 256ULL << 20;
+  return session->get<uint64_t>(
+      kKeySketchMaxChunkBytesSession,
+      config_->get<uint64_t>(kKeySketchMaxChunkBytes, kDefaultBytes));
+}
+
+uint64_t CudfHiveConfig::keySketchCacheBytes() const {
+  // Room for the sketches of 600 million values at the default size. The
+  // memory is plain heap that no Velox pool accounts for, and it is used
+  // only as sketches are built.
+  constexpr uint64_t kDefaultBytes = 2ULL << 30;
+  return config_->get<uint64_t>(kKeySketchCacheBytes, kDefaultBytes);
+}
+
+uint32_t CudfHiveConfig::keySketchBuildThreads() const {
+  return config_->get<uint32_t>(kKeySketchBuildThreads, 2);
+}
+
+uint32_t CudfHiveConfig::keySketchMaxPendingBuilds() const {
+  // Bounds what a worker that shuts down still builds: the connector's I/O
+  // executor runs its queued tasks before the connector goes.
+  return config_->get<uint32_t>(kKeySketchMaxPendingBuilds, 1'024);
+}
+
 bool CudfHiveConfig::immutableFiles() const {
   return config_->get<bool>(kImmutableFiles, false);
 }
@@ -195,6 +388,10 @@ bool CudfHiveConfig::writev2PageHeadersSession(
   return session->get<bool>(
       kWritev2PageHeadersSession,
       config_->get<bool>(kWritev2PageHeaders, false));
+}
+
+bool CudfHiveConfig::tableWriterEnabled() const {
+  return config_->get<bool>(kTableWriterEnabled, true);
 }
 
 } // namespace facebook::velox::cudf_velox::connector::hive

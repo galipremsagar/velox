@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 
 #include "velox/core/Expressions.h"
@@ -25,6 +26,7 @@
 #include "velox/type/tests/utils/CustomTypesForTesting.h"
 
 #include <fmt/format.h>
+#include <folly/ScopeGuard.h>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -346,6 +348,172 @@ TEST_F(CudfNestedLoopJoinTest, largerCrossJoin) {
                   .planNode();
 
   assertQuery(plan, "SELECT * FROM t, u");
+}
+
+// Patch 55: a cross join whose probe x build product exceeds
+// cudf.join_max_pairs_per_batch is joined in slices of the probe batch, one
+// slice per output step: 300 x 200 pairs under a budget of 4,096 pairs take 15
+// slices of 20 probe rows, each a separate output batch with a string column.
+TEST_F(CudfNestedLoopJoinTest, crossJoinSlicedByPairsBudget) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedPairs = cudfConfig.joinMaxPairsPerBatch;
+  cudfConfig.joinMaxPairsPerBatch = 1 << 12;
+  SCOPE_EXIT {
+    cudfConfig.joinMaxPairsPerBatch = savedPairs;
+  };
+
+  auto probeVectors = {makeRowVector(
+      {"c0", "c1"},
+      {
+          makeFlatVector<int32_t>(300, [](auto row) { return row; }),
+          makeFlatVector<std::string>(
+              300, [](auto row) { return fmt::format("probe-{}", row); }),
+      })};
+  auto buildVectors = {makeRowVector(
+      {"u_c0", "u_c1"},
+      {
+          makeFlatVector<int64_t>(200, [](auto row) { return 1'000 + row; }),
+          makeFlatVector<std::string>(
+              200, [](auto row) { return fmt::format("build-{}", row); }),
+      })};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  core::PlanNodeId joinId;
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .planNode(),
+                      {"c0", "c1", "u_c0", "u_c1"})
+                  .capturePlanNodeId(joinId)
+                  .planNode();
+
+  auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                  .assertResults("SELECT * FROM t, u");
+  const auto planStats = toPlanStats(task->taskStats());
+  EXPECT_EQ(
+      planStats.at(joinId).operatorStatsFor("CudfNestedLoopJoinProbe")
+          .outputVectors,
+      15);
+}
+
+// Patch 55: the count-only cross join (no output columns) emits its
+// probe x build count in batches of at most cudf.batch_size_max_threshold
+// rows instead of failing when the product does not fit one batch.
+TEST_F(CudfNestedLoopJoinTest, countStarCrossJoinSlicedByBatchRows) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedMax = cudfConfig.batchSizeMaxThreshold;
+  cudfConfig.batchSizeMaxThreshold = 1'000;
+  SCOPE_EXIT {
+    cudfConfig.batchSizeMaxThreshold = savedMax;
+  };
+
+  auto probeVectors = {makeRowVector({sequence<int32_t>(300)})};
+  auto buildVectors = {makeRowVector({sequence<int32_t>(200)})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  core::PlanNodeId joinId;
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      {})
+                  .capturePlanNodeId(joinId)
+                  .partialAggregation({}, {"count(*)"})
+                  .finalAggregation()
+                  .planNode();
+
+  // 60,000 pairs in batches of 5 probe rows x 200 build rows.
+  auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                  .assertResults("SELECT count(*) FROM t, u");
+  const auto planStats = toPlanStats(task->taskStats());
+  EXPECT_EQ(
+      planStats.at(joinId).operatorStatsFor("CudfNestedLoopJoinProbe")
+          .outputVectors,
+      60);
+}
+
+// Patch 55: a condition the cuDF AST cannot express (lower() on both sides)
+// is evaluated over the materialized cross product of the columns it reads,
+// slice by slice within the pairs budget; the other columns of either side
+// are never gathered for the pairs. Covers the inner join and the left semi
+// project match flags assembled from the slices.
+TEST_F(CudfNestedLoopJoinTest, nonAstConditionSlicedByPairsBudget) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedPairs = cudfConfig.joinMaxPairsPerBatch;
+  cudfConfig.joinMaxPairsPerBatch = 1 << 10;
+  SCOPE_EXIT {
+    cudfConfig.joinMaxPairsPerBatch = savedPairs;
+  };
+
+  // 120 x 40 pairs under a budget of 1,024 pairs: slices of 25 probe rows.
+  auto probeVectors = {makeRowVector(
+      {"c0", "c1"},
+      {
+          makeFlatVector<int32_t>(120, [](auto row) { return row; }),
+          makeFlatVector<std::string>(
+              120,
+              [](auto row) {
+                return row % 2 == 0 ? fmt::format("K{}", row % 7)
+                                    : fmt::format("k{}", row % 7);
+              }),
+      })};
+  auto buildVectors = {makeRowVector(
+      {"u_c0", "u_c1"},
+      {
+          makeFlatVector<int32_t>(40, [](auto row) { return 1'000 + row; }),
+          makeFlatVector<std::string>(
+              40,
+              [](auto row) {
+                return row % 3 == 0 ? fmt::format("k{}", row % 7)
+                                    : fmt::format("other{}", row);
+              }),
+      })};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto innerPlan = PlanBuilder(planNodeIdGenerator)
+                       .values({probeVectors})
+                       .nestedLoopJoin(
+                           PlanBuilder(planNodeIdGenerator)
+                               .values({buildVectors})
+                               .planNode(),
+                           "lower(c1) = lower(u_c1)",
+                           {"c0", "c1", "u_c0", "u_c1"},
+                           core::JoinType::kInner)
+                       .planNode();
+  assertQuery(
+      innerPlan,
+      "SELECT t.c0, t.c1, u.u_c0, u.u_c1 FROM t, u "
+      "WHERE lower(t.c1) = lower(u.u_c1)");
+
+  planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto semiProjectPlan = PlanBuilder(planNodeIdGenerator)
+                             .values({probeVectors})
+                             .nestedLoopJoin(
+                                 PlanBuilder(planNodeIdGenerator)
+                                     .values({buildVectors})
+                                     .planNode(),
+                                 "lower(c1) = lower(u_c1)",
+                                 {"c0", "c1", "match"},
+                                 core::JoinType::kLeftSemiProject)
+                             .planNode();
+  assertQuery(
+      semiProjectPlan,
+      "SELECT t.c0, t.c1, EXISTS (SELECT * FROM u WHERE lower(t.c1) = "
+      "lower(u.u_c1)) FROM t");
 }
 
 // Three build batches of varying sizes, verifies build-side concatenation.
@@ -811,6 +979,84 @@ TEST_F(CudfNestedLoopJoinTest, leftJoinEmptyBuildNoFilter) {
   assertQuery(plan, "SELECT * FROM t LEFT JOIN u ON true");
 }
 
+// Left join with an empty build whose output projects no columns (a count over
+// the join). A zero-column cuDF table reports no rows, so the probe row count
+// has to travel separately or the unmatched rows vanish.
+TEST_F(CudfNestedLoopJoinTest, leftJoinEmptyBuildZeroColumnOutput) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      /*outputLayout=*/{},
+                      core::JoinType::kLeft)
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
+
+  assertQuery(plan, "SELECT count(1) FROM t LEFT JOIN u ON true");
+}
+
+// Filtered left join whose output projects no columns: the matched pairs and
+// the unmatched probe rows are both counted.
+TEST_F(CudfNestedLoopJoinTest, leftJoinWithFilterZeroColumnOutput) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({2, 10})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      "c0 > u_c0",
+                      /*outputLayout=*/{},
+                      core::JoinType::kLeft)
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
+
+  // (3, 2) matches; 1 and 2 are unmatched: 3 rows.
+  assertQuery(plan, "SELECT count(1) FROM t LEFT JOIN u ON t.c0 > u.c0");
+}
+
+// Filtered inner join whose output projects no columns.
+TEST_F(CudfNestedLoopJoinTest, innerJoinWithFilterZeroColumnOutput) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({2, 10})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      "c0 > u_c0",
+                      /*outputLayout=*/{},
+                      core::JoinType::kInner)
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
+
+  assertQuery(plan, "SELECT count(1) FROM t, u WHERE t.c0 > u.c0");
+}
+
 // Left join with empty probe: no output.
 TEST_F(CudfNestedLoopJoinTest, leftJoinEmptyProbe) {
   auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
@@ -920,6 +1166,64 @@ TEST_F(CudfNestedLoopJoinTest, leftJoinNoMatches) {
   // All probe rows > all build rows, so no matches. All probe rows
   // emitted with null build columns.
   assertQuery(plan, "SELECT t.c0, u.c0 FROM t LEFT JOIN u ON t.c0 < u.c0");
+}
+
+// Patch 55: filtered left and full joins whose probe batch is joined in
+// slices. A probe row's match status is final after its slice, so each slice
+// emits its unmatched probe rows right behind its matches; the unmatched
+// build rows of the full join collect their matched flags across the slices.
+// 100 probe rows against 60 build rows under a budget of 512 pairs: slices of
+// 8 probe rows, half of which match.
+TEST_F(CudfNestedLoopJoinTest, outerJoinWithFilterSlicedByPairsBudget) {
+  auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
+  const auto savedPairs = cudfConfig.joinMaxPairsPerBatch;
+  cudfConfig.joinMaxPairsPerBatch = 1 << 9;
+  SCOPE_EXIT {
+    cudfConfig.joinMaxPairsPerBatch = savedPairs;
+  };
+
+  auto probeVectors = {makeRowVector(
+      {"c0", "c1"},
+      {
+          makeFlatVector<int32_t>(100, [](auto row) { return row; }),
+          makeFlatVector<std::string>(
+              100, [](auto row) { return fmt::format("probe-{}", row); }),
+      })};
+  // Keys 0, 2, ..., 118: the odd probe rows match nothing, the build rows
+  // beyond 98 match nothing.
+  auto buildVectors = {makeRowVector(
+      {"u_c0", "u_c1"},
+      {
+          makeFlatVector<int32_t>(60, [](auto row) { return row * 2; }),
+          makeFlatVector<std::string>(
+              60, [](auto row) { return fmt::format("build-{}", row); }),
+      })};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  for (const auto& [joinType, joinTypeSql] :
+       std::vector<std::pair<core::JoinType, std::string>>{
+           {core::JoinType::kLeft, "LEFT JOIN"},
+           {core::JoinType::kFull, "FULL OUTER JOIN"}}) {
+    SCOPED_TRACE(joinTypeSql);
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan = PlanBuilder(planNodeIdGenerator)
+                    .values({probeVectors})
+                    .nestedLoopJoin(
+                        PlanBuilder(planNodeIdGenerator)
+                            .values({buildVectors})
+                            .planNode(),
+                        "c0 = u_c0",
+                        {"c0", "c1", "u_c0", "u_c1"},
+                        joinType)
+                    .planNode();
+    assertQuery(
+        plan,
+        fmt::format(
+            "SELECT t.c0, t.c1, u.u_c0, u.u_c1 FROM t {} u ON t.c0 = u.u_c0",
+            joinTypeSql));
+  }
 }
 
 // Left join with multiple column types including strings.
@@ -1064,6 +1368,160 @@ TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbe) {
                   .planNode();
 
   assertQuery(plan, "SELECT t.c0, u.c0 FROM t RIGHT JOIN u ON t.c0 < u.c0");
+}
+
+// Unfiltered right join with an empty probe side: nothing pairs with the build
+// rows, so every one of them is emitted with null probe columns.
+TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbeNoFilter) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      {"c0", "u_c0"},
+                      core::JoinType::kRight)
+                  .planNode();
+
+  assertQuery(plan, "SELECT t.c0, u.c0 FROM t RIGHT JOIN u ON true");
+}
+
+// Same with a full join.
+TEST_F(CudfNestedLoopJoinTest, fullJoinEmptyProbeNoFilter) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      {"c0", "u_c0"},
+                      core::JoinType::kFull)
+                  .planNode();
+
+  assertQuery(plan, "SELECT t.c0, u.c0 FROM t FULL JOIN u ON true");
+}
+
+// Unfiltered right join with an empty probe side and no output columns: the
+// build rows are counted through the zero-column output.
+TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbeZeroColumnOutput) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      /*outputLayout=*/{},
+                      core::JoinType::kRight)
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
+
+  assertQuery(plan, "SELECT count(1) FROM t RIGHT JOIN u ON true");
+}
+
+// Filtered right join whose output projects no columns.
+TEST_F(CudfNestedLoopJoinTest, rightJoinWithFilterZeroColumnOutput) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({2, 10})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeVectors})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildVectors})
+                          .project({"c0 AS u_c0"})
+                          .planNode(),
+                      "c0 > u_c0",
+                      /*outputLayout=*/{},
+                      core::JoinType::kRight)
+                  .singleAggregation({}, {"count(1)"})
+                  .planNode();
+
+  // (3, 2) matches; 10 is unmatched: 2 rows.
+  assertQuery(plan, "SELECT count(1) FROM t RIGHT JOIN u ON t.c0 > u.c0");
+}
+
+// Unfiltered right join where no probe driver sees a row: the drivers agree
+// that the probe side is empty and the last one emits the build rows once.
+TEST_F(CudfNestedLoopJoinTest, rightJoinEmptyProbeNoFilterMultiDriver) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})};
+
+  createDuckDbTable("t", {probeVectors});
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  CursorParameters params;
+  params.maxDrivers = 3;
+  params.planNode = PlanBuilder(planNodeIdGenerator)
+                        .values({probeVectors}, true)
+                        .nestedLoopJoin(
+                            PlanBuilder(planNodeIdGenerator)
+                                .values({buildVectors})
+                                .project({"c0 AS u_c0"})
+                                .planNode(),
+                            {"c0", "u_c0"},
+                            core::JoinType::kRight)
+                        .planNode();
+
+  assertQuery(params, "SELECT t.c0, u.c0 FROM t RIGHT JOIN u ON true");
+}
+
+// Unfiltered right join where every driver sees probe rows: the cross product
+// is the whole result, no build row is emitted twice.
+TEST_F(CudfNestedLoopJoinTest, rightJoinNoFilterMultiDriver) {
+  auto probeVectors = {makeRowVector({makeFlatVector<int32_t>({1, 5})})};
+  auto buildVectors = {makeRowVector({makeFlatVector<int32_t>({3, 7})})};
+
+  createDuckDbTable("u", {buildVectors});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  CursorParameters params;
+  params.maxDrivers = 2;
+  params.planNode = PlanBuilder(planNodeIdGenerator)
+                        .values({probeVectors}, true)
+                        .nestedLoopJoin(
+                            PlanBuilder(planNodeIdGenerator)
+                                .values({buildVectors})
+                                .project({"c0 AS u_c0"})
+                                .planNode(),
+                            {"c0", "u_c0"},
+                            core::JoinType::kRight)
+                        .planNode();
+
+  // Probe side: 2 drivers x {1, 5} = {1, 5, 1, 5}.
+  assertQuery(
+      params,
+      "SELECT t.c0, u.c0 FROM "
+      "(SELECT * FROM UNNEST(ARRAY[1, 5, 1, 5]) AS t(c0)) t "
+      "RIGHT JOIN u ON true");
 }
 
 // Right join with empty build: no output.
@@ -2031,4 +2489,130 @@ TEST_F(CudfNestedLoopJoinTest, crossJoinZeroColumnBuildAndOutput) {
                   .planNode();
 
   AssertQueryBuilder(plan).assertResults(makeRowVector(ROW({}), 6));
+}
+
+// The mirror of crossJoinZeroColumnBuild, with the projection moved to the probe
+// branch. Only the build side contributes columns, so the whole build table is
+// tiled once per probe row -- and the probe row count can only come from the
+// vector, since a table with no columns reports num_rows() == 0.
+//
+// Before the probe side carried its count, output cardinality was computed as
+// probeTableView.num_rows() * buildRows = 0, so this returned no rows at all.
+// That is the shape behind SELECT count(r.r_name) FROM customer CROSS JOIN
+// region WHERE c_nationkey = 3 returning 0 instead of 30100, and unlike the
+// build-side case it is wrong on both transports.
+TEST_F(CudfNestedLoopJoinTest, crossJoinZeroColumnProbe) {
+  auto probeData = makeRowVector({"p0"}, {makeFlatVector<int64_t>({4, 5})});
+  auto buildData = makeRowVector({"b0"}, {makeFlatVector<int32_t>({1, 2, 3})});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeData})
+                  .project({})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildData})
+                          .planNode(),
+                      {"b0"})
+                  .planNode();
+
+  // Probe-major: the build table repeats as a whole for each of the two probe
+  // rows, rather than each build row repeating twice.
+  auto expected = makeRowVector(
+      {"b0"}, {makeFlatVector<int32_t>({1, 2, 3, 1, 2, 3})});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
+// Both sides project nothing, so the output carries no columns and the row count
+// is the only result. kLeft rather than kInner on purpose: the inner case is
+// short-circuited earlier in doGetOutput(), so only a non-inner join reaches the
+// cross-join dispatch with both sides column-less.
+TEST_F(CudfNestedLoopJoinTest, crossJoinZeroColumnProbeAndBuildLeftJoin) {
+  auto probeData = makeRowVector({"p0"}, {makeFlatVector<int64_t>({4, 5})});
+  auto buildData = makeRowVector({"b0"}, {makeFlatVector<int32_t>({1, 2, 3})});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({probeData})
+                  .project({})
+                  .nestedLoopJoin(
+                      PlanBuilder(planNodeIdGenerator)
+                          .values({buildData})
+                          .project({})
+                          .planNode(),
+                      {},
+                      core::JoinType::kLeft)
+                  .planNode();
+
+  AssertQueryBuilder(plan).assertResults(makeRowVector(ROW({}), 6));
+}
+
+// Patch 94: a filtered join whose condition has a sub-expression on the build
+// side (precomputed once into buildPrecomputed_ and read, with the AST
+// literals, by every probe batch's kernels) closes without the close-time
+// stream sync of cudf.operator_close_syncs_streams: the probe waits for the
+// streams that read its build-side filter state itself before releasing it.
+// Several probe batches and every join type that reads that state, including
+// the mismatch rows of the right and full joins (buildMatchedFlags_).
+TEST_F(CudfNestedLoopJoinTest, filteredJoinClosesWithoutOperatorStreamSync) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool savedCloseSyncs = config.operatorCloseSyncsStreams;
+  config.operatorCloseSyncsStreams = false;
+  SCOPE_EXIT {
+    config.operatorCloseSyncsStreams = savedCloseSyncs;
+  };
+
+  constexpr vector_size_t kBatchRows = 200;
+  std::vector<RowVectorPtr> probeVectors;
+  for (int32_t batch = 0; batch < 3; ++batch) {
+    probeVectors.push_back(makeRowVector(
+        {"c0"},
+        {makeFlatVector<int64_t>(kBatchRows, [batch](auto row) {
+          return (row * 7 + batch) % 13;
+        })}));
+  }
+  std::vector<RowVectorPtr> buildVectors = {makeRowVector(
+      {"u_name"},
+      {makeFlatVector<std::string>(
+          {"a",
+           "bb",
+           "ccc",
+           "dddd",
+           "eeeee",
+           "ffffff",
+           "ggggggg",
+           "hhhhhhhh",
+           "iiiiiiiii",
+           "jjjjjjjjjj"})})};
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  for (auto [joinType, sqlJoin] :
+       std::vector<std::pair<core::JoinType, std::string>>{
+           {core::JoinType::kInner, "INNER JOIN"},
+           {core::JoinType::kLeft, "LEFT JOIN"},
+           {core::JoinType::kRight, "RIGHT JOIN"},
+           {core::JoinType::kFull, "FULL JOIN"}}) {
+    SCOPED_TRACE(sqlJoin);
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan = PlanBuilder(planNodeIdGenerator)
+                    .values(probeVectors)
+                    .nestedLoopJoin(
+                        PlanBuilder(planNodeIdGenerator)
+                            .values(buildVectors)
+                            .planNode(),
+                        "c0 < length(u_name)",
+                        {"c0", "u_name"},
+                        joinType)
+                    .planNode();
+    // One GPU batch per probe vector, so that several probe streams read the
+    // build-side state before the operator closes.
+    AssertQueryBuilder(duckDbQueryRunner_)
+        .plan(plan)
+        .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, kBatchRows)
+        .assertResults(
+            fmt::format(
+                "SELECT t.c0, u.u_name FROM t {} u ON t.c0 < length(u.u_name)",
+                sqlJoin));
+  }
 }

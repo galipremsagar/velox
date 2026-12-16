@@ -33,7 +33,8 @@ std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
     std::shared_ptr<memory::MemoryPool> pool,
     RowTypePtr rowType,
-    uint64_t kMaxOutputBufferSize) {
+    std::optional<uint64_t> maxOutputBufferBytes,
+    Task::ExecutionMode mode) {
   VLOG(3) << "Testing SourceTask";
   const size_t vectorSize = 10;
 
@@ -55,13 +56,20 @@ std::shared_ptr<Task> createSourceTask(
   auto planFragment =
       exec::test::PlanBuilder().values({rowVector}).planFragment();
 
-  std::shared_ptr<folly::Executor> executor(
-      std::make_shared<folly::CPUThreadPoolExecutor>(
-          std::thread::hardware_concurrency()));
+  // A serial task runs its driver inline from Task::next(); only a parallel
+  // task needs an executor.
+  std::shared_ptr<folly::Executor> executor;
+  if (mode == Task::ExecutionMode::kParallel) {
+    executor = std::make_shared<folly::CPUThreadPoolExecutor>(
+        std::thread::hardware_concurrency());
+  }
 
-  std::unordered_map<std::string, std::string> configSettings{
-      {velox::core::QueryConfig::kMaxOutputBufferSize,
-       std::to_string(kMaxOutputBufferSize)}};
+  std::unordered_map<std::string, std::string> configSettings;
+  if (maxOutputBufferBytes.has_value()) {
+    configSettings.emplace(
+        velox::core::QueryConfig::kMaxOutputBufferSize,
+        std::to_string(*maxOutputBufferBytes));
+  }
 
   auto queryCtx = core::QueryCtx::create(
       executor.get(), core::QueryConfig(std::move(configSettings)));
@@ -71,7 +79,7 @@ std::shared_ptr<Task> createSourceTask(
       std::move(planFragment),
       0, // partition number, irrelevant here; will be set by the test.
       std::move(queryCtx),
-      Task::ExecutionMode::kParallel);
+      mode);
 
   return task;
 }

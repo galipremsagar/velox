@@ -102,6 +102,10 @@ constexpr uint32_t kMaxMetaBufSize = 1024 * 1024; // 1MB
 /// Format: [magic (4 bytes)][totalSize (4 bytes)]
 constexpr uint32_t kMetaHeaderSize = sizeof(kMagicNumber) + sizeof(uint32_t);
 
+/// Longest producer error text a MetadataMsg carries; serialize() truncates a
+/// longer one. Keeps a failure message far inside kMaxMetaBufSize.
+constexpr uint32_t kMaxProducerErrorBytes = 4096;
+
 /// Wire-format types for MetadataMsg serialization. Using shared type aliases
 /// ensures serialize() and deserializeMetadataMsg() agree on field widths.
 using WireLengthType = uint64_t;
@@ -110,6 +114,9 @@ using WireRemainingElementType = int64_t;
 /// A cuDF table's row count is a cudf::size_type, so it cannot exceed
 /// 2^31 - 1 and needs no more than 32 bits on the wire.
 using WireRowCountType = int32_t;
+/// Length of the producer error text in the trailer, bounded by
+/// kMaxProducerErrorBytes.
+using WireErrorLengthType = uint32_t;
 
 struct MetadataMsg {
   std::unique_ptr<std::vector<uint8_t>> cudfMetadata;
@@ -124,6 +131,31 @@ struct MetadataMsg {
 
   std::vector<WireRemainingElementType> remainingBytes;
   bool atEnd;
+
+  /// Set when the producing task ended without finishing: it failed, or its
+  /// output queue went away before it published any output. The receiver must
+  /// then fail the consuming task instead of taking the pages it has for the
+  /// whole stream; otherwise a query whose producer failed completes with a
+  /// partial result (see UcxOutputQueueManager::removeTask()). 'producerError'
+  /// is the producer's own error text, possibly empty, at most
+  /// kMaxProducerErrorBytes on the wire. A failure message does not set
+  /// 'atEnd', so that a receiver without the trailer keeps waiting, as it
+  /// does under HTTP, rather than finishing.
+  ///
+  /// Wire format: both ride in a trailer behind the 'atEnd' byte, [producer
+  /// failed (1 byte)][error length (WireErrorLengthType)][error text]. A
+  /// receiver built before the trailer existed stops at 'atEnd' and parses a
+  /// message with the trailer as before; deserializeMetadataMsg() reads a
+  /// message without the trailer as not failed.
+  bool producerFailed{false};
+  std::string producerError;
+
+  /// Bytes of 'producerError' that go on the wire.
+  WireErrorLengthType producerErrorWireLength() const {
+    return producerError.size() > kMaxProducerErrorBytes
+        ? kMaxProducerErrorBytes
+        : static_cast<WireErrorLengthType>(producerError.size());
+  }
 
   uint32_t getSerializedSize() const {
     // The header: the magic number and the metadata length.
@@ -141,6 +173,11 @@ struct MetadataMsg {
     totalSize += remainingBytes.size() * sizeof(remainingBytes[0]);
     // atEnd, encoded in a byte.
     totalSize += sizeof(uint8_t);
+    // The producer-outcome trailer: a status byte, the error length and the
+    // error text.
+    totalSize += sizeof(uint8_t);
+    totalSize += sizeof(WireErrorLengthType);
+    totalSize += producerErrorWireLength();
 
     return totalSize;
   }

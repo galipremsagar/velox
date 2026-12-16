@@ -34,6 +34,7 @@
 #include "velox/exec/Driver.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
@@ -62,9 +63,15 @@ class UcxPartitionedOutputTest : public testing::Test {
     pool_ = memory::memoryManager()->addLeafPool();
     queueManager_ = UcxOutputQueueManager::getInstanceRef();
     CudfConfig::getInstance().exchange = true;
+    // Patch 99-batching: pending inputs are flushed as they arrive while the
+    // device is low on memory, which would send the batches the buffering
+    // tests expect to stay pending on a loaded test GPU. Pin "not low"; the
+    // pressure test sets "low" itself.
+    cudf_velox::setDeviceMemoryLowForTesting(false);
   }
 
   void TearDown() override {
+    cudf_velox::setDeviceMemoryLowForTesting(std::nullopt);
     for (int destination = 0; destination < kNumPartitions; ++destination) {
       queueManager_->deleteResults(taskId_, destination);
     }
@@ -182,10 +189,11 @@ class UcxPartitionedOutputTest : public testing::Test {
     return stats->bufferedPages;
   }
 
-  // Wraps 'keyColumn' in a CudfVector of kTestRowType and feeds it as one
-  // batch, mirroring how SourceDriverMock drives the operator.
-  void feedBatch(
-      UcxPartitionedOutput* partitionedOutput,
+  // Wraps 'keyColumn' in a CudfVector of kTestRowType, the batch feedBatch()
+  // feeds. Patch 99-batching: separate from feeding, so a test can measure
+  // the device bytes of one batch before it sets a byte cap.
+  cudf_velox::CudfVectorPtr makeBatch(
+      memory::MemoryPool* pool,
       std::unique_ptr<cudf::column> keyColumn,
       cuda::stream_ref stream) {
     const auto numRows = keyColumn->size();
@@ -202,14 +210,18 @@ class UcxPartitionedOutputTest : public testing::Test {
     auto table = std::make_unique<cudf::table>(std::move(columns));
     stream.sync();
 
-    auto cudfVector = std::make_shared<cudf_velox::CudfVector>(
-        partitionedOutput->pool(),
-        UcxTestData::kTestRowType,
-        numRows,
-        std::move(table),
-        stream);
+    return std::make_shared<cudf_velox::CudfVector>(
+        pool, UcxTestData::kTestRowType, numRows, std::move(table), stream);
+  }
 
-    partitionedOutput->addInput(cudfVector);
+  // Wraps 'keyColumn' in a CudfVector of kTestRowType and feeds it as one
+  // batch, mirroring how SourceDriverMock drives the operator.
+  void feedBatch(
+      UcxPartitionedOutput* partitionedOutput,
+      std::unique_ptr<cudf::column> keyColumn,
+      cuda::stream_ref stream) {
+    partitionedOutput->addInput(
+        makeBatch(partitionedOutput->pool(), std::move(keyColumn), stream));
     partitionedOutput->getOutput();
   }
 
@@ -453,6 +465,220 @@ TEST_F(UcxPartitionedOutputTest, eagerFlushFromSessionPropertySendsEachBatch) {
   EXPECT_GT(numBufferedPages(), 0);
 
   finishPartitionedOutput(partitionedOutput);
+}
+
+// Patch 99-batching: the pending inputs also flush when their estimated device
+// bytes reach cudf.partitioned_output_batch_bytes, here long before the
+// 10'000-row target. The cap sits between one and two batches, so the first
+// batch waits and the second flushes.
+TEST_F(UcxPartitionedOutputTest, flushesPendingInputsAtByteCap) {
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  // Measured rather than hard-coded, so the cap tracks cuDF's layout.
+  const auto batchBytes =
+      makeBatch(
+          pool_.get(), makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream), stream)
+          ->estimateFlatSize();
+  ASSERT_GT(batchBytes, 0u);
+  auto task = makeKeyPartitionedTask(
+      {{CudfConfig::kUcxPartitionedOutputBatchBytes,
+        std::to_string(batchBytes + 1)}});
+
+  auto partitionedOutput = makePartitionedOutput(task);
+  feedBatch(
+      partitionedOutput.get(),
+      makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream),
+      stream);
+  EXPECT_EQ(numBufferedPages(), 0) << "One batch stays below the byte cap";
+
+  feedBatch(
+      partitionedOutput.get(),
+      makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream),
+      stream);
+  EXPECT_GT(numBufferedPages(), 0) << "Two batches reach the byte cap";
+
+  finishPartitionedOutput(partitionedOutput.get());
+}
+
+// Patch 99-batching: 0 turns the byte cap off and the row target alone
+// decides, unlike 0 rows, which flushes every input.
+TEST_F(UcxPartitionedOutputTest, byteCapOfZeroLeavesTheRowTargetAlone) {
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto task = makeKeyPartitionedTask(
+      {{CudfConfig::kUcxPartitionedOutputBatchBytes, "0"}});
+
+  auto partitionedOutput = makePartitionedOutput(task);
+  for (int batch = 0; batch < 2; ++batch) {
+    feedBatch(
+        partitionedOutput.get(),
+        makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream),
+        stream);
+  }
+  EXPECT_EQ(numBufferedPages(), 0);
+
+  finishPartitionedOutput(partitionedOutput.get());
+  EXPECT_GT(numBufferedPages(), 0);
+}
+
+// Patch 99-batching: while the device is low on memory every input is flushed
+// as it arrives, whatever the targets: a single pending input is partitioned
+// from its own view, so the flush costs the partition's copy and the packs
+// rather than the concatenate as well, and the input is released right after
+// instead of pending until the targets are reached. Buffering resumes once
+// memory recovers.
+TEST_F(UcxPartitionedOutputTest, flushesEachInputWhenDeviceMemoryLow) {
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto task = makeKeyPartitionedTask(/*extraConfig=*/{});
+  auto partitionedOutput = makePartitionedOutput(task);
+
+  cudf_velox::setDeviceMemoryLowForTesting(true);
+  feedBatch(
+      partitionedOutput.get(),
+      makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream),
+      stream);
+  EXPECT_GT(numBufferedPages(), 0)
+      << "Six rows are far below the targets; only the pressure can have "
+         "flushed them";
+
+  cudf_velox::setDeviceMemoryLowForTesting(false);
+  const auto pagesBefore = numBufferedPages();
+  feedBatch(
+      partitionedOutput.get(),
+      makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream),
+      stream);
+  EXPECT_EQ(numBufferedPages(), pagesBefore)
+      << "With memory back, a batch below the targets pends again";
+
+  finishPartitionedOutput(partitionedOutput.get());
+  EXPECT_GT(numBufferedPages(), pagesBefore);
+}
+
+// Patch 99-batching: cudf.batch_flush_free_fraction=0 (here as a session
+// property) turns the pressure flush off; the inputs then pend to the targets
+// however low the device memory reads.
+TEST_F(UcxPartitionedOutputTest, flushFreeFractionOfZeroTurnsPressureFlushOff) {
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto task = makeKeyPartitionedTask(
+      {{CudfConfig::kCudfBatchFlushFreeFraction, "0"}});
+  auto partitionedOutput = makePartitionedOutput(task);
+
+  cudf_velox::setDeviceMemoryLowForTesting(true);
+  feedBatch(
+      partitionedOutput.get(),
+      makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream),
+      stream);
+  EXPECT_EQ(numBufferedPages(), 0)
+      << "With the pressure flush off, a batch below the targets pends";
+
+  finishPartitionedOutput(partitionedOutput.get());
+  EXPECT_GT(numBufferedPages(), 0);
+}
+
+// Patch 99-batching: inputs without columns (flat size 0) hold no device
+// memory, so the pressure flush leaves them pending (a flush per input would
+// only multiply the row-count pages). Compare
+// preservesColumnLessOutputRowCounts, and the next case for inputs that do
+// carry columns under such a layout.
+TEST_F(UcxPartitionedOutputTest, columnLessInputsIgnoreDeviceMemoryPressure) {
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  const auto rowType = ROW({}, {});
+  auto task = createPartitionedOutputTask(
+      taskId_,
+      pool_,
+      rowType,
+      kNumPartitions,
+      /*partitionKeys=*/{},
+      FOUR_GBYTES);
+  queueManager_->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      kNumPartitions,
+      /*numDrivers=*/1);
+
+  cudf_velox::setDeviceMemoryLowForTesting(true);
+  auto partitionedOutput = makePartitionedOutput(task);
+  for (const vector_size_t numRows : {2, 5}) {
+    auto input = makeCudfVector(
+        pool_.get(), numRows, rowType, /*tableGenerator=*/nullptr, stream);
+    ASSERT_EQ(input->estimateFlatSize(), 0u);
+    partitionedOutput->addInput(std::move(input));
+    partitionedOutput->getOutput();
+  }
+  EXPECT_EQ(numBufferedPages(), 0);
+
+  finishPartitionedOutput(partitionedOutput.get());
+  EXPECT_GT(numBufferedPages(), 0);
+}
+
+// Patch 99-batching: a layout the planner pruned to no columns can still be
+// fed inputs that carry columns (flushPending ships only their row count, see
+// its comment). Such inputs hold device memory, so the pressure flushes them
+// one by one, which releases the columns they hold, at the price of a
+// row-count page per destination per input instead of per flush. The row
+// counts still add up.
+TEST_F(
+    UcxPartitionedOutputTest,
+    columnBearingInputsOfColumnLessLayoutFlushUnderDeviceMemoryPressure) {
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  constexpr vector_size_t kRowsPerBatch = 6;
+  auto task = createPartitionedOutputTask(
+      taskId_,
+      pool_,
+      ROW({}, {}),
+      kNumPartitions,
+      /*partitionKeys=*/{},
+      FOUR_GBYTES);
+  queueManager_->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      kNumPartitions,
+      /*numDrivers=*/1);
+
+  cudf_velox::setDeviceMemoryLowForTesting(true);
+  auto partitionedOutput = makePartitionedOutput(task);
+  auto first = makeBatch(
+      pool_.get(), makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream), stream);
+  ASSERT_EQ(first->size(), kRowsPerBatch);
+  ASSERT_GT(first->estimateFlatSize(), 0u);
+  partitionedOutput->addInput(std::move(first));
+  partitionedOutput->getOutput();
+  const auto pagesAfterFirst = numBufferedPages();
+  EXPECT_GT(pagesAfterFirst, 0)
+      << "An input that holds device memory is flushed at once under "
+         "pressure, whatever the layout";
+
+  partitionedOutput->addInput(makeBatch(
+      pool_.get(), makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream), stream));
+  partitionedOutput->getOutput();
+  EXPECT_GT(numBufferedPages(), pagesAfterFirst)
+      << "The second input is flushed on its own as well";
+
+  finishPartitionedOutput(partitionedOutput.get());
+
+  // Only row counts travel, and they add up to both inputs.
+  vector_size_t totalRows = 0;
+  for (int destination = 0; destination < kNumPartitions; ++destination) {
+    while (true) {
+      std::shared_ptr<cudf::packed_columns> payload;
+      vector_size_t payloadRows = 0;
+      queueManager_->getData(
+          taskId_,
+          destination,
+          [&payload, &payloadRows](
+              std::shared_ptr<cudf::packed_columns> data,
+              vector_size_t numRows,
+              std::vector<int64_t> /*remainingBytes*/) {
+            payload = std::move(data);
+            payloadRows = numRows;
+          });
+      if (payload == nullptr) {
+        EXPECT_EQ(payloadRows, 0);
+        break;
+      }
+      EXPECT_EQ(cudf::unpack(*payload).num_columns(), 0);
+      totalRows += payloadRows;
+    }
+  }
+  EXPECT_EQ(totalRows, 2 * kRowsPerBatch);
 }
 
 // The bug: both null-keyed rows land in a single hash bucket, so two of the

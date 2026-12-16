@@ -955,6 +955,14 @@ class Task : public std::enable_shared_from_this<Task> {
   /// Returns the list of running tasks from velox runtime.
   static std::vector<std::shared_ptr<Task>> getRunningTasks();
 
+  /// Patch 170: returns the number of distinct query ids among the tasks
+  /// that have been created and have not ended. A task that has finished,
+  /// failed, been cancelled or aborted is not counted while it still exists.
+  /// Walks the task list under its lock. Takes no task's mutex and no
+  /// reference to a task, so it may be called under a task's mutex and never
+  /// destroys a task.
+  static size_t numRunningQueries();
+
   /// The loop running the FixedPointNode leaf of this task's plan, or nullptr
   /// when the plan has none.
   FixedPointLoop* fixedPoint() const {
@@ -989,6 +997,13 @@ class Task : public std::enable_shared_from_this<Task> {
   // Hook of system-wide running task list.
   struct TaskListEntry {
     std::weak_ptr<Task> taskPtr;
+    // Patch 170: the id of the task's query and the task's
+    // 'terminateRequested_', for numRunningQueries(), which reads the entries
+    // under the task list lock without a reference to the task. Set before
+    // the entry is linked. The id is a copy because ~Task() releases
+    // 'queryCtx_' before it unlinks the entry.
+    std::string queryId;
+    const std::atomic_bool* terminateRequested{nullptr};
     folly::IntrusiveListHook listHook;
   };
   using TaskList =

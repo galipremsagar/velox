@@ -108,6 +108,12 @@ velox_add_cudf_test(
 )
 
 velox_add_cudf_test(
+  NAME velox_cudf_device_allocation_cache_test
+  SOURCES Main.cpp DeviceAllocationCacheTest.cpp
+  LIBS velox_cudf_exec Folly::folly gmock
+)
+
+velox_add_cudf_test(
   NAME velox_cudf_gpu_capabilities_test
   SOURCES Main.cpp GpuCapabilitiesTest.cpp
   LIBS velox_cudf_exec Folly::folly gmock
@@ -116,6 +122,94 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_split_reader_test
   SOURCES Main.cpp CudfSplitReaderTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_split_reader_helpers_test
+  SOURCES Main.cpp CudfSplitReaderHelpersTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_caching_datasource_test
+  SOURCES Main.cpp CachingDataSourceTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_tail_cache_datasource_test
+  SOURCES Main.cpp TailCacheDataSourceTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_parquet_footer_cache_test
+  SOURCES Main.cpp ParquetFooterCacheTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_parquet_chunk_transcoder_test
+  SOURCES Main.cpp ParquetChunkTranscoderTest.cpp ParquetPageSplitterTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector gmock
+)
+# The key sketches (cudf.hive.key-sketch-enabled): the sketch, its cache, the
+# page walker and the builder. They need no GPU and, like the transcoder
+# test above, reference nothing of the connector but these few objects. The
+# tests of the hints a filter above a scan gives (KeySketchScanHintsTest.cpp)
+# need the plan builder and go with the table scan tests below.
+velox_add_cudf_test(
+  NAME velox_cudf_parquet_key_sketch_test
+  SOURCES
+    Main.cpp
+    ParquetByteArrayChunkWalkerTest.cpp
+    ParquetKeySketchBuilderTest.cpp
+    ParquetKeySketchCacheTest.cpp
+    ParquetKeySketchTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector gmock
+)
+# These tests compress the pages of their own column chunks
+# (ParquetPageBuilder.h) with the codec libraries that
+# velox_cudf_hive_connector brings to the link. They take only the headers
+# from the codec targets: a codec archive named here lands in front of the
+# cuDF archives on the link line, where one of its references to the C++
+# library pulls the split reader in ahead of the archives the split reader
+# needs.
+foreach(codec_library zstd::zstd Snappy::snappy ZLIB::ZLIB lz4::lz4)
+  if(TARGET ${codec_library})
+    foreach(
+      codec_test
+      velox_cudf_parquet_chunk_transcoder_test
+      velox_cudf_caching_datasource_test
+      velox_cudf_parquet_key_sketch_test
+    )
+      target_include_directories(
+        ${codec_test}
+        SYSTEM
+        PRIVATE $<TARGET_PROPERTY:${codec_library},INTERFACE_INCLUDE_DIRECTORIES>
+      )
+    endforeach()
+  endif()
+endforeach()
+# GZIP and LZ4_RAW pages for the decoders the connector is built with (see
+# connectors/hive/CMakeLists.txt).
+if(TARGET ZLIB::ZLIB)
+  target_compile_definitions(
+    velox_cudf_parquet_chunk_transcoder_test
+    PRIVATE VELOX_CUDF_TEST_PAGES_GZIP=1
+  )
+endif()
+if(TARGET lz4::lz4)
+  target_compile_definitions(
+    velox_cudf_parquet_chunk_transcoder_test
+    PRIVATE VELOX_CUDF_TEST_PAGES_LZ4=1
+  )
+endif()
+
+velox_add_cudf_test(
+  NAME velox_cudf_cache_host_registration_test
+  SOURCES Main.cpp CacheHostRegistrationTest.cpp
   LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector
 )
 
@@ -190,6 +284,24 @@ velox_add_cudf_test(
 )
 
 velox_add_cudf_test(
+  NAME velox_cudf_pinned_host_allocation_test
+  SOURCES Main.cpp PinnedHostAllocationTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS}
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_stream_wait_test
+  SOURCES Main.cpp StreamWaitTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS}
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_pinned_staging_arena_test
+  SOURCES Main.cpp PinnedStagingArenaTest.cpp
+  LIBS velox_cudf_hive_connector Folly::folly
+)
+
+velox_add_cudf_test(
   NAME velox_cudf_group_id_test
   SOURCES Main.cpp GroupIdTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
@@ -219,6 +331,12 @@ velox_add_cudf_test(
 )
 
 velox_add_cudf_test(
+  NAME velox_cudf_unnest_test
+  SOURCES Main.cpp UnnestTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS}
+)
+
+velox_add_cudf_test(
   NAME velox_cudf_logical_functions_test
   SOURCES Main.cpp LogicalFunctionsTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_expression
@@ -234,6 +352,12 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_local_partition_test
   SOURCES Main.cpp LocalPartitionTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_hash_partition_test
+  SOURCES Main.cpp VeloxHashPartitionTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
 )
 
@@ -259,6 +383,30 @@ velox_add_cudf_test(
   NAME velox_cudf_order_by_test
   SOURCES Main.cpp OrderByTest.cpp
   LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_presto_output_test
+  SOURCES Main.cpp PrestoOutputTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_presto_serializer fmt::fmt
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_presto_page_device_test
+  SOURCES Main.cpp PrestoPageDeviceTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_presto_serializer
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_exchange_staging_arena_test
+  SOURCES ExchangeStagingArenaTest.cpp Main.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS}
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_presto_exchange_test
+  SOURCES Main.cpp PrestoExchangeTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_presto_serializer fmt::fmt
 )
 
 if(VELOX_ENABLE_S3)
@@ -297,7 +445,12 @@ velox_add_cudf_test(
 
 velox_add_cudf_test(
   NAME velox_cudf_table_scan_test
-  SOURCES Main.cpp TableScanTest.cpp
+  SOURCES
+    Main.cpp
+    TableScanTest.cpp
+    KeySketchScanHintsTest.cpp
+    ScanHostDirectPackTest.cpp
+    ScanStringDecodeTest.cpp
   LIBS
     velox_cudf_exec_test_lib
     velox_cudf_hive_connector
@@ -307,6 +460,7 @@ velox_add_cudf_test(
     velox_exec_test_lib
     velox_test_util
     fmt::fmt
+    gmock
 )
 
 # Disabling writer tests until we re-add writing ability to CudfHiveConnector
@@ -321,6 +475,23 @@ velox_add_cudf_test(
 #     velox_test_util
 #     fmt::fmt
 # )
+
+# GPU Parquet table writer: CudfHiveConnector::createDataSink routes supported
+# Hive Parquet writes to CudfHiveDataSink; the CPU Parquet reader and writer
+# are linked to read the files back and to exercise the CPU fallback.
+velox_add_cudf_test(
+  NAME velox_cudf_hive_table_write_test
+  SOURCES Main.cpp CudfHiveTableWriteTest.cpp
+  LIBS
+    velox_cudf_exec_test_lib
+    velox_cudf_hive_connector
+    velox_dwio_parquet_reader
+    velox_dwio_parquet_writer
+    velox_exec
+    velox_exec_test_lib
+    velox_test_util
+    fmt::fmt
+)
 
 velox_add_cudf_test(
   NAME velox_cudf_tocudf_selection_test
@@ -356,9 +527,22 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_window
 )
 
+velox_add_cudf_test(
+  NAME velox_cudf_wxd_gpu_defaults_test
+  SOURCES Main.cpp WxdGpuDefaultsTest.cpp
+  LIBS velox_cudf_exec Folly::folly
+)
+
+add_subdirectory(delta)
 add_subdirectory(iceberg)
 add_subdirectory(utils)
 
 if(${VELOX_ENABLE_SPARK_FUNCTIONS})
   add_subdirectory(sparksql)
 endif()
+
+velox_add_cudf_test(
+  NAME velox_cudf_timestamp_with_time_zone_test
+  SOURCES Main.cpp TimestampWithTimeZoneTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_exec_test_lib
+)

@@ -19,14 +19,18 @@
 #include "velox/experimental/cudf/exec/DebugUtil.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
+#include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/SpillConfig.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/Operator.h"
 
+#include <cuda_runtime_api.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <type_traits>
+#include <vector>
 
 namespace facebook::velox::cudf_velox {
 
@@ -130,6 +134,7 @@ class CudfOperatorBase : public exec::Operator, public NvtxHelper {
     ensureCudaContextForThread();
     VELOX_NVTX_OPERATOR_FUNC_RANGE_IF(
         nvtxMethods_ & NvtxMethodFlag::kAddInput, className_);
+    noteStreamOf(input);
     doAddInput(std::move(input));
     checkCudaErrorInDebug();
   }
@@ -139,6 +144,7 @@ class CudfOperatorBase : public exec::Operator, public NvtxHelper {
     VELOX_NVTX_OPERATOR_FUNC_RANGE_IF(
         nvtxMethods_ & NvtxMethodFlag::kGetOutput, className_);
     auto result = doGetOutput();
+    noteStreamOf(result);
     checkCudaErrorInDebug();
     return result;
   }
@@ -157,6 +163,12 @@ class CudfOperatorBase : public exec::Operator, public NvtxHelper {
     ensureCudaContextForThread();
     VELOX_NVTX_OPERATOR_FUNC_RANGE_IF(
         nvtxMethods_ & NvtxMethodFlag::kClose, className_);
+    // Patch 85: the state doClose() releases (constant scalars and AST
+    // literals read by every batch, buffered buckets, join build state) may
+    // still be read by kernels queued on the streams of the batches this
+    // operator took in or handed out. A stream-ordered free on another stream
+    // would run ahead of them: wait for those streams first.
+    syncNotedStreams();
     doClose();
     checkCudaErrorInDebug();
   }
@@ -174,9 +186,53 @@ class CudfOperatorBase : public exec::Operator, public NvtxHelper {
     Operator::close();
   }
 
+  /// Patch 85: remembers 'stream' as one the operator's device work runs on.
+  void noteStream(cuda::stream_ref stream) {
+    if (!CudfConfig::getInstance().operatorCloseSyncsStreams) {
+      return;
+    }
+    if (std::find(notedStreams_.begin(), notedStreams_.end(), stream) !=
+        notedStreams_.end()) {
+      return;
+    }
+    if (notedStreams_.size() >= kMaxNotedStreams) {
+      // More distinct streams than remembered: wait for them all at close.
+      syncWholeDevice_ = true;
+      return;
+    }
+    notedStreams_.push_back(stream);
+  }
+
+  void noteStreamOf(const RowVectorPtr& vector) {
+    if (vector == nullptr ||
+        !CudfConfig::getInstance().operatorCloseSyncsStreams) {
+      return;
+    }
+    if (auto* cudfVector = dynamic_cast<const CudfVector*>(vector.get())) {
+      noteStream(cudfVector->stream());
+    }
+  }
+
+  /// Patch 85: host-waits for every noted stream (or the device when too
+  /// many were noted) and forgets them.
+  void syncNotedStreams() {
+    if (syncWholeDevice_) {
+      cudaDeviceSynchronize();
+    } else {
+      for (const auto& stream : notedStreams_) {
+        stream.sync();
+      }
+    }
+    notedStreams_.clear();
+    syncWholeDevice_ = false;
+  }
+
  private:
+  static constexpr size_t kMaxNotedStreams = 64;
   const std::string className_;
   const NvtxMethodFlag nvtxMethods_;
+  std::vector<cuda::stream_ref> notedStreams_;
+  bool syncWholeDevice_{false};
 };
 
 /// Base class for cuDF source operators (first operator in a Driver pipeline).

@@ -279,9 +279,11 @@ class OutputBuffer {
   void checkIfDone(bool oneDriverFinished);
 
   // Updates buffered size and returns possibly continuable producer promises
-  // in 'promises'.
+  // in 'promises'. Only the pages that no other owner references remain in
+  // 'freed', for the caller to release outside of the mutex; the references
+  // to pages that another destination still holds are dropped.
   void updateAfterAcknowledgeLocked(
-      const std::vector<std::shared_ptr<SerializedPageBase>>& freed,
+      std::vector<std::shared_ptr<SerializedPageBase>>& freed,
       std::vector<ContinuePromise>& promises);
 
   /// Given an updated total number of broadcast buffers, add any missing ones

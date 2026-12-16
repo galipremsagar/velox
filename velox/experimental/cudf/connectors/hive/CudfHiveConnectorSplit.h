@@ -67,7 +67,8 @@ struct CudfHiveConnectorSplit
       const std::unordered_map<std::string, std::string>& _infoColumns = {},
       const std::unordered_map<std::string, std::optional<std::string>>&
           _partitionKeys = {},
-      std::optional<FileProperties> _properties = std::nullopt);
+      std::optional<FileProperties> _properties = std::nullopt,
+      bool _cacheable = true);
 
   std::string toString() const override;
   std::string getFileName() const;
@@ -127,6 +128,14 @@ class CudfHiveConnectorSplitBuilder {
     return *this;
   }
 
+  /// Whether the split's data may be retained in the AsyncDataCache. Mirrors
+  /// HiveConnectorSplit::cacheable, which the scheduler clears for one-off
+  /// reads.
+  CudfHiveConnectorSplitBuilder& cacheable(bool cacheable) {
+    cacheable_ = cacheable;
+    return *this;
+  }
+
   CudfHiveConnectorSplitBuilder& connectorId(const std::string& connectorId) {
     connectorId_ = connectorId;
     return *this;
@@ -141,7 +150,8 @@ class CudfHiveConnectorSplitBuilder {
         splitWeight_,
         infoColumns_,
         partitionKeys_,
-        fileProperties_);
+        fileProperties_,
+        cacheable_);
   }
 
  private:
@@ -154,6 +164,7 @@ class CudfHiveConnectorSplitBuilder {
   std::unordered_map<std::string, std::optional<std::string>> partitionKeys_ =
       {};
   std::optional<FileProperties> fileProperties_;
+  bool cacheable_{true};
 };
 
 } // namespace facebook::velox::cudf_velox::connector::hive

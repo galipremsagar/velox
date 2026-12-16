@@ -46,6 +46,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <fmt/format.h>
+
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -834,7 +836,40 @@ TEST_F(CudfDecimalTest, decimalAvgIntermediateVarbinaryNullGroup) {
   facebook::velox::test::assertEqualVectors(expected, result);
 }
 
+// Returns the number of batches the 'operatorType' operator of 'planNodeId'
+// received. A test whose expectation rests on the batches reaching that
+// operator one by one checks it, so that a change of the batching in front of
+// the operator shows as such instead of as a counter that did not move.
+vector_size_t numInputBatches(
+    const std::shared_ptr<exec::Task>& task,
+    const core::PlanNodeId& planNodeId,
+    std::string_view operatorType) {
+  return exec::toPlanStats(task->taskStats())
+      .at(planNodeId)
+      .operatorStatsFor(operatorType)
+      .inputVectors;
+}
+
+// Returns the sum of the runtime stat 'name' over the operators of
+// 'planNodeId', or 0 when none of them recorded it. An operator creates a
+// counter with its first increment, so one that never moved is absent.
+int64_t runtimeStatSum(
+    const std::shared_ptr<exec::Task>& task,
+    const core::PlanNodeId& planNodeId,
+    std::string_view name) {
+  const auto planStats = exec::toPlanStats(task->taskStats());
+  const auto& customStats = planStats.at(planNodeId).customStats;
+  const auto it = customStats.find(std::string{name});
+  return it == customStats.end() ? 0 : it->second.sum;
+}
+
 TEST_F(CudfDecimalTest, directFinalizationDecimalSumAndAvg) {
+  auto& config = CudfConfig::getInstance();
+  const auto savedConcatEnabled = config.concatOptimizationEnabled;
+  SCOPE_EXIT {
+    config.concatOptimizationEnabled = savedConcatEnabled;
+  };
+
   auto input = makeRowVector({
       makeFlatVector<int32_t>({1, 1, 2}),
       makeNullableFlatVector<int64_t>({100, 300, std::nullopt}, DECIMAL(12, 2)),
@@ -851,7 +886,6 @@ TEST_F(CudfDecimalTest, directFinalizationDecimalSumAndAvg) {
   const std::vector<std::string> aggregates{
       "sum(c1)", "avg(c1)", "sum(c2)", "avg(c2)"};
   for (bool single : {true, false}) {
-    SCOPED_TRACE(single);
     auto builder = exec::test::PlanBuilder().values({input, input});
     if (single) {
       builder.singleAggregation({"c0"}, aggregates);
@@ -859,11 +893,29 @@ TEST_F(CudfDecimalTest, directFinalizationDecimalSumAndAvg) {
       builder.partialAggregation({"c0"}, aggregates).finalAggregation();
     }
     auto plan = builder.planNode();
-    exec::test::AssertQueryBuilder(plan)
-        .maxDrivers(1)
-        .config(CudfFromVelox::kGpuBatchSizeRows, "3")
-        .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
-        .assertResults(expected);
+    // A CudfBatchConcat in front of an aggregation
+    // (cudf.concat_optimization_enabled) gathers the two batches into one.
+    // Without it the single or final step receives them one by one and
+    // finalizes the merge of their states.
+    for (bool concatEnabled : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format("single {}, concatEnabled {}", single, concatEnabled));
+      config.concatOptimizationEnabled = concatEnabled;
+      auto task =
+          exec::test::AssertQueryBuilder(plan)
+              .maxDrivers(1)
+              .config(CudfFromVelox::kGpuBatchSizeRows, "3")
+              .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
+              .assertResults(expected);
+      if (!concatEnabled) {
+        EXPECT_EQ(
+            numInputBatches(
+                task,
+                plan->id(),
+                single ? "CudfGroupbySINGLE" : "CudfGroupbyFINAL"),
+            2);
+      }
+    }
   }
 }
 
@@ -871,11 +923,13 @@ TEST_F(CudfDecimalTest, streamingDecimalSumAndAvg) {
   auto& config = CudfConfig::getInstance();
   const auto savedEnabled = config.streamingGroupbyEnabled;
   const auto savedMultiplier = config.streamingGroupbyCapacityMultiplier;
+  const auto savedConcatEnabled = config.concatOptimizationEnabled;
   config.streamingGroupbyEnabled = true;
   config.streamingGroupbyCapacityMultiplier = 1.1;
   SCOPE_EXIT {
     config.streamingGroupbyEnabled = savedEnabled;
     config.streamingGroupbyCapacityMultiplier = savedMultiplier;
+    config.concatOptimizationEnabled = savedConcatEnabled;
   };
 
   auto input = makeRowVector({
@@ -885,9 +939,9 @@ TEST_F(CudfDecimalTest, streamingDecimalSumAndAvg) {
       makeNullableFlatVector<int128_t>(
           {100, -200, std::nullopt, 0}, DECIMAL(20, 2)),
   });
-  const std::vector<RowVectorPtr> batches(12, input);
+  constexpr vector_size_t kNumBatches{12};
+  const std::vector<RowVectorPtr> batches(kNumBatches, input);
   for (bool includeAvg : {false, true}) {
-    SCOPED_TRACE(includeAvg);
     std::vector<std::string> aggregates{"sum(c1)", "sum(c2)"};
     std::vector<VectorPtr> expectedColumns{
         makeFlatVector<int32_t>({0, 1, 2, 3}),
@@ -912,25 +966,42 @@ TEST_F(CudfDecimalTest, streamingDecimalSumAndAvg) {
                     .partialAggregation({"c0"}, aggregates)
                     .finalAggregation()
                     .planNode();
-    auto task = exec::test::AssertQueryBuilder(plan)
-                    .maxDrivers(1)
-                    .config(CudfFromVelox::kGpuBatchSizeRows, 1)
-                    .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
-                    .assertResults(makeRowVector(expectedColumns));
-    const auto stats = exec::toPlanStats(task->taskStats());
-    const auto& customStats = stats.at(plan->id()).customStats;
-    EXPECT_GT(customStats.at(std::string{kStreamingGroupbyUsedStat}).sum, 0);
-    EXPECT_GT(
-        customStats.at(std::string{kStreamingGroupbyRebuildsStat}).sum, 0);
+    // A CudfBatchConcat in front of an aggregation
+    // (cudf.concat_optimization_enabled) gathers the twelve batches into one,
+    // for which the final step sizes its table once. Without it the final
+    // step receives the partial step's batches one by one, and the table
+    // sized for the first batch is rebuilt, merging the state it holds, to
+    // take the second.
+    for (bool concatEnabled : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "includeAvg {}, concatEnabled {}", includeAvg, concatEnabled));
+      config.concatOptimizationEnabled = concatEnabled;
+      auto task =
+          exec::test::AssertQueryBuilder(plan)
+              .maxDrivers(1)
+              .config(CudfFromVelox::kGpuBatchSizeRows, 1)
+              .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
+              .assertResults(makeRowVector(expectedColumns));
+      EXPECT_GT(runtimeStatSum(task, plan->id(), kStreamingGroupbyUsedStat), 0);
+      if (!concatEnabled) {
+        EXPECT_EQ(
+            numInputBatches(task, plan->id(), "CudfGroupbyFINAL"), kNumBatches);
+        EXPECT_GT(
+            runtimeStatSum(task, plan->id(), kStreamingGroupbyRebuildsStat), 0);
+      }
+    }
   }
 }
 
 TEST_F(CudfDecimalTest, streamingDecimalAvgUnequalCounts) {
   auto& config = CudfConfig::getInstance();
   const auto savedEnabled = config.streamingGroupbyEnabled;
+  const auto savedConcatEnabled = config.concatOptimizationEnabled;
   config.streamingGroupbyEnabled = true;
   SCOPE_EXIT {
     config.streamingGroupbyEnabled = savedEnabled;
+    config.concatOptimizationEnabled = savedConcatEnabled;
   };
   auto keys = makeFlatVector<int32_t>({0, 0, 1, 1, 2, 2});
   auto first = makeRowVector({
@@ -961,17 +1032,23 @@ TEST_F(CudfDecimalTest, streamingDecimalAvgUnequalCounts) {
                   .partialAggregation({"c0"}, {"avg(c1)", "avg(c2)"})
                   .finalAggregation()
                   .planNode();
-  auto task = exec::test::AssertQueryBuilder(plan)
-                  .maxDrivers(1)
-                  .config(CudfFromVelox::kGpuBatchSizeRows, 6)
-                  .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
-                  .assertResults(expected);
-  const auto stats = exec::toPlanStats(task->taskStats());
-  EXPECT_GT(
-      stats.at(plan->id())
-          .customStats.at(std::string{kStreamingGroupbyUsedStat})
-          .sum,
-      0);
+  // A CudfBatchConcat in front of an aggregation
+  // (cudf.concat_optimization_enabled) gathers the two batches into one, for
+  // which the partial step emits one state per group. Without it the final
+  // step receives one state per group and batch, whose counts differ.
+  for (bool concatEnabled : {true, false}) {
+    SCOPED_TRACE(fmt::format("concatEnabled {}", concatEnabled));
+    config.concatOptimizationEnabled = concatEnabled;
+    auto task = exec::test::AssertQueryBuilder(plan)
+                    .maxDrivers(1)
+                    .config(CudfFromVelox::kGpuBatchSizeRows, 6)
+                    .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
+                    .assertResults(expected);
+    EXPECT_GT(runtimeStatSum(task, plan->id(), kStreamingGroupbyUsedStat), 0);
+    if (!concatEnabled) {
+      EXPECT_EQ(numInputBatches(task, plan->id(), "CudfGroupbyFINAL"), 2);
+    }
+  }
 }
 
 TEST_F(CudfDecimalTest, decimalSumPartialFinalVarbinary) {
@@ -1226,6 +1303,7 @@ TEST_F(CudfDecimalTest, decimalSumGlobalSingleRescalesOutput) {
         core::AggregationNode::Step::kSingle,
         aggregation->outputType(),
         {nullptr},
+        /*inputIndices=*/{},
         {std::nullopt});
 
     auto stream = cudf::get_default_stream();

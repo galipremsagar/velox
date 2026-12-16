@@ -327,3 +327,7 @@ scripts/bm-report/report.html
 scripts/bm-report/result
 dist/
 wheelhouse/
+
+# Artifacts of local GPU test runs (AWS SDK logger, cuDF JIT cache).
+aws_sdk_*.log
+kernel.pch

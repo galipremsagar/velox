@@ -63,6 +63,10 @@ class UcxExchangeClient : public exec::ExchangeClient {
 
   std::string toString() const override;
 
+  /// The status of every source of this client (UcxExchangeSource::
+  /// statusString()), one per line, for the stall failure of UcxExchange.
+  std::string describeSources() const;
+
   folly::dynamic toJson() const override;
 
   /// Returns the queue the received packed tables are buffered in. Part of the
@@ -79,7 +83,17 @@ class UcxExchangeClient : public exec::ExchangeClient {
   PackedTableWithStreamPtr
   next(int consumerId, bool* atEnd, ContinueFuture* future);
 
+  /// Patch 122: a packed table already in the queue, or null when none is
+  /// queued (with 'atEnd' set when no more data is expected). Registers no
+  /// wait: for a consumer that merges the pages it finds received into one
+  /// batch without waiting for the next.
+  PackedTableWithStreamPtr nextIfQueued(int consumerId, bool* atEnd);
+
  private:
+  // next() and nextIfQueued(): 'future' null dequeues only what is queued.
+  PackedTableWithStreamPtr
+  nextImpl(int consumerId, bool* atEnd, ContinueFuture* future);
+
   // Handy for ad-hoc logging.
   const std::string taskId_;
   const int32_t maxQueuedColumns_;

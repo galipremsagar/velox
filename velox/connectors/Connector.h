@@ -315,6 +315,17 @@ class DataSink {
   /// TODO maybe at some point we want to make it async.
   virtual void appendData(RowVectorPtr input) = 0;
 
+  /// Patch 31e: appends a device-resident row vector (no Velox children)
+  /// whose columns are in the writer's *input* order; 'inputMapping[i]' is
+  /// the input column that feeds target column i. Only sinks that understand
+  /// such vectors override this; the GPU operator adapter never routes them
+  /// to any other sink.
+  virtual void appendDeviceData(
+      RowVectorPtr /*input*/,
+      const std::vector<column_index_t>& /*inputMapping*/) {
+    VELOX_UNSUPPORTED("This data sink does not accept device-resident input");
+  }
+
   /// Returns the number of table rows that 'input' changes, which the table
   /// writer reports as its row count. A sink whose input encodes one logical
   /// change as several rows overrides this to count the change once.
@@ -631,6 +642,15 @@ class ConnectorQueryCtx {
       return *this;
     }
 
+    /// The session's whole QueryConfig, borrowed: it must outlive the context
+    /// (the operator path hands the driver's, which the task's QueryCtx
+    /// owns). Optional; a connector that needs a setting the two above do
+    /// not carry, such as legacy_cast, reads it through queryConfig().
+    Builder& queryConfig(const core::QueryConfig* queryConfig) {
+      queryConfig_ = queryConfig;
+      return *this;
+    }
+
     Builder& cancellationToken(folly::CancellationToken cancellationToken) {
       cancellationToken_ = std::move(cancellationToken);
       return *this;
@@ -668,6 +688,7 @@ class ConnectorQueryCtx {
     int driverId_{0};
     std::string sessionTimezone_;
     bool adjustTimestampToTimezone_{false};
+    const core::QueryConfig* queryConfig_{nullptr};
     folly::CancellationToken cancellationToken_;
     std::shared_ptr<filesystems::TokenProvider> tokenProvider_;
     std::unordered_map<std::string, memory::MemoryPool*> customPools_;
@@ -766,6 +787,15 @@ class ConnectorQueryCtx {
     return adjustTimestampToTimezone_;
   }
 
+  /// The session's whole QueryConfig, or nullptr for a context built without
+  /// one. OperatorCtx::createConnectorQueryCtx() sets the driver's, so a
+  /// connector can read the settings sessionTimezone() and
+  /// adjustTimestampToTimezone() do not cover, such as legacy_cast or
+  /// cast_string_to_floating_point_lenient_inf_nan, as the operators do.
+  const core::QueryConfig* queryConfig() const {
+    return queryConfig_;
+  }
+
   /// Returns the cancellation token associated with this task.
   const folly::CancellationToken& cancellationToken() const {
     return cancellationToken_;
@@ -822,6 +852,7 @@ class ConnectorQueryCtx {
   bool selectiveNimbleReaderEnabled_{false};
   core::QueryConfig::RowSizeTrackingMode rowSizeTrackingEnabled_{
       core::QueryConfig::RowSizeTrackingMode::ENABLED_FOR_ALL};
+  const core::QueryConfig* queryConfig_{nullptr};
 };
 
 class Connector;

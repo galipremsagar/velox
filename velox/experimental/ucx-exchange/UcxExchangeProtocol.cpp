@@ -81,6 +81,21 @@ std::pair<std::shared_ptr<uint8_t>, size_t> MetadataMsg::serialize() {
 
   uint8_t atEndByte = atEnd ? 1 : 0;
   *ptr = atEndByte;
+  ptr += sizeof(atEndByte);
+
+  // The producer-outcome trailer. A receiver built before it existed stops at
+  // the atEnd byte and never reads it.
+  uint8_t producerFailedByte = producerFailed ? 1 : 0;
+  *ptr = producerFailedByte;
+  ptr += sizeof(producerFailedByte);
+
+  const WireErrorLengthType errorLength = producerErrorWireLength();
+  std::memcpy(ptr, &errorLength, sizeof(errorLength));
+  ptr += sizeof(errorLength);
+
+  if (errorLength > 0) {
+    std::memcpy(ptr, producerError.data(), errorLength);
+  }
 
   return std::make_pair<std::shared_ptr<uint8_t>, size_t>(
       std::move(buffer), totalSize);
@@ -151,6 +166,31 @@ MetadataMsg MetadataMsg::deserializeMetadataMsg(const uint8_t* buffer) {
     throw std::runtime_error("Insufficient data for atEnd flag");
   }
   record.atEnd = (*ptr != 0);
+  ptr += sizeof(uint8_t);
+
+  // The producer-outcome trailer is absent from a message whose sender was
+  // built before it existed. Such a sender could not report a failure, so the
+  // message is read as the plain end-of-stream protocol.
+  if (ptr >= endPtr) {
+    return record;
+  }
+  record.producerFailed = (*ptr != 0);
+  ptr += sizeof(uint8_t);
+
+  WireErrorLengthType errorLength = 0;
+  if (ptr + sizeof(errorLength) > endPtr) {
+    throw std::runtime_error("Insufficient data for producerError length");
+  }
+  std::memcpy(&errorLength, ptr, sizeof(errorLength));
+  ptr += sizeof(errorLength);
+
+  if (errorLength > 0) {
+    if (ptr + errorLength > endPtr) {
+      throw std::runtime_error("Insufficient data for producerError bytes");
+    }
+    record.producerError.assign(
+        reinterpret_cast<const char*>(ptr), errorLength);
+  }
 
   return record;
 }

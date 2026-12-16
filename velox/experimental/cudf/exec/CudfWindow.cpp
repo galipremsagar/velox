@@ -166,6 +166,31 @@ void addRangeRollingRequest(
   batches.push_back(std::move(batch));
 }
 
+// Patch 98-operators: the column the rank scans order by: the sort key, or,
+// for a multi-column ORDER BY, a struct of the sort keys, which cuDF's rank
+// aggregations take in place of a column ("If rows are ordered by more than
+// one column, the orderby input column should be a struct column"). The rows
+// are already sorted by every key with its own order and null order, so the
+// scans only compare consecutive rows for equality; the struct's own order
+// and null order are not consulted on a presorted input (cudf::scan, and
+// groupby::scan with sorted::YES, rank in input order).
+cudf::column_view rankOrderByColumn(
+    const cudf::table_view& sortedInput,
+    const std::vector<cudf::size_type>& sortKeyIndices) {
+  if (sortKeyIndices.size() == 1) {
+    return sortedInput.column(sortKeyIndices[0]);
+  }
+  auto keys = sortedInput.select(sortKeyIndices);
+  return cudf::column_view{
+      cudf::data_type{cudf::type_id::STRUCT},
+      sortedInput.num_rows(),
+      nullptr,
+      nullptr,
+      0,
+      0,
+      std::vector<cudf::column_view>{keys.begin(), keys.end()}};
+}
+
 cudf::rank_method toRankMethod(const std::string& name) {
   if (name == "row_number") {
     return cudf::rank_method::FIRST;
@@ -247,6 +272,22 @@ bool containsCustomComparison(const TypePtr& type) {
   }
   for (uint32_t i = 0; i < type->size(); ++i) {
     if (containsCustomComparison(type->childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Patch 98-operators: whether 'type' is or holds an ARRAY or a MAP. cuDF's
+// rank scans refuse a list anywhere in their orderby column, the struct of
+// the sort keys of a multi-column ORDER BY among them (rankOrderByColumn()),
+// and a MAP has no cuDF type.
+bool containsArrayOrMap(const TypePtr& type) {
+  if (type->isArray() || type->isMap()) {
+    return true;
+  }
+  for (uint32_t i = 0; i < type->size(); ++i) {
+    if (containsArrayOrMap(type->childAt(i))) {
       return true;
     }
   }
@@ -414,11 +455,24 @@ bool CudfWindow::canRunOnGPU(const core::WindowNode& windowNode) {
 bool CudfWindow::canRunOnGPU(
     const core::WindowNode& windowNode,
     std::string* reason) {
+  // Patch 98-operators: a multi-column ORDER BY ranks over a struct of the
+  // sort keys (rankOrderByColumn()), which cuDF's rank scans take in place of
+  // a column but refuse when it holds a list anywhere (a ROW key with an
+  // ARRAY field included); a MAP has no cuDF type anyway. Before, every window
+  // with more than one sort key stayed on the CPU (75 telemetry queries,
+  // ROW_NUMBER() OVER (PARTITION BY .. ORDER BY a DESC, b) among them).
   if (windowNode.sortingKeys().size() > 1) {
-    if (reason) {
-      *reason = "Multi-column ORDER BY requires a cuDF upgrade (follow-on PR)";
+    for (const auto& key : windowNode.sortingKeys()) {
+      if (containsArrayOrMap(key->type())) {
+        if (reason) {
+          *reason = fmt::format(
+              "Multi-column ORDER BY key {} of type {} is not supported on cuDF",
+              key->name(),
+              key->type()->toString());
+        }
+        return false;
+      }
     }
-    return false;
   }
 
   for (const auto& key : windowNode.partitionKeys()) {
@@ -445,6 +499,14 @@ bool CudfWindow::canRunOnGPU(
     }
   }
 
+  // Patch 98-operators: a single ORDER BY key that holds an ARRAY or a MAP
+  // only sorts the rows for lag, lead and ROWS frames; the rank scans refuse
+  // it as their orderby column and the RANGE frames cannot order by it, so a
+  // window that consults it stays on the CPU instead of failing in cuDF.
+  const bool singleSortKeyHoldsArrayOrMap =
+      windowNode.sortingKeys().size() == 1 &&
+      containsArrayOrMap(windowNode.sortingKeys()[0]->type());
+
   const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
   const auto inputType = asRowType(windowNode.inputType());
   for (const auto& func : windowNode.windowFunctions()) {
@@ -455,6 +517,21 @@ bool CudfWindow::canRunOnGPU(
       if (reason) {
         *reason = fmt::format(
             "Unsupported window function: {}", func.functionCall->name());
+      }
+      return false;
+    }
+
+    if (singleSortKeyHoldsArrayOrMap &&
+        (baseName == "row_number" || baseName == "rank" ||
+         baseName == "dense_rank" ||
+         (baseName != "lag" && baseName != "lead" &&
+          func.frame.type == core::WindowNode::WindowType::kRange))) {
+      if (reason) {
+        *reason = fmt::format(
+            "ORDER BY key {} of type {} is not supported on cuDF for {}",
+            windowNode.sortingKeys()[0]->name(),
+            windowNode.sortingKeys()[0]->type()->toString(),
+            baseName);
       }
       return false;
     }
@@ -755,11 +832,12 @@ void CudfWindow::computeRankColumnsBatch(
   }
 
   const auto numRows = logicalRowCount_;
-  // Single-column ORDER BY only (multi-column rejected in canRunOnGPU).
-  auto colOrder =
-      sortKeyIndices_.empty() ? cudf::order::ASCENDING : sortOrders_[0];
-  auto nullOrd =
-      sortKeyIndices_.empty() ? cudf::null_order::BEFORE : nullOrders_[0];
+  // The order of the single sort key; for a multi-column ORDER BY the scans
+  // run over a struct of the keys (rankOrderByColumn()), whose order is not
+  // consulted on the presorted input.
+  const bool singleSortKey = sortKeyIndices_.size() == 1;
+  auto colOrder = singleSortKey ? sortOrders_[0] : cudf::order::ASCENDING;
+  auto nullOrd = singleSortKey ? nullOrders_[0] : cudf::null_order::BEFORE;
 
   if (partitionKeyIndices_.empty()) {
     for (const auto& [funcIndex, baseName] : pendingRanks) {
@@ -774,7 +852,7 @@ void CudfWindow::computeRankColumnsBatch(
             cudf::sequence(numRows, oneScalar, oneScalar, stream, mr);
         continue;
       }
-      auto valuesCol = sortedInput.column(sortKeyIndices_[0]);
+      auto valuesCol = rankOrderByColumn(sortedInput, sortKeyIndices_);
       auto method = toRankMethod(baseName);
       auto agg = cudf::make_rank_aggregation<cudf::scan_aggregation>(
           method, colOrder, cudf::null_policy::INCLUDE, nullOrd);
@@ -803,7 +881,7 @@ void CudfWindow::computeRankColumnsBatch(
 
     cudf::groupby::scan_request request;
     if (!sortKeyIndices_.empty()) {
-      request.values = sortedInput.column(sortKeyIndices_[0]);
+      request.values = rankOrderByColumn(sortedInput, sortKeyIndices_);
     } else {
       // row_number without ORDER BY: values column is unused for tie detection.
       request.values = sortedInput.column(partitionKeyIndices_[0]);
@@ -831,6 +909,41 @@ void CudfWindow::computeRankColumnsBatch(
     windowResultCols[batchedFuncIndices[i]] =
         std::move(aggResults[i].results[0]);
   }
+}
+
+std::unique_ptr<cudf::column> CudfWindow::denseRankOfSortKeys(
+    const cudf::table_view& sortedInput,
+    cudf::groupby::groupby* rankGrouper,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) const {
+  auto orderBy = rankOrderByColumn(sortedInput, sortKeyIndices_);
+  if (partitionKeyIndices_.empty()) {
+    auto agg = cudf::make_rank_aggregation<cudf::scan_aggregation>(
+        cudf::rank_method::DENSE,
+        cudf::order::ASCENDING,
+        cudf::null_policy::INCLUDE,
+        cudf::null_order::BEFORE);
+    return cudf::scan(
+        orderBy,
+        *agg,
+        cudf::scan_type::INCLUSIVE,
+        cudf::null_policy::INCLUDE,
+        stream,
+        mr);
+  }
+  VELOX_CHECK_NOT_NULL(rankGrouper);
+  std::vector<cudf::groupby::scan_request> requests(1);
+  requests[0].values = orderBy;
+  requests[0].aggregations.push_back(
+      cudf::make_rank_aggregation<cudf::groupby_scan_aggregation>(
+          cudf::rank_method::DENSE,
+          cudf::order::ASCENDING,
+          cudf::null_policy::INCLUDE,
+          cudf::null_order::BEFORE));
+  auto result = rankGrouper->scan(requests, stream, mr);
+  VELOX_CHECK_EQ(result.second.size(), 1);
+  VELOX_CHECK_EQ(result.second[0].results.size(), 1);
+  return std::move(result.second[0].results[0]);
 }
 
 std::unique_ptr<cudf::column> CudfWindow::computeLeadLagColumn(
@@ -1052,6 +1165,16 @@ RowVectorPtr CudfWindow::doGetOutput() {
         needsRankGrouper = true;
         break;
       }
+      // Patch 98-operators: the RANGE frames of a multi-column ORDER BY order
+      // by the dense rank of the keys (denseRankOfSortKeys()), a grouped scan;
+      // lag, lead and ROWS frames need no grouper.
+      if (sortKeyIndices_.size() > 1 && baseName != "lag" &&
+          baseName != "lead" &&
+          toBatchRangeWindowTypes(func, isFullPartitionFrame(func, true))
+              .has_value()) {
+        needsRankGrouper = true;
+        break;
+      }
     }
     if (needsRankGrouper) {
       rankGrouper = std::make_unique<cudf::groupby::groupby>(
@@ -1186,6 +1309,14 @@ RowVectorPtr CudfWindow::doGetOutput() {
       auto oneScalar = cudf::numeric_scalar<int64_t>(1, true, stream_, mr);
       orderbyColHolder =
           cudf::sequence(logicalRowCount_, oneScalar, oneScalar, stream_, mr);
+      orderbyCol = asView(orderbyColHolder);
+    } else if (sortKeyIndices_.size() > 1) {
+      // Patch 98-operators: the peers of a row under a multi-column ORDER BY
+      // are the rows equal on every key, which one key's values cannot tell
+      // apart; their dense rank rises with the sorted order and ties exactly
+      // on them, so it serves as the orderby column (no nulls).
+      orderbyColHolder =
+          denseRankOfSortKeys(sortedView, rankGrouper.get(), stream_, mr);
       orderbyCol = asView(orderbyColHolder);
     } else {
       orderbyCol = sortedView.column(sortKeyIndices_[0]);

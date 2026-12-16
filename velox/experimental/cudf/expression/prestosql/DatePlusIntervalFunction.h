@@ -17,18 +17,22 @@
 
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
+#include <cudf/binaryop.hpp>
 #include <cudf/scalar/scalar.hpp>
 
 namespace facebook::velox::cudf_velox::prestosql {
 
-/// plus(DATE, INTERVAL DAY TO SECOND) -> DATE.
-/// Converts the interval from milliseconds to days and adds to the date.
-/// Handles both constant and column interval inputs.
+/// plus(DATE, INTERVAL DAY TO SECOND) -> DATE and, with 'subtract' (Patch
+/// 98-datetime), minus(DATE, INTERVAL DAY TO SECOND) -> DATE.
+/// Converts the interval from milliseconds to days and adds it to, or
+/// subtracts it from, the date. Handles both constant and column interval
+/// inputs.
 class DatePlusIntervalFunction : public CudfFunction {
  public:
   DatePlusIntervalFunction(
       const core::TypedExprPtr& expr,
-      memory::MemoryPool* pool);
+      memory::MemoryPool* pool,
+      bool subtract);
 
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
@@ -36,6 +40,10 @@ class DatePlusIntervalFunction : public CudfFunction {
       rmm::device_async_resource_ref mr) const override;
 
  private:
+  /// ADD for plus, SUB for minus.
+  const cudf::binary_operator op_;
+  /// The CPU's error for an interval that is not a whole number of days.
+  const char* const partialDayMessage_;
   /// Pre-computed duration scalar for constant interval inputs.
   std::unique_ptr<cudf::scalar> durationDaysLiteral_;
   /// Pre-computed kMillisInDay scalar; populated only when the interval is a

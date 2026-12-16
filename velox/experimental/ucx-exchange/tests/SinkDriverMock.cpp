@@ -82,29 +82,41 @@ void SinkDriverMock::run() {
 }
 
 void SinkDriverMock::receiveAllData(UcxExchange* hybridExchange) {
-  while (true) {
-    ContinueFuture future;
-    auto blocked = hybridExchange->isBlocked(&future);
-    if (blocked != BlockingReason::kNotBlocked) {
-      future.wait();
-    } else {
-      // not blocked.
-      RowVectorPtr res = hybridExchange->getOutput();
-      if (res) {
-        facebook::velox::cudf_velox::CudfVectorPtr cudfRes =
-            std::dynamic_pointer_cast<facebook::velox::cudf_velox::CudfVector>(
-                res);
-        numBytes_.fetch_add(cudfRes->estimateFlatSize());
-        numRows_ += cudfRes->getTableView().num_rows();
-        numChunksReceived_.fetch_add(1);
-        // If we have Reference data check the received data is the same
-        if (referenceData_)
-          updateDataValidity(cudfRes->getTableView());
+  // A Driver would hand an exception from the operator to Task::setError();
+  // here it is recorded for the test, which the thread would otherwise take
+  // down with it. The error of a failed upstream task surfaces this way.
+  try {
+    while (true) {
+      ContinueFuture future;
+      auto blocked = hybridExchange->isBlocked(&future);
+      if (blocked != BlockingReason::kNotBlocked) {
+        future.wait();
+      } else {
+        // not blocked.
+        RowVectorPtr res = hybridExchange->getOutput();
+        if (res) {
+          facebook::velox::cudf_velox::CudfVectorPtr cudfRes =
+              std::dynamic_pointer_cast<
+                  facebook::velox::cudf_velox::CudfVector>(res);
+          numBytes_.fetch_add(cudfRes->estimateFlatSize());
+          numRows_ += cudfRes->getTableView().num_rows();
+          numChunksReceived_.fetch_add(1);
+          // If we have Reference data check the received data is the same
+          if (referenceData_)
+            updateDataValidity(cudfRes->getTableView());
+        }
+      }
+      if (hybridExchange->isFinished()) {
+        break;
       }
     }
-    if (hybridExchange->isFinished()) {
-      break;
-    }
+  } catch (const std::exception& e) {
+    VLOG(1) << "SinkDriverMock: exchange operator failed: " << e.what();
+    errorMessage_.withWLock([&](auto& message) {
+      if (message.empty()) {
+        message = e.what();
+      }
+    });
   }
   hybridExchange->close();
 }

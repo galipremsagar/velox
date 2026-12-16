@@ -165,6 +165,11 @@ option(
 option(VELOX_ENABLE_BENCHMARKS "Enable Velox top level benchmarks." OFF)
 option(VELOX_ENABLE_BENCHMARKS_BASIC "Enable Velox basic benchmarks." OFF)
 option(VELOX_ENABLE_S3 "Build S3 Connector" OFF)
+option(
+  VELOX_ENABLE_S3_DIRECT_RECEIVE
+  "Build experimental caller-owned S3 receive buffers; strict RX kTLS is optional"
+  OFF
+)
 option(VELOX_ENABLE_GCS "Build GCS Connector" OFF)
 option(VELOX_ENABLE_ABFS "Build Abfs Connector" OFF)
 option(VELOX_ENABLE_HDFS "Build Hdfs Connector" OFF)
@@ -233,6 +238,10 @@ else()
   endif()
 endif()
 
+if(VELOX_ENABLE_S3_DIRECT_RECEIVE AND NOT VELOX_ENABLE_S3)
+  message(FATAL_ERROR "VELOX_ENABLE_S3_DIRECT_RECEIVE requires VELOX_ENABLE_S3")
+endif()
+
 if(${VELOX_ENABLE_BENCHMARKS})
   set(VELOX_ENABLE_BENCHMARKS_BASIC ON)
 endif()
@@ -256,6 +265,16 @@ if(VELOX_ENABLE_CUDF)
   elseif(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13.3)
     message(FATAL_ERROR "cuDF requires GCC >= 13.3. Found GCC ${CMAKE_CXX_COMPILER_VERSION}.")
   endif()
+endif()
+
+if(VELOX_ENABLE_S3_DIRECT_RECEIVE)
+  # The patched AWS SDK and KvikIO must share one exact curl ABI. Resolve the
+  # package installed by install_s3_direct_receive_deps before either consumer
+  # is configured, rather than allowing cuDF to create a second curl target.
+  message(STATUS "Using the S3 direct-receive curl package")
+  set(CURL_SOURCE SYSTEM)
+  velox_resolve_dependency(CURL CONFIG)
+elseif(VELOX_ENABLE_CUDF)
   message(STATUS "Building curl from source to satisfy cuDF curl version requirement")
   set(CURL_SOURCE BUNDLED)
   velox_resolve_dependency(CURL)
@@ -264,7 +283,7 @@ endif()
 if(VELOX_BUILD_TESTING OR VELOX_BUILD_TEST_UTILS)
   # cuDF bundles curl since it needs a specific version.
   # Use bundled or system curl otherwise.
-  if(NOT VELOX_ENABLE_CUDF)
+  if(NOT VELOX_ENABLE_CUDF AND NOT VELOX_ENABLE_S3_DIRECT_RECEIVE)
     velox_set_source(CURL)
     velox_resolve_dependency(CURL)
   endif()
@@ -407,8 +426,122 @@ if(VELOX_ENABLE_S3)
   if(AWSSDK_ROOT_DIR)
     list(APPEND CMAKE_PREFIX_PATH ${AWSSDK_ROOT_DIR})
   endif()
+  if(VELOX_ENABLE_S3_DIRECT_RECEIVE)
+    # Direct receive extends libcurl's public API. Require the patched curl
+    # CMake package so module-mode discovery cannot combine custom headers or
+    # a custom library path with the system libcurl pkg-config dependencies.
+    if(NOT TARGET CURL::libcurl)
+      message(FATAL_ERROR "The S3 direct-receive curl package must export CURL::libcurl")
+    endif()
+  endif()
   find_package(AWSSDK 1.11.806 REQUIRED COMPONENTS s3;identity-management)
   add_definitions(-DVELOX_ENABLE_S3)
+endif()
+
+if(VELOX_ENABLE_S3_DIRECT_RECEIVE)
+  if(NOT TARGET aws-cpp-sdk-core)
+    message(FATAL_ERROR "The patched AWS SDK must export aws-cpp-sdk-core")
+  endif()
+
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+
+  # These probes compile and link but do not execute. The versioned function
+  # names force the selected libraries, rather than only their headers, to
+  # provide the experimental ABI.
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES aws-cpp-sdk-core CURL::libcurl)
+  unset(VELOX_S3_DIRECT_RECEIVE_DEPENDENCIES_SUPPORTED CACHE)
+  check_cxx_source_compiles(
+    "
+      #include <aws/core/SDKConfig.h>
+      #include <aws/core/http/DirectResponseReceiveStream.h>
+      #include <aws/core/http/curl/AdaptiveTcpMssPolicy.h>
+      #include <curl/curl.h>
+      #ifndef AWS_CURL_HAS_ADAPTIVE_TCP_MSS
+      #error AWS SDK lacks adaptive TCP MSS support
+      #endif
+      #ifndef CURL_HAS_RECV_BUFFER_CALLBACKS
+      #error curl lacks caller-owned receive buffers
+      #endif
+      extern \"C\" unsigned int
+      curl_recv_buffer_build_version_v1(void);
+      int main() {
+        CURL* easy = curl_easy_init();
+        if (!easy) {
+          return 1;
+        }
+        const CURLcode result = curl_easy_setopt(
+            easy,
+            CURLOPT_RECVBUFFERFUNCTION,
+            static_cast<curl_recv_buffer_acquire_callback>(nullptr));
+        curl_easy_cleanup(easy);
+        return result == CURLE_OK &&
+                curl_recv_buffer_build_version_v1() == 1 &&
+                Aws::Http::GetDirectResponseReceiveApiVersionV2() == 2 &&
+                Aws::Http::GetAdaptiveTcpMssApiVersionV1() == 1
+            ? 0
+            : 1;
+      }
+    "
+    VELOX_S3_DIRECT_RECEIVE_DEPENDENCIES_SUPPORTED
+  )
+  cmake_pop_check_state()
+  if(NOT VELOX_S3_DIRECT_RECEIVE_DEPENDENCIES_SUPPORTED)
+    message(
+      FATAL_ERROR
+      "S3 direct receive requires the patched AWS SDK direct-receive and "
+      "adaptive TCP MSS ABIs plus the curl caller-owned receive-buffer API"
+    )
+  endif()
+
+  # Caller-buffer support is mandatory. Probe strict RX kTLS separately so
+  # CPU host-buffer placement can be built without kernel TLS support.
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES aws-cpp-sdk-core CURL::libcurl)
+  unset(VELOX_S3_DIRECT_RECEIVE_KTLS_SUPPORTED CACHE)
+  check_cxx_source_compiles(
+    "
+      #include <aws/core/http/DirectResponseReceiveStream.h>
+      #include <curl/curl.h>
+      #ifndef CURL_HAS_KTLS_DIRECT_RX
+      #error curl lacks strict direct RX kTLS
+      #endif
+      extern \"C\" unsigned int
+      curl_ktls_direct_rx_build_version_v1(void);
+      int main() {
+        CURL* easy = curl_easy_init();
+        if (!easy) {
+          return 1;
+        }
+        const CURLcode result =
+            curl_easy_setopt(easy, CURLOPT_SSL_KTLS_DIRECT_RX, 1L);
+        curl_easy_cleanup(easy);
+        return result == CURLE_OK &&
+                curl_ktls_direct_rx_build_version_v1() == 1 &&
+                Aws::Http::
+                    GetDirectResponseReceiveStrictKernelTlsApiVersionV1() == 1
+            ? 0
+            : 1;
+      }
+    "
+    VELOX_S3_DIRECT_RECEIVE_KTLS_SUPPORTED
+  )
+  cmake_pop_check_state()
+  message(
+    STATUS
+    "S3 direct receive optional strict RX kTLS build/API support: "
+    "${VELOX_S3_DIRECT_RECEIVE_KTLS_SUPPORTED}"
+  )
+  if(VELOX_ENABLE_CUDF AND NOT VELOX_S3_DIRECT_RECEIVE_KTLS_SUPPORTED)
+    message(
+      FATAL_ERROR
+      "S3 direct receive with cuDF requires a curl build with strict RX kTLS "
+      "API support. Disable VELOX_ENABLE_S3_DIRECT_RECEIVE or use the "
+      "strict-capable patched curl. CPU-only direct-receive builds require "
+      "only the caller-buffer API."
+    )
+  endif()
 endif()
 
 if(VELOX_ENABLE_CXL AND NOT (UNIX AND NOT APPLE))
@@ -611,7 +744,7 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
     set(VELOX_ENABLE_ARROW ON)
     velox_set_source(cudf)
     velox_resolve_dependency(cudf)
-    if(TARGET aws-cpp-sdk-core)
+    if(TARGET aws-cpp-sdk-core AND NOT VELOX_ENABLE_S3_DIRECT_RECEIVE)
       # Fix for AWS SDK CPP using hardcoded system curl instead of soft link to curl
       get_target_property(override_curl_lib aws-cpp-sdk-core INTERFACE_LINK_LIBRARIES)
       list(REMOVE_ITEM override_curl_lib "/usr/lib64/libcurl.so")

@@ -75,6 +75,9 @@ class CudfOrderBy : public CudfOperatorBase {
   std::vector<cudf::size_type> sortKeys_;
   std::vector<cudf::order> columnOrder_;
   std::vector<cudf::null_order> nullOrder_;
+  // True for the MergeExchange variant: every input is a sorted slice of one
+  // upstream stream, so the output is a k-way merge, not a sort.
+  bool mergeInputs_{false};
   bool finished_{false};
 
   // See planNodeBoundary().

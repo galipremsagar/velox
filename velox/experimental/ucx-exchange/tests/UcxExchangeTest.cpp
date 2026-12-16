@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include <cudf/column/column_factories.hpp>
 #include <cudf/contiguous_split.hpp>
@@ -25,19 +26,26 @@
 #include <folly/Executor.h>
 #include <folly/ScopeGuard.h>
 #include <folly/synchronization/EventCount.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
 #include <chrono>
+#include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
 #include <sstream>
+#include <string>
+#include <thread>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
+#include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/tests/SinkDriverMock.h"
@@ -139,9 +147,158 @@ class UcxExchangeTest : public UcxExchangeTestBase,
   }
 };
 
+namespace {
+
+// The error a producer task is failed with in the cases below. Stands for the
+// error a GPU TableScan raised at split-add time on the cluster.
+constexpr auto kProducerError =
+    "GPU TableScan failed: no cuDF evaluator for regexp_like";
+
+// One packed page of 'numRows' rows of UcxTestData::kTestRowType, synchronized
+// so that it can go to the queue manager right away.
+std::unique_ptr<cudf::packed_columns> makePackedPage(vector_size_t numRows) {
+  auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto table = makeTable(numRows, UcxTestData::kTestRowType, stream);
+  auto packed =
+      std::make_unique<cudf::packed_columns>(cudf::pack(table->view(), stream));
+  stream.sync();
+  return packed;
+}
+
+// Polls 'condition' every 10 ms until it holds or 'timeout' passes.
+bool waitFor(
+    const std::function<bool()>& condition,
+    std::chrono::seconds timeout = std::chrono::seconds(10)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!condition()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return true;
+}
+
+} // namespace
+
 // Fixture for focused behavioral tests that should run once per process rather
 // than once for every ExchangeTestParams value.
-class UcxExchangeFocusedTest : public UcxExchangeTestBase {};
+class UcxExchangeFocusedTest : public UcxExchangeTestBase {
+ protected:
+  // What one consumer saw of its producer: its error message, empty when it
+  // finished normally, and the number of pages it received.
+  struct ConsumerOutcome {
+    std::string error;
+    uint64_t pagesReceived{0};
+  };
+
+  // A consumer of partition 0 of one producer: a sink task whose UcxExchange
+  // operator a SinkDriverMock drives on its own thread.
+  struct Consumer {
+    std::shared_ptr<exec::Task> task;
+    std::shared_ptr<SinkDriverMock> driver;
+  };
+
+  // Number of pages runProducerEnd() sends before ending the producer.
+  static constexpr uint64_t kProducerEndPages = 3;
+
+  // Starts a consumer of partition 0 of 'producerTaskId'.
+  Consumer startConsumer(
+      const std::string& producerTaskId,
+      const std::string& sinkTaskId);
+
+  // Waits for 'consumer' to stop and reports what it saw. Fails the test when
+  // it does not stop within 15 s.
+  static ConsumerOutcome finishConsumer(const Consumer& consumer);
+
+  // Sends kProducerEndPages pages from a producer task to one consumer, waits
+  // until the consumer has them, ends the producer with 'endProducer', which
+  // must leave the task in a terminal state as Task::terminate() does, and
+  // removes it from the queue manager as Task::maybeRemoveFromOutputBuffer-
+  // Manager() does for a task with a partitioned output. Then waits for the
+  // consumer to stop. With 'intraNode' the pair exchanges through the
+  // process-local registry instead of UCXX; either way the handshake counters
+  // assert that the intended path was taken.
+  ConsumerOutcome runProducerEnd(
+      bool intraNode,
+      const std::function<void(const std::shared_ptr<exec::Task>&)>&
+          endProducer);
+};
+
+UcxExchangeFocusedTest::Consumer UcxExchangeFocusedTest::startConsumer(
+    const std::string& producerTaskId,
+    const std::string& sinkTaskId) {
+  core::PlanNodeId exchangeNodeId;
+  auto sinkTask = createExchangeTask(
+      sinkTaskId, UcxTestData::kTestRowType, /*partitionId=*/0, exchangeNodeId);
+  auto sinkDriver =
+      std::make_shared<SinkDriverMock>(sinkTask, /*numDrivers=*/1);
+  std::vector<exec::Split> splits;
+  splits.emplace_back(remoteSplit(producerTaskId, /*partitionId=*/0));
+  sinkDriver->addSplits(splits);
+  sinkDriver->run();
+  return {std::move(sinkTask), std::move(sinkDriver)};
+}
+
+UcxExchangeFocusedTest::ConsumerOutcome UcxExchangeFocusedTest::finishConsumer(
+    const Consumer& consumer) {
+  auto joined =
+      std::async(std::launch::async, [&]() { consumer.driver->joinThreads(); });
+  if (joined.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+    ADD_FAILURE() << "the consumer did not stop within 15s";
+    consumer.task->requestAbort();
+    joined.wait();
+  }
+  return {
+      consumer.driver->errorMessage(), consumer.driver->numChunksReceived()};
+}
+
+UcxExchangeFocusedTest::ConsumerOutcome UcxExchangeFocusedTest::runProducerEnd(
+    bool intraNode,
+    const std::function<void(const std::shared_ptr<exec::Task>&)>&
+        endProducer) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool origIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = intraNode;
+  const auto intraNodeHandshakesBefore = Acceptor::numIntraNodeHandshakes();
+  const auto remoteHandshakesBefore = Acceptor::numRemoteHandshakes();
+
+  const std::string taskPrefix = getUniqueTaskPrefix();
+  const std::string srcTaskId = taskPrefix + "endedProducer";
+  constexpr vector_size_t kRowsPerPage = 1000;
+
+  auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      srcTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  auto consumer = startConsumer(srcTaskId, taskPrefix + "endedProducerSink");
+
+  // The pages are enqueued from this thread, not by a mock producer, so that
+  // ending the producer below cannot race an enqueue or noMoreData().
+  for (uint64_t i = 0; i < kProducerEndPages; ++i) {
+    queueManager()->enqueue(
+        srcTaskId, 0, makePackedPage(kRowsPerPage), kRowsPerPage);
+  }
+  EXPECT_TRUE(waitFor([&] {
+    return consumer.driver->numChunksReceived() >= kProducerEndPages;
+  })) << "the consumer did not get the pages sent before the producer ended";
+  if (intraNode) {
+    EXPECT_EQ(
+        Acceptor::numIntraNodeHandshakes(), intraNodeHandshakesBefore + 1);
+  } else {
+    EXPECT_EQ(Acceptor::numRemoteHandshakes(), remoteHandshakesBefore + 1);
+  }
+
+  endProducer(srcTask);
+  EXPECT_FALSE(srcTask->isRunning());
+  queueManager()->removeTask(srcTaskId);
+
+  const auto outcome = finishConsumer(consumer);
+  config.intraNodeExchange = origIntraNode;
+  return outcome;
+}
 
 INSTANTIATE_TEST_SUITE_P(
     UcxExchangeTest,
@@ -908,6 +1065,155 @@ TEST_F(UcxExchangeFocusedTest, sharedClientSurvivesOneExchangeClose) {
   queueManager()->removeTask(srcTaskId);
 }
 
+// Patch 122: the pages a driver finds already received come out as one batch
+// of up to cudf.exchange_output_batch_rows rows and
+// cudf.exchange_output_batch_bytes bytes; with the row target at 0 every page
+// comes out as it arrived, and a byte cap below two pages keeps every page a
+// batch of its own.
+TEST_F(UcxExchangeFocusedTest, pagesAlreadyReceivedComeOutAsOneBatch) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto savedRows = config.exchangeOutputBatchRows;
+  const auto savedBytes = config.exchangeOutputBatchBytes;
+  SCOPE_EXIT {
+    config.exchangeOutputBatchRows = savedRows;
+    config.exchangeOutputBatchBytes = savedBytes;
+  };
+  const int numPartitions = 1;
+  const int partitionId = 0;
+  const int numSourceDrivers = 1;
+  const int numSinkDrivers = 1;
+  const int numChunks = 20;
+  const int numRowsPerChunk = 500;
+  struct Scenario {
+    int64_t targetRows;
+    int64_t targetBytes;
+    int expectedBatches;
+  };
+  for (const auto& scenario : std::vector<Scenario>{
+           {100'000, 256LL << 20, 1},
+           {0, 256LL << 20, numChunks},
+           {100'000, 1, numChunks}}) {
+    const auto targetRows = scenario.targetRows;
+    config.exchangeOutputBatchRows = targetRows;
+    config.exchangeOutputBatchBytes = scenario.targetBytes;
+    SCOPED_TRACE(fmt::format(
+        "rows {} bytes {}", scenario.targetRows, scenario.targetBytes));
+    const std::string taskPrefix = getUniqueTaskPrefix();
+    const std::string srcTaskId = taskPrefix + "coalesceSrc";
+    const std::string sinkTaskId = taskPrefix + "coalesceSink";
+
+    auto rowType = UcxTestData::kTestRowType;
+    auto srcTask = createSourceTask(srcTaskId, pool_, rowType);
+    queueManager()->initializeTask(
+        srcTask,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        numPartitions,
+        numSourceDrivers);
+    auto sourceMock = std::make_shared<UcxPartitionedOutputMock>(
+        srcTaskId,
+        numSourceDrivers,
+        numPartitions,
+        numChunks,
+        numRowsPerChunk);
+    sourceMock->run();
+    sourceMock->joinThreads();
+
+    core::PlanNodeId exchangeNodeId;
+    auto sinkTask =
+        createExchangeTask(sinkTaskId, rowType, partitionId, exchangeNodeId);
+    auto exchangeClient = std::make_shared<UcxExchangeClient>(
+        sinkTask->taskId(), sinkTask->destination(), numSinkDrivers);
+    auto split = remoteSplit(srcTaskId, partitionId);
+    auto remoteConnectorSplit =
+        std::dynamic_pointer_cast<exec::RemoteConnectorSplit>(
+            split.connectorSplit);
+    ASSERT_NE(remoteConnectorSplit, nullptr);
+    exchangeClient->addRemoteTaskId(remoteConnectorSplit->taskId);
+    exchangeClient->noMoreRemoteTasks();
+
+    // Every page is in the queue before the operator takes the first.
+    for (int i = 0; i < 2'000 && exchangeClient->queue()->size() < numChunks;
+         ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(exchangeClient->queue()->size(), numChunks)
+        << "the pages did not all arrive";
+
+    auto planNode = sinkTask->planFragment().planNode;
+    auto driverCtx = std::make_shared<DriverCtx>(
+        sinkTask, 0, /*pipelineId=*/0, kUngroupedGroupId, /*partition=*/0);
+    UcxExchange exchange(0, driverCtx.get(), planNode, exchangeClient);
+
+    uint64_t rowsReceived = 0;
+    int batches = 0;
+    while (true) {
+      ContinueFuture future;
+      auto blocked = exchange.isBlocked(&future);
+      if (blocked != BlockingReason::kNotBlocked) {
+        future.wait();
+        continue;
+      }
+      RowVectorPtr result = exchange.getOutput();
+      if (result) {
+        auto cudfResult =
+            std::dynamic_pointer_cast<cudf_velox::CudfVector>(result);
+        ASSERT_NE(cudfResult, nullptr);
+        EXPECT_EQ(
+            cudfResult->getTableView().num_columns(), rowType->size());
+        EXPECT_EQ(cudfResult->getTableView().num_rows(), cudfResult->size());
+        rowsReceived += cudfResult->size();
+        ++batches;
+      }
+      if (exchange.isFinished()) {
+        break;
+      }
+    }
+    exchange.close();
+
+    EXPECT_EQ(
+        rowsReceived, static_cast<uint64_t>(numChunks) * numRowsPerChunk);
+    EXPECT_EQ(batches, scenario.expectedBatches);
+    queueManager()->removeTask(srcTaskId);
+  }
+}
+
+// Patch 122: dequeueIfQueuedLocked() takes a queued table without registering
+// a wait, says when the stream has ended, and throws the queue's error.
+TEST(UcxExchangeQueueTest, dequeueIfQueuedReportsEmptyEndAndError) {
+  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
+  std::vector<ContinuePromise> promises;
+  {
+    std::lock_guard<std::mutex> l(queue.mutex());
+    queue.addSourceLocked();
+    bool atEnd{true};
+    EXPECT_EQ(queue.dequeueIfQueuedLocked(&atEnd), nullptr);
+    EXPECT_FALSE(atEnd);
+
+    queue.enqueueLocked(std::make_unique<PackedTableWithStream>(), promises);
+    EXPECT_NE(queue.dequeueIfQueuedLocked(&atEnd), nullptr);
+    EXPECT_FALSE(atEnd);
+    EXPECT_EQ(queue.size(), 0);
+    EXPECT_TRUE(promises.empty()) << "no consumer was waiting";
+  }
+  queue.noMoreSources();
+  {
+    std::lock_guard<std::mutex> l(queue.mutex());
+    // The one source ends: the queue is empty and complete.
+    queue.enqueueLocked(nullptr, promises);
+    bool atEnd{false};
+    EXPECT_EQ(queue.dequeueIfQueuedLocked(&atEnd), nullptr);
+    EXPECT_TRUE(atEnd);
+  }
+
+  UcxExchangeQueue failed{/*numberOfConsumers=*/1};
+  failed.setError("Producer failed");
+  {
+    std::lock_guard<std::mutex> l(failed.mutex());
+    bool atEnd{false};
+    VELOX_ASSERT_THROW(failed.dequeueIfQueuedLocked(&atEnd), "Producer failed");
+  }
+}
+
 // Test that verifies intra-node exchange does not livelock when a producing
 // task is removed while the consumer is polling IntraNodeTransferRegistry.
 // Before the fix: test times out (livelock). After the fix: test passes.
@@ -969,6 +1275,123 @@ TEST_F(UcxExchangeFocusedTest, intraNodeTaskRemovalLivelock) {
            << "IntraNodeTransferRegistry for cancelled task";
   }
   // If we get here, the source correctly detected the cancelled task.
+}
+
+// A same-process consumer can connect before the producer task has initialized
+// its output queue. The handshake must wait for the real output kind instead of
+// permanently falling back to remote UCX based on the placeholder queue.
+TEST_F(UcxExchangeFocusedTest, partitionedPlaceholderUsesIntraNodePath) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool origIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = true;
+
+  const std::string taskPrefix = getUniqueTaskPrefix();
+  const std::string pollingSrcTaskId = taskPrefix + "pollingSrc";
+  const std::string pollingSinkTaskId = taskPrefix + "pollingSink";
+  const std::string srcTaskId = taskPrefix + "partitionedPlaceholderSrc";
+  const std::string sinkTaskId = taskPrefix + "partitionedPlaceholderSink";
+  constexpr int numChunks = 2;
+  constexpr int numRowsPerChunk = 1000;
+
+  const auto intraNodeHandshakesBefore = Acceptor::numIntraNodeHandshakes();
+  const auto remoteHandshakesBefore = Acceptor::numRemoteHandshakes();
+  auto waitForIntraNodeHandshakes = [](uint64_t target) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (Acceptor::numIntraNodeHandshakes() < target &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return Acceptor::numIntraNodeHandshakes() >= target;
+  };
+
+  // Establish one intra-node source with no data. It continuously re-enqueues
+  // itself while polling the transfer registry, keeping the communicator work
+  // queue non-empty. A later deferred handshake must still make progress.
+  auto pollingSrcTask =
+      createSourceTask(pollingSrcTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      pollingSrcTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+
+  core::PlanNodeId pollingExchangeNodeId;
+  auto pollingSinkTask = createExchangeTask(
+      pollingSinkTaskId,
+      UcxTestData::kTestRowType,
+      /*partitionId=*/0,
+      pollingExchangeNodeId);
+  auto pollingSinkDriver =
+      std::make_shared<SinkDriverMock>(pollingSinkTask, /*numDrivers=*/1);
+  std::vector<exec::Split> pollingSplits;
+  pollingSplits.emplace_back(remoteSplit(pollingSrcTaskId, /*partitionId=*/0));
+  pollingSinkDriver->addSplits(pollingSplits);
+  pollingSinkDriver->run();
+  EXPECT_TRUE(waitForIntraNodeHandshakes(intraNodeHandshakesBefore + 1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  core::PlanNodeId exchangeNodeId;
+  auto sinkTask = createExchangeTask(
+      sinkTaskId, UcxTestData::kTestRowType, /*partitionId=*/0, exchangeNodeId);
+  auto sinkDriver =
+      std::make_shared<SinkDriverMock>(sinkTask, /*numDrivers=*/1);
+  std::vector<exec::Split> splits;
+  splits.emplace_back(remoteSplit(srcTaskId, /*partitionId=*/0));
+  sinkDriver->addSplits(splits);
+
+  // Start the consumer first and give its handshake time to reach the server.
+  // At this point the producer is represented only by a placeholder queue.
+  sinkDriver->run();
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  EXPECT_FALSE(queueManager()->canUseIntraNode(srcTaskId));
+
+  // Publishing partitioned task metadata must resolve the waiting handshake to
+  // the process-local path.
+  auto srcTask = createSourceTask(srcTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      srcTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+
+  // This specifically catches starvation in Communicator::run(): the polling
+  // source above keeps workQueue_ non-empty while this handshake is submitted
+  // through deferredActions_.
+  EXPECT_TRUE(waitForIntraNodeHandshakes(intraNodeHandshakesBefore + 2));
+
+  auto sourceMock = std::make_shared<UcxPartitionedOutputMock>(
+      srcTaskId,
+      /*numDrivers=*/1,
+      /*numPartitions=*/1,
+      numChunks,
+      numRowsPerChunk);
+  auto pollingSourceMock = std::make_shared<UcxPartitionedOutputMock>(
+      pollingSrcTaskId,
+      /*numDrivers=*/1,
+      /*numPartitions=*/1,
+      numChunks,
+      numRowsPerChunk);
+  sourceMock->run();
+  pollingSourceMock->run();
+
+  sourceMock->joinThreads();
+  pollingSourceMock->joinThreads();
+  sinkDriver->joinThreads();
+  pollingSinkDriver->joinThreads();
+
+  EXPECT_EQ(
+      sinkDriver->numRows(),
+      static_cast<uint64_t>(numChunks * numRowsPerChunk));
+  EXPECT_EQ(
+      pollingSinkDriver->numRows(),
+      static_cast<uint64_t>(numChunks * numRowsPerChunk));
+  EXPECT_EQ(Acceptor::numIntraNodeHandshakes(), intraNodeHandshakesBefore + 2);
+  EXPECT_EQ(Acceptor::numRemoteHandshakes(), remoteHandshakesBefore);
+
+  queueManager()->removeTask(srcTaskId);
+  queueManager()->removeTask(pollingSrcTaskId);
+  config.intraNodeExchange = origIntraNode;
 }
 
 // Regression test for broadcast + intra-node SIGSEGV.
@@ -1500,6 +1923,236 @@ TEST_F(UcxExchangeFocusedTest, sourceTaskAbortDoesNotCrashOrHang) {
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
   VLOG(0) << "sourceTaskAbortDoesNotCrashOrHang: completed without crash";
+}
+
+// A producer that fails after sending some pages must fail its consumer. Before
+// this check the failed task's queue handed out the end-of-stream marker, the
+// consumer finished on the pages it had, and the coordinator reported the query
+// FINISHED: on the 8-GPU cluster, SELECT count(*) FROM t WHERE regexp_like(...)
+// whose GPU TableScan threw at split-add time returned 0 rows as FINISHED. The
+// producer's own error travels with the failure, over UCXX and over the
+// process-local registry alike.
+TEST_F(UcxExchangeFocusedTest, failedProducerFailsConsumer) {
+  for (bool intraNode : {false, true}) {
+    std::string producerTaskId;
+    const auto outcome =
+        runProducerEnd(intraNode, [&](const std::shared_ptr<exec::Task>& task) {
+          producerTaskId = task->taskId();
+          task->setError(kProducerError);
+        });
+    EXPECT_THAT(
+        outcome.error,
+        testing::HasSubstr("Upstream task " + producerTaskId + " failed"))
+        << "intraNode=" << intraNode;
+    EXPECT_THAT(outcome.error, testing::HasSubstr(kProducerError))
+        << "intraNode=" << intraNode;
+    EXPECT_EQ(outcome.pagesReceived, kProducerEndPages)
+        << "intraNode=" << intraNode;
+    // The failure stays on record for consumers that fetch later.
+    EXPECT_TRUE(queueManager()->producerFailure(producerTaskId).has_value())
+        << "intraNode=" << intraNode;
+  }
+}
+
+// The coordinator aborts the producers of a query whose outcome is already
+// fixed: it failed elsewhere, it finished early (a LIMIT satisfied) or the user
+// cancelled it; in presto_cpp every coordinator DELETE is an abort
+// (TaskManager::deleteTask). Their consumers are torn down by the same
+// decision, so they keep getting the end of the stream and stop as before: a
+// consumer must not fail on its own account here, or a LIMIT query would end
+// FAILED.
+TEST_F(UcxExchangeFocusedTest, abortedProducerEndsStream) {
+  for (bool intraNode : {false, true}) {
+    const auto outcome =
+        runProducerEnd(intraNode, [](const std::shared_ptr<exec::Task>& task) {
+          task->requestAbort().wait();
+        });
+    EXPECT_EQ(outcome.error, "") << "intraNode=" << intraNode;
+    EXPECT_EQ(outcome.pagesReceived, kProducerEndPages)
+        << "intraNode=" << intraNode;
+  }
+}
+
+// A cancelled producer did not finish either, and nothing says its consumers
+// are being torn down: on a presto_cpp worker a task is cancelled only by the
+// worker's own abandoned-task cleanup, when its coordinator stopped polling
+// it, while the consumers on other workers may still be live. The consumer
+// fails, as for a failed producer, instead of finishing on the pages it has.
+TEST_F(UcxExchangeFocusedTest, cancelledProducerFailsConsumer) {
+  for (bool intraNode : {false, true}) {
+    std::string producerTaskId;
+    const auto outcome =
+        runProducerEnd(intraNode, [&](const std::shared_ptr<exec::Task>& task) {
+          producerTaskId = task->taskId();
+          task->requestCancel().wait();
+        });
+    EXPECT_THAT(
+        outcome.error,
+        testing::HasSubstr("Upstream task " + producerTaskId + " failed"))
+        << "intraNode=" << intraNode;
+    EXPECT_THAT(outcome.error, testing::HasSubstr("was cancelled"))
+        << "intraNode=" << intraNode;
+    EXPECT_EQ(outcome.pagesReceived, kProducerEndPages)
+        << "intraNode=" << intraNode;
+  }
+}
+
+// A consumer that connects only after its producer was removed is told how the
+// producer ended: the failure when it failed, the end of the stream when it
+// finished, the same answers a consumer fetching at removal time gets.
+TEST_F(UcxExchangeFocusedTest, lateConsumerLearnsHowTheProducerEnded) {
+  const std::string taskPrefix = getUniqueTaskPrefix();
+
+  // A producer that failed before any consumer connected.
+  const std::string failedTaskId = taskPrefix + "failedBeforeConsumer";
+  auto failedTask =
+      createSourceTask(failedTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      failedTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  failedTask->setError(kProducerError);
+  queueManager()->removeTask(failedTaskId);
+
+  // A producer that finished and whose consumer drained its one page; the
+  // drain finishes the never-started task, which is then removed as
+  // Task::terminate(kFinished) would.
+  const std::string finishedTaskId = taskPrefix + "finishedBeforeConsumer";
+  auto finishedTask =
+      createSourceTask(finishedTaskId, pool_, UcxTestData::kTestRowType);
+  queueManager()->initializeTask(
+      finishedTask,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  queueManager()->enqueue(finishedTaskId, 0, makePackedPage(10), 10);
+  queueManager()->noMoreData(finishedTaskId);
+  const auto drained = finishConsumer(
+      startConsumer(finishedTaskId, taskPrefix + "drainingConsumer"));
+  EXPECT_EQ(drained.error, "");
+  EXPECT_EQ(drained.pagesReceived, uint64_t{1});
+  EXPECT_TRUE(waitFor([&] { return finishedTask->isFinished(); }))
+      << "draining the output did not finish the producer task";
+  queueManager()->removeTask(finishedTaskId);
+  EXPECT_FALSE(queueManager()->producerFailure(finishedTaskId).has_value());
+
+  const auto ofFailed = finishConsumer(
+      startConsumer(failedTaskId, taskPrefix + "lateConsumerOfFailed"));
+  EXPECT_THAT(
+      ofFailed.error,
+      testing::HasSubstr("Upstream task " + failedTaskId + " failed"));
+  EXPECT_THAT(ofFailed.error, testing::HasSubstr(kProducerError));
+  EXPECT_EQ(ofFailed.pagesReceived, uint64_t{0});
+
+  const auto ofFinished = finishConsumer(
+      startConsumer(finishedTaskId, taskPrefix + "lateConsumerOfFinished"));
+  EXPECT_EQ(ofFinished.error, "");
+  EXPECT_EQ(ofFinished.pagesReceived, uint64_t{0});
+}
+
+// The metadata trailer that reports a failed producer round-trips, its error
+// text is bounded, and a message without the trailer, as a sender built before
+// it existed produces, still reads as the plain end-of-stream protocol.
+TEST(UcxExchangeProtocolTest, producerFailureTrailerRoundTrips) {
+  MetadataMsg failed;
+  failed.cudfMetadata = nullptr;
+  failed.dataSizeBytes = 0;
+  failed.numRows = 0;
+  failed.remainingBytes = {};
+  failed.atEnd = false;
+  failed.producerFailed = true;
+  failed.producerError = kProducerError;
+  auto [failedBuffer, failedSize] = failed.serialize();
+  EXPECT_EQ(failedSize, failed.getSerializedSize());
+  const auto decodedFailed =
+      MetadataMsg::deserializeMetadataMsg(failedBuffer.get());
+  EXPECT_FALSE(decodedFailed.atEnd);
+  EXPECT_TRUE(decodedFailed.producerFailed);
+  EXPECT_EQ(decodedFailed.producerError, kProducerError);
+  EXPECT_EQ(decodedFailed.dataSizeBytes, 0);
+  EXPECT_TRUE(decodedFailed.remainingBytes.empty());
+
+  MetadataMsg ended;
+  ended.cudfMetadata = nullptr;
+  ended.dataSizeBytes = 0;
+  ended.numRows = 0;
+  ended.remainingBytes = {};
+  ended.atEnd = true;
+  auto [endedBuffer, endedSize] = ended.serialize();
+  const auto decodedEnded =
+      MetadataMsg::deserializeMetadataMsg(endedBuffer.get());
+  EXPECT_TRUE(decodedEnded.atEnd);
+  EXPECT_FALSE(decodedEnded.producerFailed);
+  EXPECT_TRUE(decodedEnded.producerError.empty());
+
+  // The same end-of-stream message as a sender without the trailer writes it:
+  // the trailer cut off and the header's total size reduced to match.
+  const uint32_t trailerSize = sizeof(uint8_t) + sizeof(WireErrorLengthType);
+  const uint32_t legacySize = static_cast<uint32_t>(endedSize) - trailerSize;
+  std::vector<uint8_t> legacy(
+      endedBuffer.get(), endedBuffer.get() + legacySize);
+  std::memcpy(
+      legacy.data() + sizeof(kMagicNumber), &legacySize, sizeof(legacySize));
+  const auto decodedLegacy = MetadataMsg::deserializeMetadataMsg(legacy.data());
+  EXPECT_TRUE(decodedLegacy.atEnd);
+  EXPECT_FALSE(decodedLegacy.producerFailed);
+  EXPECT_TRUE(decodedLegacy.producerError.empty());
+
+  // An error text longer than the wire allows is truncated, not refused.
+  MetadataMsg longError = std::move(failed);
+  longError.producerError = std::string(kMaxProducerErrorBytes + 100, 'x');
+  auto [longBuffer, longSize] = longError.serialize();
+  EXPECT_EQ(longSize, longError.getSerializedSize());
+  const auto decodedLong =
+      MetadataMsg::deserializeMetadataMsg(longBuffer.get());
+  EXPECT_TRUE(decodedLong.producerFailed);
+  EXPECT_EQ(decodedLong.producerError.size(), kMaxProducerErrorBytes);
+}
+
+// The intra-node registry answers polls for a cancelled task with how the task
+// ended: a failure for a task that did not finish, the end of the stream for
+// one the coordinator aborted. An entry published with a failure,
+// as the exchange server does once the task is known to have failed, polls the
+// same way.
+TEST(IntraNodeTransferRegistryTest, cancelledTaskReportsHowItEnded) {
+  auto registry = IntraNodeTransferRegistry::getInstance();
+  const std::string failedTaskId = "registryFailedTask";
+  const std::string abortedTaskId = "registryAbortedTask";
+  const std::string publishedTaskId = "registryPublishedFailure";
+
+  registry->cancelTask(failedTaskId, std::string(kProducerError));
+  const auto failed = registry->poll({failedTaskId, 0, 0});
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(failed->data, nullptr);
+  EXPECT_FALSE(failed->atEnd);
+  ASSERT_TRUE(failed->failure.has_value());
+  EXPECT_EQ(*failed->failure, kProducerError);
+
+  registry->cancelTask(abortedTaskId);
+  const auto aborted = registry->poll({abortedTaskId, 0, 0});
+  ASSERT_TRUE(aborted.has_value());
+  EXPECT_EQ(aborted->data, nullptr);
+  EXPECT_TRUE(aborted->atEnd);
+  EXPECT_FALSE(aborted->failure.has_value());
+
+  auto retrieved = registry->publish(
+      {publishedTaskId, 0, 0},
+      nullptr,
+      /*numRows=*/0,
+      /*atEnd=*/false,
+      std::string(kProducerError));
+  const auto published = registry->poll({publishedTaskId, 0, 0});
+  ASSERT_TRUE(published.has_value());
+  EXPECT_EQ(published->data, nullptr);
+  EXPECT_FALSE(published->atEnd);
+  ASSERT_TRUE(published->failure.has_value());
+  EXPECT_EQ(*published->failure, kProducerError);
+  EXPECT_EQ(
+      retrieved.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+
+  registry->clearCancelledTask(failedTaskId);
+  registry->clearCancelledTask(abortedTaskId);
 }
 
 } // namespace facebook::velox::ucx_exchange

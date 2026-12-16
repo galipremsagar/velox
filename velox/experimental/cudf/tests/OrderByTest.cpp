@@ -16,7 +16,10 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/QueryConfig.h"
@@ -31,6 +34,8 @@
 #include "velox/vector/VectorStream.h"
 
 #include <fmt/format.h>
+
+#include <numeric>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -296,6 +301,132 @@ TEST_F(OrderByTest, mergeExchangeNodeReportsOutputPlanNodeBoundary) {
       /*operatorId=*/0, &driverCtx, mergeExchangeNode);
   EXPECT_EQ(orderBy.planNodeBoundary(), core::PlanNode::Boundary::kOutput);
   orderBy.close();
+}
+
+// The sort behind a merge exchange receives sorted slices of the upstream
+// streams, one CudfVector per received page, and k-way merges them on the
+// sort keys. Several unevenly sized sorted chunks with duplicate and null keys
+// must come out in global order; a single chunk passes through untouched.
+TEST_F(OrderByTest, mergeExchangeNodeMergesSortedInputs) {
+  // Rows in global (c0 ASC NULLS LAST, c1 DESC) order. c0 repeats and ends in
+  // nulls, c1 is unique, so the merged order is fully determined.
+  constexpr vector_size_t kRows = 1'000;
+  constexpr vector_size_t kFirstNullRow = 950;
+  auto c0At = [](vector_size_t row) { return row / 7; };
+  auto c1At = [](vector_size_t row) { return kRows - row; };
+  auto c2At = [](vector_size_t row) {
+    return StringView::makeInline(fmt::format("r{}", row));
+  };
+  auto c3At = [](vector_size_t row) {
+    return StringView(row % 2 == 0 ? "even" : "odd");
+  };
+  auto isNullC0 = [](vector_size_t row) { return row >= kFirstNullRow; };
+  auto makeRows = [&](const std::vector<vector_size_t>& rows) {
+    const auto n = static_cast<vector_size_t>(rows.size());
+    return makeRowVector(
+        rowType_->names(),
+        {makeFlatVector<int32_t>(
+             n,
+             [&](auto i) { return c0At(rows[i]); },
+             [&](auto i) { return isNullC0(rows[i]); }),
+         makeFlatVector<int32_t>(n, [&](auto i) { return c1At(rows[i]); }),
+         makeFlatVector<StringView>(n, [&](auto i) { return c2At(rows[i]); }),
+         makeFlatVector<StringView>(
+             n, [&](auto i) { return c3At(rows[i]); })});
+  };
+  std::vector<vector_size_t> allRows(kRows);
+  std::iota(allRows.begin(), allRows.end(), 0);
+  auto expected = makeRows(allRows);
+
+  // Deal the sorted rows into 4 chunks of different sizes; every subsequence
+  // of a sorted sequence is sorted, as every page of a sorted stream is.
+  constexpr int kChunks = 4;
+  std::vector<std::vector<vector_size_t>> chunkRows(kChunks);
+  for (vector_size_t row = 0; row < kRows; ++row) {
+    chunkRows[row < 600 ? row % kChunks : row % 3].push_back(row);
+  }
+
+  auto plan = PlanBuilder()
+                  .mergeExchange(
+                      rowType_,
+                      {"c0 ASC NULLS LAST", "c1 DESC"},
+                      VectorSerde::kindName(VectorSerde::Kind::kPresto))
+                  .planFragment();
+  auto mergeExchangeNode =
+      std::dynamic_pointer_cast<const core::MergeExchangeNode>(plan.planNode);
+  ASSERT_NE(mergeExchangeNode, nullptr);
+  auto task = Task::create(
+      "test-merge-exchange-order-by-merge",
+      std::move(plan),
+      /*destination=*/0,
+      core::QueryCtx::create(executor_.get()),
+      Task::ExecutionMode::kParallel);
+  DriverCtx driverCtx(
+      task,
+      /*driverId=*/0,
+      /*pipelineId=*/0,
+      kUngroupedGroupId,
+      /*partitionId=*/0);
+
+  auto toCudfVector = [&](const RowVectorPtr& input) {
+    // Each chunk arrives on its own stream, as exchange pages do.
+    auto stream = cudf_velox::cudfGlobalStreamPool().get_stream();
+    auto table = cudf_velox::with_arrow::toCudfTable(
+        input, pool(), stream, cudf_velox::get_output_mr());
+    return std::make_shared<cudf_velox::CudfVector>(
+        pool(), input->type(), input->size(), std::move(table), stream);
+  };
+  auto toVelox = [&](const RowVectorPtr& output) {
+    auto cudfOutput = std::dynamic_pointer_cast<cudf_velox::CudfVector>(output);
+    VELOX_CHECK_NOT_NULL(cudfOutput);
+    auto result = cudf_velox::with_arrow::toVeloxColumn(
+        cudfOutput->getTableView(),
+        pool(),
+        rowType_,
+        cudfOutput->stream(),
+        cudf_velox::get_output_mr());
+    cudfOutput->stream().sync();
+    return result;
+  };
+
+  {
+    cudf_velox::CudfOrderBy orderBy(
+        /*operatorId=*/0, &driverCtx, mergeExchangeNode);
+    for (const auto& rows : chunkRows) {
+      ASSERT_FALSE(rows.empty());
+      orderBy.addInput(toCudfVector(makeRows(rows)));
+    }
+    orderBy.noMoreInput();
+    auto output = orderBy.getOutput();
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->size(), kRows);
+    facebook::velox::test::assertEqualVectors(expected, toVelox(output));
+    EXPECT_TRUE(orderBy.isFinished());
+    EXPECT_EQ(orderBy.getOutput(), nullptr);
+    orderBy.close();
+  }
+
+  {
+    // Its own driver: the operator pool is named by plan node, pipeline,
+    // driver and operator type, and the first operator's pool stays with the
+    // task.
+    DriverCtx singleInputDriverCtx(
+        task,
+        /*driverId=*/1,
+        /*pipelineId=*/0,
+        kUngroupedGroupId,
+        /*partitionId=*/0);
+    cudf_velox::CudfOrderBy orderBy(
+        /*operatorId=*/0, &singleInputDriverCtx, mergeExchangeNode);
+    auto input = toCudfVector(makeRows(chunkRows.front()));
+    orderBy.addInput(input);
+    orderBy.noMoreInput();
+    auto output = orderBy.getOutput();
+    EXPECT_EQ(output.get(), input.get());
+    facebook::velox::test::assertEqualVectors(
+        makeRows(chunkRows.front()), toVelox(output));
+    orderBy.close();
+  }
 }
 
 TEST_F(OrderByTest, multipleKeys) {

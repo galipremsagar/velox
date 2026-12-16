@@ -16,7 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
-#include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergConnector.h"
+#include "velox/experimental/cudf/connectors/hive/CudfTableScanSupport.h"
 #include "velox/experimental/cudf/exec/CudfAggregation.h"
 #include "velox/experimental/cudf/exec/CudfAssignUniqueId.h"
 #include "velox/experimental/cudf/exec/CudfBatchConcat.h"
@@ -32,9 +32,12 @@
 #include "velox/experimental/cudf/exec/CudfMarkDistinct.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
+#include "velox/experimental/cudf/exec/CudfPrestoOutput.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
 #include "velox/experimental/cudf/exec/CudfTopN.h"
 #include "velox/experimental/cudf/exec/CudfTopNRowNumber.h"
+#include "velox/experimental/cudf/exec/CudfUnnest.h"
+#include "velox/experimental/cudf/exec/CudfValues.h"
 #include "velox/experimental/cudf/exec/CudfWindow.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
@@ -47,6 +50,7 @@
 #endif
 
 #include "velox/common/memory/Memory.h"
+#include "velox/connectors/Connector.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/exec/AssignUniqueId.h"
 #include "velox/exec/CallbackSink.h"
@@ -66,11 +70,16 @@
 #include "velox/exec/PartitionedOutput.h"
 #include "velox/exec/StreamingAggregation.h"
 #include "velox/exec/TableScan.h"
+#include "velox/exec/TableWriter.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/TopN.h"
 #include "velox/exec/TopNRowNumber.h"
+#include "velox/exec/Unnest.h"
 #include "velox/exec/Values.h"
 #include "velox/exec/Window.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
+
+#include <algorithm>
 
 namespace facebook::velox::cudf_velox {
 
@@ -98,13 +107,122 @@ bool containsCustomComparison(const core::TypedExprPtr& expression) {
       [](const auto& input) { return containsCustomComparison(input); });
 }
 
+// Patch 98-operators: whether the operator of 'node' may accept device
+// batches, as ToCudf's skipGpuReplacement rule asks (see
+// pipelineBeforeStaysOnCpu()). The adapters' canRunOnGPU() is not replayed
+// here, so every operator with an adapter counts as one that may, which
+// errs toward keeping a pipeline on the CPU. Patch 118: an Unnest takes
+// device batches only when the Unnest adapter takes the node (registered
+// under that name, enabled, and able to evaluate it); a declined one takes
+// host batches, so the GPU resumes after it.
+bool mayAcceptGpuInput(const core::PlanNode* node) {
+  const auto* unnest = dynamic_cast<const core::UnnestNode*>(node);
+  if (unnest == nullptr) {
+    return true;
+  }
+  const auto& adapters = OperatorAdapterRegistry::getInstance().getAdapters();
+  const bool registered =
+      std::any_of(adapters.begin(), adapters.end(), [](const auto& adapter) {
+        return adapter->name() == "Unnest";
+      });
+  if (!registered || !CudfConfig::getInstance().unnestEnabled) {
+    return false;
+  }
+  std::string reason;
+  return CudfUnnest::canRunOnGpu(*unnest, reason);
+}
+
+// Patch 98-operators: the node that heads the pipeline of its consumer: a leaf
+// or a node whose sources exec::LocalPlanner runs in pipelines of their own
+// (mustStartNewPipeline()). The build side of a join is such a pipeline too;
+// the probe side (sources()[0]) continues the consumer's.
+bool isPipelineHead(const core::PlanNode* node) {
+  return node->sources().empty() ||
+      dynamic_cast<const core::LocalPartitionNode*>(node) != nullptr ||
+      dynamic_cast<const core::LocalMergeNode*>(node) != nullptr ||
+      dynamic_cast<const core::MixedUnionNode*>(node) != nullptr ||
+      dynamic_cast<const core::ExchangeNode*>(node) != nullptr ||
+      dynamic_cast<const core::TableScanNode*>(node) != nullptr ||
+      dynamic_cast<const core::ValuesNode*>(node) != nullptr;
+}
+
+// Patch 65: a TIMESTAMP WITH TIME ZONE column rides along as a payload (see
+// isTypeHeldByCudf()); the operators that compare on one gate their keys with
+// anyKeyIsTimestampWithTimeZone() below. Used by the LocalMerge pair
+// (CallbackSink, LocalMerge); the joins and the LocalPartition pair replay
+// ToCudf's rule instead (pipelineBeforeStaysOnCpu()).
 bool subtreeHasUnsupportedType(const core::PlanNodePtr& root) {
   return core::PlanNode::findFirstNode(root.get(), [](const auto* node) {
-           return !isTypeSupportedByCudf(node->outputType());
+           return !isRowTypeHeldByCudf(node->outputType());
          }) != nullptr;
 }
 
+// Patch 98-operators: whether ToCudf keeps the pipeline that produces
+// 'source' on the CPU by the time it reaches the GPU-capable operator that
+// consumes it (skipGpuReplacement in CompileState::compile()). That flag is
+// set when a GPU-capable operator whose own output cuDF holds follows one
+// whose output type cuDF cannot hold, and only then: after an operator without
+// an adapter (Unnest) the GPU resumes with a CudfFromVelox when its output is
+// held. The walk replays the rule over this pipeline alone, from 'source' down
+// to the node that heads it (isPipelineHead()) and along the probe side of a
+// join, whose build side is a pipeline of its own. Before, any node of the
+// whole subtree with such a type kept the join or local exchange on the CPU,
+// including a MAP projected for an UNNEST several operators upstream (G01290,
+// 30 joins and 21 local exchanges of the telemetry set). A join or local
+// exchange checks every source: its build and probe (or producer and consumer)
+// operators are compiled in different drivers and must agree, and the flag of
+// one pipeline is what the other cannot see.
+bool pipelineBeforeStaysOnCpu(const core::PlanNodePtr& source) {
+  // The consumer of 'source' (the join or partition operator) accepts device
+  // batches, so an output it cannot hold sets the flag at the consumer.
+  if (!isRowTypeHeldByCudf(source->outputType())) {
+    return true;
+  }
+  // chain[i] consumes chain[i + 1].
+  std::vector<const core::PlanNode*> chain;
+  for (const auto* node = source.get(); node != nullptr;) {
+    chain.push_back(node);
+    if (isPipelineHead(node)) {
+      break;
+    }
+    node = node->sources()[0].get();
+  }
+  for (size_t i = 0; i + 1 < chain.size(); ++i) {
+    // ToCudf sets the flag at a consumer that accepts device batches, which
+    // takes its own output type to be held (getOperatorProperties() zeroes
+    // acceptsGpuInput otherwise): a FilterProject that keeps the MAP for an
+    // Unnest further down stays on the CPU without setting it.
+    if (!isRowTypeHeldByCudf(chain[i + 1]->outputType()) &&
+        isRowTypeHeldByCudf(chain[i]->outputType()) &&
+        mayAcceptGpuInput(chain[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool anyPipelineBeforeStaysOnCpu(
+    const std::vector<core::PlanNodePtr>& sources) {
+  return std::any_of(sources.begin(), sources.end(), pipelineBeforeStaysOnCpu);
+}
+
+// Patch 65: whether a key the operator compares, groups or hashes by is a
+// TIMESTAMP WITH TIME ZONE. The CPU compares those by the instant alone;
+// cuDF would compare the packed value, zone included, so such an operator
+// stays on the CPU. Partitioning is the exception: the GPU hash of a zoned
+// timestamp is Velox's hash of its instant (see VeloxHashPartition).
+bool anyKeyIsTimestampWithTimeZone(
+    const std::vector<core::FieldAccessTypedExprPtr>& keys) {
+  return std::any_of(keys.begin(), keys.end(), [](const auto& key) {
+    return isTimestampWithTimeZoneType(key->type());
+  });
+}
+
 } // namespace
+
+bool OperatorAdapter::supportsOutputType(const RowTypePtr& outputType) const {
+  return isRowTypeHeldByCudf(outputType);
+}
 
 /// OperatorAdapterRegistry Implementation
 OperatorAdapterRegistry& OperatorAdapterRegistry::getInstance() {
@@ -155,7 +273,7 @@ class TableScanAdapter : public OperatorAdapter {
   bool canRunOnGPU(
       const exec::Operator* op,
       const core::PlanNodePtr& planNode,
-      exec::DriverCtx* /*ctx*/) const override {
+      exec::DriverCtx* ctx) const override {
     auto tableScanNode =
         std::dynamic_pointer_cast<const core::TableScanNode>(planNode);
     if (!tableScanNode) {
@@ -166,23 +284,30 @@ class TableScanAdapter : public OperatorAdapter {
     }
     auto const& connector = velox::connector::ConnectorRegistry::tryGet(
         tableScanNode->tableHandle()->connectorId());
-    auto cudfHiveConnector = std::dynamic_pointer_cast<
-        facebook::velox::cudf_velox::connector::hive::CudfHiveConnector>(
-        connector);
-    auto cudfIcebergConnector =
-        std::dynamic_pointer_cast<facebook::velox::cudf_velox::connector::hive::
-                                      iceberg::CudfIcebergConnector>(connector);
-
-    bool canRunOnGPU =
-        cudfHiveConnector != nullptr or cudfIcebergConnector != nullptr;
-
-    if (!canRunOnGPU) {
+    // Every cuDF connector (Hive, Delta, Iceberg) reports whether its reader
+    // can produce the scan; other connectors have no cuDF reader.
+    const auto scanSupport =
+        std::dynamic_pointer_cast<const connector::hive::CudfTableScanSupport>(
+            connector);
+    if (scanSupport == nullptr) {
       LOG_FALLBACK(
-          "TableScan connector is not CudfHiveConnector or CudfIcebergConnector, PlanNode id: {}",
+          "TableScan connector has no cuDF reader, PlanNode id: {}",
           planNode->id());
+      return false;
     }
-
-    return canRunOnGPU;
+    // Patch 42 / Patch 126: the session QueryConfig the cuDF Hive data source
+    // folds and compiles its remaining filter with, whole.
+    // OperatorCtx::createConnectorQueryCtx() hands the same QueryConfig to
+    // createDataSource() (ConnectorQueryCtx::queryConfig()), so the
+    // connector's answer there matches this one.
+    if (const auto reason = scanSupport->unsupportedGpuScanReason(
+            tableScanNode->tableHandle(),
+            tableScanNode->assignments(),
+            ctx->queryConfig())) {
+      LOG_FALLBACK("{}, PlanNode id: {}", reason.value(), planNode->id());
+      return false;
+    }
+    return true;
   }
 
   bool acceptsGpuInput() const override {
@@ -231,14 +356,25 @@ class FilterProjectAdapter : public OperatorAdapter {
         std::dynamic_pointer_cast<const core::ProjectNode>(planNode);
     auto filterNode = filterProjectOp->filterNode();
 
+    auto* const queryCtx = ctx->task->queryCtx().get();
+    auto* const pool = op->pool();
+
     // cuDF sizes an expression result from an input column. Over a
-    // zero-column input a filter has nothing to evaluate against, and only
-    // constant projections, which CudfFilterProject fills to the row count
-    // of each batch, can run. A FilterNode keeps its input type, so the
-    // source of 'planNode' gives the input type of a fused FilterProject too.
+    // zero-column input there is nothing to evaluate against: only what folds
+    // to a constant can run (patch 98-operators; before, a filter never did
+    // and a projection had to be a scalar constant in the plan). Presto pins
+    // the column of a WHERE clause to its literal and the projections over it
+    // fold to constants, ARRAY[ROW(..)] among them (G00018, 81 queries);
+    // CudfFilterProject keeps or drops the rows of a batch by the folded
+    // filter and fills each constant to its row count. A FilterNode keeps its
+    // input type, so the source of 'planNode' gives the input type of a fused
+    // FilterProject too. Nothing else is checked: a constant needs no
+    // evaluator.
     const auto& inputType = planNode->sources()[0]->outputType();
     if (inputType->size() == 0) {
-      if (filterNode) {
+      if (filterNode &&
+          !optimizeForCudf(filterNode->filter(), queryCtx, pool)
+               ->isConstantKind()) {
         LOG_FALLBACK(
             "FilterProject filter over a zero-column input, PlanNode id: {}",
             planNode->id());
@@ -249,20 +385,22 @@ class FilterProjectAdapter : public OperatorAdapter {
               projectPlanNode->projections().begin(),
               projectPlanNode->projections().end(),
               [&](const auto& projection) {
-                return isConstantProjectionOverZeroColumns(
-                    inputType, projection);
+                return isFillableConstantProjection(
+                    optimizeForCudf(projection, queryCtx, pool));
               })) {
         LOG_FALLBACK(
             "FilterProject non-constant projection over a zero-column input, PlanNode id: {}",
             planNode->id());
         return false;
       }
+      return true;
     }
 
-    // Check filter separately
+    // Check filter separately. Patch 98-operators: conjunct by conjunct, as
+    // CudfFilterProject evaluates a filter that raised (see
+    // canFilterRunOnGpu()).
     if (filterNode) {
-      if (!canExprRunOnGpu(
-              filterNode->filter(), ctx->task->queryCtx().get(), op->pool())) {
+      if (!canFilterRunOnGpu(filterNode->filter(), queryCtx, pool)) {
         LOG_FALLBACK(
             "FilterProject filter cannot be evaluated by cuDF, PlanNode id: {}",
             planNode->id());
@@ -273,8 +411,14 @@ class FilterProjectAdapter : public OperatorAdapter {
     // Check projects separately
     if (projectPlanNode) {
       for (const auto& projection : projectPlanNode->projections()) {
-        if (!canExprRunOnGpu(
-                projection, ctx->task->queryCtx().get(), op->pool())) {
+        // Patch 72: a scalar constant (a cast of one folds to one) is filled
+        // by CudfFilterProject itself; patch 98-operators: an ARRAY or ROW
+        // constant too.
+        if (isFillableConstantProjection(
+                optimizeForCudf(projection, queryCtx, pool))) {
+          continue;
+        }
+        if (!canExprRunOnGpu(projection, queryCtx, pool)) {
           LOG_FALLBACK(
               "FilterProject projections cannot be evaluated by cuDF, PlanNode id: {}",
               planNode->id());
@@ -291,6 +435,21 @@ class FilterProjectAdapter : public OperatorAdapter {
 
   bool producesGpuOutput() const override {
     return true;
+  }
+
+  /// A projection may give a TIMESTAMP WITH TIME ZONE, which cuDF holds as the
+  /// packed INT64 of TimestampWithTimeZoneFunctions and CudfToVelox types
+  /// back; canExprRunOnGpu() admits no other use of one. The column is a
+  /// payload to CudfFilterProject alone: every operator that compares, hashes
+  /// or sorts keeps its type gate, which a nested one never passes either.
+  bool supportsOutputType(const RowTypePtr& outputType) const override {
+    return std::all_of(
+        outputType->children().begin(),
+        outputType->children().end(),
+        [](const TypePtr& type) {
+          return isTypeSupportedByCudf(type) ||
+              isTimestampWithTimeZoneType(type);
+        });
   }
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
@@ -371,7 +530,14 @@ class AggregationAdapter : public OperatorAdapter {
     bool isDistinct = !isGlobal && aggregationPlanNode->aggregates().empty();
 
     std::vector<std::unique_ptr<exec::Operator>> result;
-    if (CudfConfig::getInstance().concatOptimizationEnabled) {
+    // Patch 35: the final/single DISTINCT hash-partitions every batch itself
+    // (patch 34); rebatching its input to the minimum batch size would only add
+    // a copy of the whole input and double its device footprint.
+    const auto step = aggregationPlanNode->step();
+    const bool finalDistinct = isDistinct &&
+        (step == core::AggregationNode::Step::kFinal ||
+         step == core::AggregationNode::Step::kSingle);
+    if (CudfConfig::getInstance().concatOptimizationEnabled && !finalDistinct) {
       result.push_back(
           std::make_unique<CudfBatchConcat>(
               operatorId, ctx, aggregationPlanNode));
@@ -441,18 +607,24 @@ class CudfHashJoinBaseAdapter : public OperatorAdapter {
       }
     }
 
-    // Reject if any join source has types that cuDF cannot represent.
-    // The probe and build pipelines are compiled independently by ToCudf,
-    // so one side may reject GPU execution (e.g. due to unsupported types)
-    // while the other does not. This check prevents a bridge mismatch
-    // where CudfHashJoinProbe waits for a CudfHashJoinBridge that
-    // CudfHashJoinBuild never populates because it stayed on CPU.
-    if (std::any_of(
-            joinPlanNode->sources().begin(),
-            joinPlanNode->sources().end(),
-            [](const auto& source) {
-              return subtreeHasUnsupportedType(source);
-            })) {
+    if (anyKeyIsTimestampWithTimeZone(joinPlanNode->leftKeys()) ||
+        anyKeyIsTimestampWithTimeZone(joinPlanNode->rightKeys())) {
+      LOG_FALLBACK(
+          "HashJoin key of type TIMESTAMP WITH TIME ZONE compares by instant "
+          "on the CPU, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+
+    // Reject if the pipeline of either join source stays on the CPU for a
+    // type cuDF cannot represent (patch 98-operators: that pipeline alone,
+    // see pipelineBeforeStaysOnCpu(); before, any node of the subtree). The
+    // probe and build pipelines are compiled independently by ToCudf, so one
+    // side may reject GPU execution (e.g. due to unsupported types) while the
+    // other does not. This check prevents a bridge mismatch where
+    // CudfHashJoinProbe waits for a CudfHashJoinBridge that CudfHashJoinBuild
+    // never populates because it stayed on CPU.
+    if (anyPipelineBeforeStaysOnCpu(joinPlanNode->sources())) {
       LOG_FALLBACK(
           "HashJoin source has column types unsupported by cuDF, "
           "PlanNode id: {}",
@@ -582,14 +754,9 @@ class CudfNestedLoopJoinBaseAdapter : public OperatorAdapter {
       }
     }
 
-    // Reject if any join source has types that cuDF cannot represent.
-    // See comment in CudfHashJoinBaseAdapter::canRunOnGPU.
-    if (std::any_of(
-            joinPlanNode->sources().begin(),
-            joinPlanNode->sources().end(),
-            [](const auto& source) {
-              return subtreeHasUnsupportedType(source);
-            })) {
+    // Reject if the pipeline of either join source stays on the CPU for a
+    // type cuDF cannot represent. See CudfHashJoinBaseAdapter::canRunOnGPU.
+    if (anyPipelineBeforeStaysOnCpu(joinPlanNode->sources())) {
       LOG_FALLBACK(
           "NestedLoopJoin source has column types unsupported by cuDF, "
           "PlanNode id: {}",
@@ -765,6 +932,13 @@ class TopNRowNumberAdapter : public OperatorAdapter {
     if (!node) {
       return false;
     }
+    if (anyKeyIsTimestampWithTimeZone(node->partitionKeys())) {
+      LOG_FALLBACK(
+          "TopNRowNumber partition key of type TIMESTAMP WITH TIME ZONE "
+          "compares by instant on the CPU, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
     return CudfTopNRowNumber::canRunOnGPU(*node);
   }
 
@@ -830,6 +1004,75 @@ class LimitAdapter : public OperatorAdapter {
   }
 };
 
+/// Patch 118: UnnestAdapter - Replaces with CudfUnnest, which expands ARRAY
+/// and MAP columns on the device (with ordinality; the marker column stays on
+/// the CPU). Before, every UNNEST ran on the CPU with a device-to-host
+/// conversion in front and a host-to-device one behind (745 of the 15,809
+/// telemetry queries, 5,007 s of their pass-2 wall; the conversions cost far
+/// more than the unnest).
+class UnnestAdapter : public OperatorAdapter {
+ public:
+  UnnestAdapter() : OperatorAdapter("Unnest") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return op->is<exec::Unnest>();
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* /*ctx*/) const override {
+    auto node = std::dynamic_pointer_cast<const core::UnnestNode>(planNode);
+    if (node == nullptr) {
+      return false;
+    }
+    if (!CudfConfig::getInstance().unnestEnabled) {
+      LOG_FALLBACK(
+          "Unnest on the GPU is disabled (cudf.unnest_enabled=false), "
+          "PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    std::string reason;
+    if (!CudfUnnest::canRunOnGpu(*node, reason)) {
+      LOG_FALLBACK(
+          "Unnest is not evaluated on the GPU: {}, PlanNode id: {}",
+          reason,
+          planNode->id());
+      return false;
+    }
+    return true;
+  }
+
+  bool acceptsGpuInput() const override {
+    return true;
+  }
+
+  bool producesGpuOutput() const override {
+    return true;
+  }
+
+  // The CPU Unnest is always a valid form of the node: a declined node (a
+  // MAP, a marker column, the knob off) keeps it, with CPU fallback
+  // enabled or not, as before this adapter existed.
+  bool allowsCpuOperator() const override {
+    return true;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto unnestPlanNode =
+        std::dynamic_pointer_cast<const core::UnnestNode>(planNode);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<CudfUnnest>(operatorId, ctx, unnestPlanNode));
+    return result;
+  }
+};
+
 /// LocalPartitionAdapter - Conditionally replaces with CudfLocalPartition
 class LocalPartitionAdapter : public OperatorAdapter {
  public:
@@ -845,9 +1088,12 @@ class LocalPartitionAdapter : public OperatorAdapter {
       exec::DriverCtx* /*ctx*/) const override {
     auto localPartitionPlanNode =
         std::dynamic_pointer_cast<const core::LocalPartitionNode>(planNode);
+    // Patch 98-operators: a producer pipeline that stays on the CPU keeps
+    // every LocalPartition of the node on the CPU, and the LocalExchange
+    // below reports host output (see pipelineBeforeStaysOnCpu()).
     bool canRun = canHandle(op) && localPartitionPlanNode &&
         CudfLocalPartition::shouldReplace(localPartitionPlanNode) &&
-        !subtreeHasUnsupportedType(localPartitionPlanNode);
+        !anyPipelineBeforeStaysOnCpu(localPartitionPlanNode->sources());
     if (!canRun) {
       LOG_FALLBACK(
           "LocalPartitionAdapter {}, PlanNode id: {}",
@@ -904,6 +1150,13 @@ class LocalExchangeAdapter : public OperatorAdapter {
   // here. Claiming GPU output unconditionally would suppress the CudfFromVelox
   // insertion in front of downstream GPU operators, which then receive host
   // RowVectors and fail on the CudfVector cast.
+  //
+  // Patch 125: when this returns true and the operator after the kept
+  // LocalExchange is a GPU FilterProject or Unnest with no Limit later in the
+  // pipeline, CompileState::compile() appends a CudfBatchConcat after the
+  // kept operator, so that the consumer driver receives the pieces routed to
+  // its queue as whole batches. The rule lives in compile(), not here: an
+  // adapter does not know the next operator.
   bool canRunOnGPU(
       const exec::Operator* /*op*/,
       const core::PlanNodePtr& planNode,
@@ -912,7 +1165,7 @@ class LocalExchangeAdapter : public OperatorAdapter {
         std::dynamic_pointer_cast<const core::LocalPartitionNode>(planNode);
     bool canRun = localPartitionPlanNode &&
         CudfLocalPartition::shouldReplace(localPartitionPlanNode) &&
-        !subtreeHasUnsupportedType(localPartitionPlanNode);
+        !anyPipelineBeforeStaysOnCpu(localPartitionPlanNode->sources());
     if (!canRun) {
       LOG_FALLBACK(
           "LocalExchangeAdapter {}, PlanNode id: {}",
@@ -1000,14 +1253,33 @@ class ValuesAdapter : public OperatorAdapter {
     return op->is<exec::Values>();
   }
 
+  // Patch 80: the node's rows go out as device tables (CudfValues) when
+  // every output type is one cuDF holds; otherwise the CPU operator stays and
+  // a conversion follows it. Patch 98-operators: a TIMESTAMP WITH TIME ZONE
+  // column is held as its packed INT64 (patch 65), through the same Arrow
+  // bridge CudfFromVelox converts it with, so a Values node with one (ten
+  // telemetry queries) goes out as device tables too.
   bool canRunOnGPU(
       const exec::Operator* /*op*/,
       const core::PlanNodePtr& planNode,
       exec::DriverCtx* /*ctx*/) const override {
-    LOG_FALLBACK(
-        "Values operator not supported on cuDF, PlanNode id: {}",
-        planNode->id());
-    return false;
+    auto valuesNode =
+        std::dynamic_pointer_cast<const core::ValuesNode>(planNode);
+    if (!valuesNode) {
+      LOG_FALLBACK(
+          "Values planNode is not ValuesNode, PlanNode id: {}", planNode->id());
+      return false;
+    }
+    for (const auto& type : valuesNode->outputType()->children()) {
+      if (!isTypeHeldByCudf(type)) {
+        LOG_FALLBACK(
+            "Values output type {} not supported on cuDF, PlanNode id: {}",
+            type->toString(),
+            planNode->id());
+        return false;
+      }
+    }
+    return true;
   }
 
   bool acceptsGpuInput() const override {
@@ -1015,19 +1287,20 @@ class ValuesAdapter : public OperatorAdapter {
   }
 
   bool producesGpuOutput() const override {
-    return false;
+    return true;
   }
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
       const exec::Operator* /*op*/,
-      const core::PlanNodePtr& /*planNode*/,
-      exec::DriverCtx* /*ctx*/,
-      int32_t /*operatorId*/) const override {
-    return {}; // Keep original operator
-  }
-
-  bool keepOperator() const override {
-    return true;
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto valuesNode =
+        std::dynamic_pointer_cast<const core::ValuesNode>(planNode);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<CudfValues>(operatorId, ctx, valuesNode));
+    return result;
   }
 };
 
@@ -1044,8 +1317,16 @@ class MarkDistinctAdapter : public OperatorAdapter {
       const exec::Operator* /*op*/,
       const core::PlanNodePtr& planNode,
       exec::DriverCtx* /*ctx*/) const override {
-    return std::dynamic_pointer_cast<const core::MarkDistinctNode>(planNode) !=
-        nullptr;
+    auto node =
+        std::dynamic_pointer_cast<const core::MarkDistinctNode>(planNode);
+    if (node != nullptr && anyKeyIsTimestampWithTimeZone(node->distinctKeys())) {
+      LOG_FALLBACK(
+          "MarkDistinct key of type TIMESTAMP WITH TIME ZONE compares by "
+          "instant on the CPU, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    return node != nullptr;
   }
 
   bool acceptsGpuInput() const override {
@@ -1206,7 +1487,14 @@ class LocalMergeAdapter : public OperatorAdapter {
   }
 };
 
-/// PartitionedOutputAdapter - Keeps original operator (CPU sink for shuffle)
+/// PartitionedOutputAdapter - Replaces a single-destination PartitionedOutput
+/// with CudfPrestoOutput, which serializes Presto pages from the GPU table,
+/// and (Patch 150) one partitioned by a hash or round-robin function, which
+/// it partitions on the GPU as well; that one only behind an operator that
+/// produces GPU batches, which CompileState::compile() sees to.
+/// Declines, which keeps the CPU operator behind a CudfToVelox, for the
+/// other partitioned, compressed and non-Presto outputs and for output
+/// columns without a flat Presto encoding.
 class PartitionedOutputAdapter : public OperatorAdapter {
  public:
   PartitionedOutputAdapter() : OperatorAdapter("PartitionedOutput") {}
@@ -1217,28 +1505,59 @@ class PartitionedOutputAdapter : public OperatorAdapter {
 
   bool canRunOnGPU(
       const exec::Operator* /*op*/,
-      const core::PlanNodePtr& /*planNode*/,
-      exec::DriverCtx* /*ctx*/) const override {
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::PartitionedOutputNode>(planNode);
+    if (!node) {
+      return false;
+    }
+    const auto& queryCtx = *ctx->task->queryCtx();
+    const auto reason = CudfPrestoOutput::cpuFallbackReason(*node, queryCtx);
+    if (!reason.has_value()) {
+      return true;
+    }
+    // Turning the operator off is no unsupported operation.
+    if (CudfPrestoOutput::isEnabled(queryCtx.queryConfig())) {
+      LOG_FALLBACK(
+          "PartitionedOutput {} stays on the CPU: {}", node->id(), *reason);
+    }
     return false;
   }
 
   bool acceptsGpuInput() const override {
-    return false;
+    return true;
   }
 
   bool producesGpuOutput() const override {
+    // Terminal operator: getOutput() always returns nullptr, so no conversion
+    // operator may be appended after it.
     return false;
   }
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
-      const exec::Operator* /*op*/,
-      const core::PlanNodePtr& /*planNode*/,
-      exec::DriverCtx* /*ctx*/,
-      int32_t /*operatorId*/) const override {
-    return {}; // Keep original operator
+      const exec::Operator* op,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto node =
+        std::dynamic_pointer_cast<const core::PartitionedOutputNode>(planNode);
+    const auto* output = op->as<exec::PartitionedOutput>();
+    VELOX_CHECK_NOT_NULL(output);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<CudfPrestoOutput>(
+            operatorId,
+            ctx,
+            node,
+            output->eagerFlush(),
+            CudfPrestoOutput::bufferManagerFor(*node, *ctx->task->queryCtx())));
+    return result;
   }
 
-  bool keepOperator() const override {
+  /// A partitioned, compressed or non-Presto output has no GPU form, so the
+  /// CPU operator is not a failed replacement.
+  bool allowsCpuOperator() const override {
     return true;
   }
 };
@@ -1259,6 +1578,13 @@ class WindowAdapter : public OperatorAdapter {
     auto windowNode =
         std::dynamic_pointer_cast<const core::WindowNode>(planNode);
     if (!windowNode) {
+      return false;
+    }
+    if (anyKeyIsTimestampWithTimeZone(windowNode->partitionKeys())) {
+      LOG_FALLBACK(
+          "Window partition key of type TIMESTAMP WITH TIME ZONE compares by "
+          "instant on the CPU, PlanNode id: {}",
+          planNode->id());
       return false;
     }
     std::string reason;
@@ -1354,6 +1680,14 @@ class GroupIdAdapter : public OperatorAdapter {
 /// is described here rather than built by the transport, so that
 /// DriverFactory::replaceOperators splices it in and renumbers the driver's
 /// operator ids -- one plan node, two operators, consecutive ids.
+///
+/// Patch 125: behind a plain exchange whose next operator is a GPU
+/// FilterProject or Unnest, with no Limit later in the pipeline,
+/// CompileState::compile() appends a CudfBatchConcat after the kept operator
+/// the same way, so the projection receives the exchange's stream as whole
+/// batches (one per consumer driver at the pinned targets) instead of one
+/// batch per received page. The rule lives in compile(), not here: an adapter
+/// does not know the next operator.
 class UcxExchangeAdapter : public OperatorAdapter {
  public:
   UcxExchangeAdapter() : OperatorAdapter("UcxExchange") {}
@@ -1426,6 +1760,13 @@ class UcxPartitionedOutputAdapter : public OperatorAdapter {
     return true;
   }
 
+  bool requiresGpuInput() const override {
+    // Built by the plan's transport, not by this adapter, and consumes only
+    // CudfVector batches: ToCudf must convert in front of it whatever the
+    // rest of the pipeline did.
+    return true;
+  }
+
   bool producesGpuOutput() const override {
     // Terminal operator: getOutput() always returns nullptr, so no conversion
     // operator may be appended after it.
@@ -1447,6 +1788,103 @@ class UcxPartitionedOutputAdapter : public OperatorAdapter {
 
 #endif // VELOX_ENABLE_UCX_EXCHANGE
 
+/// TableWriterAdapter (patch 31) - keeps exec::TableWriter but lets it take
+/// device-resident batches when the connector will write them with the cuDF
+/// Parquet writer (CudfHiveConnector::canUseCudfDataSink). Without it ToCudf
+/// inserts a CudfToVelox in front of the TableWriter and the CPU HiveDataSink
+/// writes the file (Arrow Parquet + GZIP on one core per writer driver).
+class TableWriterAdapter : public OperatorAdapter {
+ public:
+  TableWriterAdapter() : OperatorAdapter("TableWriter") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return op->is<exec::TableWriter>();
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx) const override {
+    auto tableWriteNode =
+        std::dynamic_pointer_cast<const core::TableWriteNode>(planNode);
+    if (tableWriteNode == nullptr) {
+      LOG_FALLBACK(
+          "TableWriter planNode is not TableWriteNode, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    // Column statistics and NOT NULL checks need host vectors.
+    if (tableWriteNode->columnStatsSpec().has_value()) {
+      LOG_FALLBACK(
+          "TableWriter collects column statistics, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    if (!tableWriteNode->insertTableHandle()->notNullColumns().empty()) {
+      LOG_FALLBACK(
+          "TableWriter enforces NOT NULL constraints, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    // Patch 31e: the column order of the device batch does not matter; the
+    // sink applies exec::TableWriter's input mapping (appendDeviceData).
+    //
+    // The connector instance exec::TableWriter itself resolves (a per-query
+    // override first, then the global registry) decides, for the written
+    // columns, whether the write goes to the cuDF Parquet writer.
+    const auto& connectorId =
+        tableWriteNode->insertTableHandle()->connectorId();
+    auto connector = (ctx != nullptr && ctx->task != nullptr)
+        ? velox::connector::ConnectorRegistry::tryGet(
+              *ctx->task->queryCtx(), connectorId)
+        : velox::connector::ConnectorRegistry::tryGet(connectorId);
+    auto cudfHiveConnector =
+        std::dynamic_pointer_cast<connector::hive::CudfHiveConnector>(
+            connector);
+    if (cudfHiveConnector == nullptr) {
+      LOG_FALLBACK(
+          "TableWriter connector is not CudfHiveConnector, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    if (!cudfHiveConnector->canUseCudfDataSink(
+            tableWriteNode->insertTableHandle()->connectorInsertTableHandle(),
+            tableWriteNode->columns())) {
+      LOG_FALLBACK(
+          "TableWriter write is not supported by the cuDF Parquet writer, PlanNode id: {}",
+          planNode->id());
+      return false;
+    }
+    return true;
+  }
+
+  bool acceptsGpuInput() const override {
+    return true;
+  }
+
+  bool producesGpuOutput() const override {
+    return false;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& /*planNode*/,
+      exec::DriverCtx* /*ctx*/,
+      int32_t /*operatorId*/) const override {
+    return {};
+  }
+
+  bool keepOperator() const override {
+    return true;
+  }
+
+  // Patch 31c: host batches (from CPU fallback operators) go to the writer
+  // unchanged; CudfHiveDataSink converts them itself.
+  bool acceptsHostInput() const override {
+    return true;
+  }
+};
+
 /// Registration Function
 void registerAllOperatorAdapters() {
   auto& registry = OperatorAdapterRegistry::getInstance();
@@ -1466,6 +1904,7 @@ void registerAllOperatorAdapters() {
   registry.registerAdapter(std::make_unique<TopNAdapter>());
   registry.registerAdapter(std::make_unique<TopNRowNumberAdapter>());
   registry.registerAdapter(std::make_unique<LimitAdapter>());
+  registry.registerAdapter(std::make_unique<UnnestAdapter>());
   registry.registerAdapter(std::make_unique<LocalPartitionAdapter>());
   registry.registerAdapter(std::make_unique<LocalExchangeAdapter>());
   registry.registerAdapter(std::make_unique<LocalMergeAdapter>());
@@ -1477,6 +1916,7 @@ void registerAllOperatorAdapters() {
   registry.registerAdapter(std::make_unique<CallbackSinkAdapter>());
   registry.registerAdapter(std::make_unique<PartitionedOutputAdapter>());
   registry.registerAdapter(std::make_unique<WindowAdapter>());
+  registry.registerAdapter(std::make_unique<TableWriterAdapter>());
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
   registry.registerAdapter(std::make_unique<UcxExchangeAdapter>());
   registry.registerAdapter(std::make_unique<UcxPartitionedOutputAdapter>());

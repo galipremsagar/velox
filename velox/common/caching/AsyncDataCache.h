@@ -120,6 +120,13 @@ struct RawFileCacheKey {
     return offset == other.offset && fileNum == other.fileNum;
   }
 };
+
+/// Controls whether an entry that begins at the requested key but is shorter
+/// than the requested size is stale or is a reusable prefix.
+enum class CacheEntrySizePolicy : uint8_t {
+  kRequireAtLeast,
+  kAllowSmaller,
+};
 } // namespace facebook::velox::cache
 
 namespace std {
@@ -141,6 +148,33 @@ struct hash<::facebook::velox::cache::RawFileCacheKey> {
 } // namespace std
 
 namespace facebook::velox::cache {
+
+/// Optional cache backing with stable, allocator-owned storage. Destruction
+/// returns the slice to its owner; it must not free backing pages, wait for
+/// device work, or call into the cache (it can run under a shard lock).
+class CacheAllocation {
+ public:
+  virtual ~CacheAllocation() = default;
+  virtual char* data() const = 0;
+  virtual uint64_t capacity() const = 0;
+};
+
+/// An opt-in backing allocator, e.g. a pool whose large blocks have been
+/// registered with a device. All backing, including unused block capacity,
+/// must be charged to AsyncDataCache::allocator(). CPU caches use the ordinary
+/// allocator unless a factory is explicitly installed.
+class CacheAllocator {
+ public:
+  virtual ~CacheAllocator() = default;
+  /// Called outside shard locks. nullptr requests ordinary allocation.
+  virtual std::shared_ptr<CacheAllocation> allocate(uint64_t bytes) = 0;
+  /// Release empty backing blocks, outside shard locks. Returns actual freed
+  /// allocator capacity, not slice capacity or merely unregistered bytes.
+  virtual uint64_t reclaim(uint64_t targetBytes) = 0;
+  /// Called after entries are destroyed, with no readers or allocations in
+  /// flight. Release all backing while the allocator is still alive.
+  virtual void shutdown() noexcept = 0;
+};
 
 /// Represents a contiguous range of bytes cached from a file. This
 /// is the primary unit of access. These are typically owned via
@@ -229,6 +263,12 @@ class AsyncDataCacheEntry {
   /// Returns the allocated capacity in bytes for this entry's data,
   /// including any padding from the allocator.
   int64_t dataCapacity() const;
+
+  AsyncDataCache* cache() const;
+
+  const std::shared_ptr<CacheAllocation>& allocationOwner() const {
+    return allocationOwner_;
+  }
 
   /// Updates the data-type-specific size and padding fields in 'stats'.
   void updateDataStats(CacheStats& stats) const;
@@ -345,6 +385,10 @@ class AsyncDataCacheEntry {
   // Contiguous bytes allocated via allocateBytes. Populated when the entry is
   // created with contiguous=true and size >= kTinyDataSize.
   void* contiguousData_{nullptr};
+
+  // If present, contiguousData_ is a slice of this owner's backing, not an
+  // independent allocateBytes allocation.
+  std::shared_ptr<CacheAllocation> allocationOwner_;
 
   // Contains the cached data if this is much smaller than a MemoryAllocator
   // page (kTinyDataSize).
@@ -625,12 +669,21 @@ class CacheShard {
       : cache_(cache), maxWriteRatio_(maxWriteRatio) {}
 
   /// See AsyncDataCache::findOrCreate. If 'contiguous' is true, the
-  /// entry's data is allocated as a single contiguous region.
+  /// entry's data is allocated as a single contiguous region. With
+  /// kAllowSmaller, an existing shared entry that starts at 'key' but is
+  /// shorter than 'size' is returned as a valid prefix.
   CachePin findOrCreate(
       RawFileCacheKey key,
       uint64_t size,
       bool contiguous = false,
       folly::SemiFuture<bool>* readyFuture = nullptr);
+
+  CachePin findOrCreate(
+      RawFileCacheKey key,
+      uint64_t size,
+      bool contiguous,
+      folly::SemiFuture<bool>* readyFuture,
+      CacheEntrySizePolicy sizePolicy);
 
   /// Finds a cache entry for 'key'. Returns a shared-mode pin if the entry
   /// exists and is not exclusive. Returns an empty pin (inside optional) if
@@ -646,6 +699,11 @@ class CacheShard {
 
   /// Returns true if there is an entry for 'key'. Updates access time.
   bool exists(RawFileCacheKey key) const;
+
+  /// Returns an advisory size for planning adjacent loads. The entry may be
+  /// exclusive and may change or disappear immediately after this call.
+  /// Does not update access statistics or pin the entry.
+  std::optional<uint64_t> entrySizeForPlanning(RawFileCacheKey key) const;
 
   bool testingIsEvictable(RawFileCacheKey key) const;
 
@@ -672,7 +730,8 @@ class CacheShard {
       uint64_t bytesToFree,
       bool evictAllUnpinned,
       uint64_t bytesToAcquire,
-      AcquiredMemory& acquired);
+      AcquiredMemory& acquired,
+      uint64_t* pooledEvictedBytes = nullptr);
 
   /// Removes 'entry' from 'this'. Removes a possible promise from the entry
   /// inside the shard mutex and returns it so that it can be realized outside
@@ -731,7 +790,8 @@ class CacheShard {
   std::optional<CachePin> lookupLocked(
       RawFileCacheKey key,
       uint64_t size,
-      folly::SemiFuture<bool>* waitFuture);
+      folly::SemiFuture<bool>* waitFuture,
+      CacheEntrySizePolicy sizePolicy = CacheEntrySizePolicy::kRequireAtLeast);
 
   void tryAddFreeEntry(std::unique_ptr<AsyncDataCacheEntry>&& entry);
 
@@ -745,7 +805,8 @@ class CacheShard {
       AcquiredMemory& acquired,
       AcquiredMemory& toFree,
       int64_t& largeEvicted,
-      int64_t& tinyEvicted);
+      int64_t& tinyEvicted,
+      uint64_t& pooledEvicted);
 
   AsyncDataCache* const cache_;
   const double maxWriteRatio_;
@@ -798,6 +859,12 @@ class CacheShard {
 class AsyncDataCache : public memory::Cache {
  public:
   static constexpr int32_t kDefaultNumShards = 4;
+
+  using AllocatorFactory = std::shared_ptr<CacheAllocator> (*)(AsyncDataCache*);
+  /// Startup/test configuration. Existing caches lazily create their optional
+  /// backing allocator on the first subsequent allocation. nullptr disables
+  /// new admissions, without invalidating existing allocations.
+  static void setAllocatorFactory(AllocatorFactory factory);
 
   struct Options {
     Options(
@@ -893,6 +960,9 @@ class AsyncDataCache : public memory::Cache {
   /// nullptr and the pin is exclusive on some other pin, this is set to
   /// a future that is realized when the pin is no longer exclusive.
   /// When the future is realized, the caller may retry findOrCreate().
+  /// With kAllowSmaller, an existing shared entry that starts at 'key' but is
+  /// shorter than 'size' is returned as a valid prefix. The
+  /// caller is responsible for requesting the remaining suffix separately.
   /// runtime error with code kNoCacheSpace if there is no space to
   /// create the new entry after evicting any unpinned content.
   CachePin findOrCreate(
@@ -900,6 +970,13 @@ class AsyncDataCache : public memory::Cache {
       uint64_t size,
       bool contiguous = false,
       folly::SemiFuture<bool>* waitFuture = nullptr);
+
+  CachePin findOrCreate(
+      RawFileCacheKey key,
+      uint64_t size,
+      bool contiguous,
+      folly::SemiFuture<bool>* waitFuture,
+      CacheEntrySizePolicy sizePolicy);
 
   /// Finds a cache entry for 'key'. Returns a shared-mode pin if the entry
   /// exists and is not exclusive. Returns an empty pin (inside optional) if
@@ -915,6 +992,11 @@ class AsyncDataCache : public memory::Cache {
 
   /// Returns true if there is an entry for 'key'. Updates access time.
   bool exists(RawFileCacheKey key) const;
+
+  /// Returns an advisory size for planning adjacent loads. The entry may be
+  /// exclusive and may change or disappear immediately after this call.
+  /// Does not update access statistics or pin the entry.
+  std::optional<uint64_t> entrySizeForPlanning(RawFileCacheKey key) const;
 
   /// Returns true if the entry for 'key' exists and has been marked as
   /// immediately evictable (lastUse == 0). Returns false if entry does not
@@ -978,9 +1060,11 @@ class AsyncDataCache : public memory::Cache {
       const std::vector<RawFileCacheKey>& keys,
       const SizeFunc& sizeFunc,
       const ProcessPin& processPin,
-      bool contiguous = false) {
+      bool contiguous = false,
+      CacheEntrySizePolicy sizePolicy = CacheEntrySizePolicy::kRequireAtLeast) {
     for (size_t i = 0; i < keys.size(); ++i) {
-      auto pin = findOrCreate(keys[i], sizeFunc(i), contiguous);
+      auto pin =
+          findOrCreate(keys[i], sizeFunc(i), contiguous, nullptr, sizePolicy);
       if (pin.empty() || pin.checkedEntry()->isShared()) {
         continue;
       }
@@ -1004,12 +1088,17 @@ class AsyncDataCache : public memory::Cache {
       const folly::F14FastSet<uint64_t>& filesToRemove,
       folly::F14FastSet<uint64_t>& filesRetained);
 
-  /// Drops all unpinned entries. Pins stay valid.
+  /// Drops all unpinned entries. Pins stay valid. Optional backing pools may
+  /// retain empty prepared blocks; shrink() releases this capacity as well.
   ///
   /// NOTE: it is used by testing and Prestissimo server operation.
   void clear();
 
  private:
+  std::shared_ptr<CacheAllocation> allocateOwned(uint64_t bytes);
+  uint64_t reclaimBacking(uint64_t targetBytes);
+  void shutdownBacking() noexcept;
+
   // True if acquired bytes plus available allocator capacity is enough
   // for 'requestBytes'.
   bool canTryAllocate(uint64_t requestBytes, const AcquiredMemory& acquired)
@@ -1051,6 +1140,9 @@ class AsyncDataCache : public memory::Cache {
   CacheStats stats_;
 
   std::function<void(const AsyncDataCacheEntry&)> verifyHook_;
+  std::mutex backingMutex_;
+  std::shared_ptr<CacheAllocator> backingAllocator_;
+  std::atomic<bool> hasBackingAllocator_{false};
   // Count of skipped saves to 'ssdCache_' due to 'ssdCache_' being
   // busy with write.
   tsan_atomic<int32_t> numSkippedSaves_{0};

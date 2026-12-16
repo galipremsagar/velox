@@ -456,8 +456,9 @@ TEST_F(CudfWindowTest, rowNumberMultiBatch) {
   AssertQueryBuilder(plan).assertResults(expected);
 }
 
-// Multi-column ORDER BY covered in follow-on PR (requires cuDF upgrade).
-TEST_F(CudfWindowTest, DISABLED_multiFunctionPartitionOrder) {
+// Patch 98-operators: a multi-column ORDER BY ranks over a struct of the
+// sort keys; this plan was disabled until then.
+TEST_F(CudfWindowTest, multiFunctionPartitionOrder) {
   // Same shape as valuesRowsStreamingWindowBuild (CPU) but non-streaming window
   // and explicit expected vectors (no DuckDB runner).
   auto data = makeRowVector(
@@ -2196,6 +2197,245 @@ TEST_F(CudfWindowTest, castInWindowArgFallsBack) {
         AssertQueryBuilder(plan).copyResults(pool()),
         "Replacement with cuDF operator failed");
   }
+}
+
+// Patch 98-operators: the GPU and CPU results of 'plan' agree. The CPU run
+// turns the cuDF driver adapter off for the query; every output column is
+// sorted by the caller so that the two orders match.
+void assertWindowMatchesCpu(
+    const core::PlanNodePtr& plan,
+    memory::MemoryPool* pool) {
+  auto gpuResult = AssertQueryBuilder(plan).copyResults(pool);
+  auto cpuResult =
+      AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfConfig::kCudfEnabled, "false")
+          .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, "true")
+          .copyResults(pool);
+  facebook::velox::test::assertEqualVectors(cpuResult, gpuResult);
+}
+
+// Patch 98-operators: rank, dense_rank and row_number over two and three
+// sort keys of mixed types, directions and null orders, with ties on the
+// leading keys, NULL keys, an empty string key and a NULL partition. Ranks
+// tie exactly on the rows equal on every key; row_number orders by a third,
+// unique key so that both engines number the peers the same way. Every
+// window node carries one ORDER BY, as a WindowNode must.
+TEST_F(CudfWindowTest, multiColumnOrderByRanksMatchCpu) {
+  auto data = makeRowVector(
+      {"p", "a", "b", "c"},
+      {
+          makeNullableFlatVector<int32_t>(
+              {1, 1, 1, 1, 1, 1, 2, 2, 2, 2, std::nullopt, std::nullopt}),
+          makeNullableFlatVector<int64_t>(
+              {1,
+               1,
+               1,
+               2,
+               std::nullopt,
+               std::nullopt,
+               5,
+               5,
+               std::nullopt,
+               7,
+               1,
+               1}),
+          makeNullableFlatVector<std::string>(
+              {"x",
+               "x",
+               "y",
+               "a",
+               std::nullopt,
+               "b",
+               "q",
+               std::nullopt,
+               "q",
+               "",
+               "z",
+               "z"}),
+          makeFlatVector<double>(
+              {1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5}),
+      });
+
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .window(
+              {"rank() over (partition by p order by a desc nulls last, b asc nulls first) as r1",
+               "dense_rank() over (partition by p order by a desc nulls last, b asc nulls first) as d1"})
+          .window(
+              {"rank() over (partition by p order by a asc nulls first, b desc nulls last) as r2",
+               "dense_rank() over (partition by p order by a asc nulls first, b desc nulls last) as d2"})
+          .window({"row_number() over (partition by p order by a, b desc, c) as rn"})
+          .window({"rank() over (order by a nulls last, b, c desc) as r3"})
+          .window({"dense_rank() over (order by b desc nulls first, a) as d3"})
+          .orderBy(
+              {"p NULLS FIRST",
+               "a NULLS FIRST",
+               "b NULLS FIRST",
+               "c",
+               "r1",
+               "d1",
+               "r2",
+               "d2",
+               "rn",
+               "r3",
+               "d3"},
+              false)
+          .planNode();
+  assertWindowMatchesCpu(plan, pool());
+}
+
+// Patch 98-operators: the default RANGE frame (UNBOUNDED PRECEDING to CURRENT
+// ROW) reaches to the last peer of the current row, and the peers of a
+// multi-column ORDER BY are the rows equal on every key: rows that tie on the
+// first key alone (a = 1: b = "x", "x", "y") must not be peers. The frames
+// order by the dense rank of the keys on the GPU.
+TEST_F(CudfWindowTest, multiColumnOrderByRangeFramesMatchCpu) {
+  auto data = makeRowVector(
+      {"p", "a", "b", "v"},
+      {
+          makeNullableFlatVector<int32_t>(
+              {1, 1, 1, 1, 1, 1, 2, 2, 2, std::nullopt, std::nullopt}),
+          makeNullableFlatVector<int64_t>(
+              {1, 1, 1, 2, std::nullopt, std::nullopt, 5, 5, 5, 1, 1}),
+          makeNullableFlatVector<std::string>(
+              {"x", "x", "y", "a", std::nullopt, "b", "q", "q", "r", "z", "z"}),
+          makeNullableFlatVector<int64_t>(
+              {10, 20, 30, 40, 50, std::nullopt, 70, 80, 90, 100, 110}),
+      });
+
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .window(
+              {"sum(v) over (partition by p order by a, b) as sum_ab",
+               "count(v) over (partition by p order by a, b) as count_ab",
+               "min(v) over (partition by p order by a, b) as min_ab",
+               "max(v) over (partition by p order by a, b) as max_ab",
+               "first_value(v) over (partition by p order by a, b) as first_ab",
+               "last_value(v) over (partition by p order by a, b) as last_ab"})
+          .window(
+              {"sum(v) over (partition by p order by a desc nulls last, b) as sum_desc",
+               "count(*) over (partition by p order by a desc nulls last, b) as count_all"})
+          .window(
+              {"sum(v) over (order by a nulls first, b nulls first) as sum_global",
+               "last_value(v) over (order by a nulls first, b nulls first) as last_global"})
+          .window(
+              {"sum(v) over (partition by p order by a, b range between unbounded preceding and unbounded following) as sum_all"})
+          .orderBy(
+              {"p NULLS FIRST",
+               "a NULLS FIRST",
+               "b NULLS FIRST",
+               "v NULLS FIRST",
+               "sum_ab",
+               "count_ab",
+               "min_ab",
+               "max_ab",
+               "first_ab",
+               "last_ab",
+               "sum_desc",
+               "count_all",
+               "sum_global",
+               "last_global",
+               "sum_all"},
+              false)
+          .planNode();
+  assertWindowMatchesCpu(plan, pool());
+}
+
+// Patch 98-operators: lag, lead and ROWS frames under a multi-column ORDER BY
+// whose last key is unique, so that the row order within a partition is the
+// same on both engines.
+TEST_F(CudfWindowTest, multiColumnOrderByRowsFramesMatchCpu) {
+  auto data = makeRowVector(
+      {"p", "a", "b", "c", "v"},
+      {
+          makeFlatVector<int32_t>({1, 1, 1, 1, 1, 2, 2, 2, 2}),
+          makeNullableFlatVector<int64_t>(
+              {1, 1, 1, 2, std::nullopt, 5, 5, std::nullopt, 7}),
+          makeNullableFlatVector<std::string>(
+              {"x", "x", "y", "a", std::nullopt, "q", std::nullopt, "q", "r"}),
+          makeFlatVector<int32_t>({1, 2, 3, 4, 5, 6, 7, 8, 9}),
+          makeNullableFlatVector<int64_t>(
+              {10, 20, 30, 40, 50, 60, std::nullopt, 80, 90}),
+      });
+
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .window(
+              {"lag(v) over (partition by p order by a, b, c) as lag_v",
+               "lead(v, 2) over (partition by p order by a, b, c) as lead_v",
+               "first_value(v) over (partition by p order by a, b, c rows between unbounded preceding and 1 preceding) as first_rows"})
+          .window(
+              {"sum(v) over (partition by p order by a desc nulls last, b, c rows between 1 preceding and current row) as sum_rows",
+               "count(v) over (partition by p order by a desc nulls last, b, c rows between current row and 2 following) as count_rows",
+               "row_number() over (partition by p order by a desc nulls last, b, c) as rn"})
+          .orderBy({"p", "c"}, false)
+          .planNode();
+  assertWindowMatchesCpu(plan, pool());
+}
+
+// Patch 98-operators: a multi-column ORDER BY with an ARRAY key, bare or as
+// the field of a ROW key, stays on the CPU (cuDF's rank scans refuse a list
+// anywhere in the struct of keys), with the reason named, and so does a
+// single ARRAY or ROW(ARRAY) key that a rank function or a RANGE frame
+// consults; the adapter declines each plan (this fixture allows no CPU
+// fallback). Two scalar keys run on the GPU, the ARRAY and ROW columns riding
+// along.
+TEST_F(CudfWindowTest, multiColumnOrderByArrayKeyStaysOnCpu) {
+  auto data = makeRowVector(
+      {"p", "a", "b", "arr", "r"},
+      {makeFlatVector<int32_t>({1, 1}),
+       makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<int64_t>({4, 3}),
+       makeArrayVector<int64_t>({{1}, {2}}),
+       makeRowVector({"x"}, {makeArrayVector<int64_t>({{1}, {2}})})});
+  const auto windowNodeOf = [](const core::PlanNodePtr& plan) {
+    auto windowNode = std::dynamic_pointer_cast<const core::WindowNode>(plan);
+    VELOX_CHECK_NOT_NULL(windowNode);
+    return windowNode;
+  };
+
+  const std::vector<std::pair<std::string, std::string>> declined = {
+      {"rank() over (partition by p order by a, arr)",
+       "Multi-column ORDER BY key arr"},
+      {"row_number() over (partition by p order by a, r)",
+       "Multi-column ORDER BY key r"},
+      {"sum(a) over (partition by p order by arr, b)",
+       "Multi-column ORDER BY key arr"},
+      {"rank() over (partition by p order by arr)", "ORDER BY key arr"},
+      {"sum(a) over (partition by p order by r)", "ORDER BY key r"},
+  };
+  for (const auto& [function, expectedReason] : declined) {
+    SCOPED_TRACE(function);
+    auto plan = PlanBuilder().values({data}).window({function}).planNode();
+    std::string reason;
+    EXPECT_FALSE(
+        cudf_velox::CudfWindow::canRunOnGPU(*windowNodeOf(plan), &reason));
+    EXPECT_NE(reason.find(expectedReason), std::string::npos) << reason;
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan).copyResults(pool()),
+        "Replacement with cuDF operator failed");
+  }
+
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .window({"rank() over (partition by p order by a desc, b)"})
+                  .planNode();
+  std::string reason;
+  EXPECT_TRUE(
+      cudf_velox::CudfWindow::canRunOnGPU(*windowNodeOf(plan), &reason))
+      << reason;
+  auto expected = makeRowVector(
+      {"p", "a", "b", "arr", "r", "w0"},
+      {makeFlatVector<int32_t>({1, 1}),
+       makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<int64_t>({4, 3}),
+       makeArrayVector<int64_t>({{1}, {2}}),
+       makeRowVector({"x"}, {makeArrayVector<int64_t>({{1}, {2}})}),
+       makeFlatVector<int64_t>({2, 1})});
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 } // namespace

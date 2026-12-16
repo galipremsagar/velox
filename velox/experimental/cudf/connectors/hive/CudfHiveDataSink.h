@@ -27,6 +27,7 @@
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/type/Type.h"
 
+#include <cudf/io/data_sink.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/types.hpp>
@@ -44,18 +45,30 @@ class LocationHandle : public ISerializable {
   enum class TableType {
     /// Write to a new table to be created.
     kNew,
+    /// Patch 31: append a file to an existing (unpartitioned) table.
+    kExisting,
   };
 
+  /// @param writePath Patch 31: directory the running writer writes into
+  /// (Presto's staging directory when it uses one); defaults to targetPath.
   LocationHandle(
       std::string targetPath,
       TableType tableType,
-      std::string targetFileName = "")
+      std::string targetFileName = "",
+      std::string writePath = "")
       : targetPath_(std::move(targetPath)),
         targetFileName_(std::move(targetFileName)),
-        tableType_(tableType) {}
+        tableType_(tableType),
+        writePath_(writePath.empty() ? targetPath_ : std::move(writePath)) {}
 
   const std::string& targetPath() const {
     return targetPath_;
+  }
+
+  /// Patch 31: directory written to before the commit (== targetPath when no
+  /// staging directory is used).
+  const std::string& writePath() const {
+    return writePath_;
   }
 
   const std::string& targetFileName() const {
@@ -85,6 +98,8 @@ class LocationHandle : public ISerializable {
   const std::string targetFileName_;
   // Whether the table to be written is new, already existing or temporary.
   const TableType tableType_;
+  // Patch 31: staging directory for the file being written.
+  const std::string writePath_;
 };
 
 /// Parameters for Hive writers.
@@ -92,6 +107,7 @@ class CudfHiveWriterParameters {
  public:
   enum class UpdateMode {
     kNew, // Write files to a new directory.
+    kAppend, // Patch 31: append files to an existing directory.
   };
 
   /// @param updateMode Write the files to a new directory, or append to an
@@ -125,6 +141,8 @@ class CudfHiveWriterParameters {
     switch (updateMode) {
       case UpdateMode::kNew:
         return "NEW";
+      case UpdateMode::kAppend:
+        return "APPEND";
       default:
         VELOX_UNSUPPORTED("Unsupported update mode.");
     }
@@ -291,7 +309,18 @@ class CudfHiveDataSink : public DataSink {
       CommitStrategy commitStrategy,
       const std::shared_ptr<const CudfHiveConfig>& parquetConfig);
 
+  /// Patch 31d: finalises (or leaks) a writer that is still open when the
+  /// sink is destroyed without close()/abort(); never throws.
+  ~CudfHiveDataSink() override;
+
   void appendData(RowVectorPtr input) override;
+
+  /// Patch 31e: device-resident input in writer-input column order; the
+  /// columns are selected in target order (table_view permutation) and
+  /// written.
+  void appendDeviceData(
+      RowVectorPtr input,
+      const std::vector<column_index_t>& inputMapping) override;
 
   bool finish() override;
 
@@ -335,6 +364,14 @@ class CudfHiveDataSink : public DataSink {
   void closeInternal();
   void makeWriterOptions(CudfHiveWriterParameters writerParameters);
 
+  // Patch 31e: common tail of appendData()/appendDeviceData(): sync, create
+  // the writer on the first batch, write, account.
+  void writeTable(
+      const cudf::table_view& view,
+      cuda::stream_ref stream,
+      uint64_t inputBytes,
+      vector_size_t numRows);
+
   const RowTypePtr inputType_;
   const std::shared_ptr<const CudfHiveInsertTableHandle> insertTableHandle_;
   const ConnectorQueryCtx* const connectorQueryCtx_;
@@ -343,6 +380,15 @@ class CudfHiveDataSink : public DataSink {
   const common::SpillConfig* const spillConfig_;
   const uint64_t sortWriterFinishTimeSliceLimitMs_{0};
   State state_{State::kRunning};
+
+  // Patch 31: byte-counting file sink the cuDF writer writes through, the
+  // path it writes to, and the IO totals (kept after the sink is closed).
+  // Patch 31d: declared before writer_ so the sink outlives the writer even
+  // when members are destroyed implicitly.
+  std::unique_ptr<cudf::io::data_sink> fileSink_;
+  std::string writeFilePath_;
+  mutable int64_t writtenBytes_{0};
+  mutable int64_t writeIoTimeUs_{0};
 
   // Below are structures for partitions from all inputs. writerInfo_ and
   // writers_ are both indexed by partitionId.
@@ -354,6 +400,9 @@ class CudfHiveDataSink : public DataSink {
 
   // IO statistics collected for writer.
   std::shared_ptr<io::IoStatistics> ioStatistics_;
+
+  // Patch 31: refreshes writtenBytes_ / writeIoTimeUs_ from fileSink_.
+  void refreshIoStats() const;
 };
 
 FOLLY_ALWAYS_INLINE std::ostream& operator<<(

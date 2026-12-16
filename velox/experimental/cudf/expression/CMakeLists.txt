@@ -25,16 +25,33 @@ add_library(
   ArrayAccessFunctions.cpp
   AstExpression.cpp
   CommonFunctions.cpp
+  ConstantExpression.cpp
   DateTruncFunction.cpp
   DecimalExpressionKernels.cpp
   DecimalExpressionKernelsGpu.cu
   ExpressionEvaluator.cpp
+  InListFunction.cpp # Patch 145
   JitExpression.cpp
+  LambdaFunctions.cpp
   NullMask.cpp
   PrestoFunctions.cpp
+  prestosql/AotFunctionKernels.cu
+  prestosql/ArrayFunctions.cpp
   prestosql/ArrayJoinFunction.cpp
   prestosql/DateAddFunction.cpp
   prestosql/DatePlusIntervalFunction.cpp
+  prestosql/DateTimeArithmeticFunctions.cpp
+  prestosql/DateTimeFormatFunctions.cpp
+  prestosql/FirstMatchCaseExpression.cpp
+  prestosql/FromBaseFunction.cpp
+  prestosql/HashFunctions.cpp # Patch 130
+  prestosql/Iso8601Functions.cpp
+  prestosql/JsonFunctions.cpp
+  prestosql/LookupCaseFunction.cpp
+  prestosql/MapFunctions.cpp
+  prestosql/SequenceFunction.cpp
+  prestosql/StringFunctions.cpp
+  prestosql/TimestampWithTimeZoneFunctions.cpp
   prestosql/UnixtimeFunctions.cpp
   SparkFunctions.cpp
   sparksql/DateAddFunction.cpp
@@ -53,6 +70,8 @@ target_link_libraries(
     velox_cudf_vector
     velox_exception
     velox_expression
+    velox_functions_json
+    velox_type_tz
 )
 
 target_compile_options(velox_cudf_expression PRIVATE -Wno-missing-field-initializers)

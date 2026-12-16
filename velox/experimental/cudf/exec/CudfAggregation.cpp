@@ -15,11 +15,13 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfAggregation.h"
 #include "velox/experimental/cudf/exec/CudfGroupby.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 
 #include "velox/core/Expressions.h"
 #include "velox/exec/Aggregate.h"
@@ -27,18 +29,28 @@
 #include "velox/expression/SignatureBinder.h"
 
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 
 namespace facebook::velox::cudf_velox {
 
 bool isCountFunctionName(std::string_view kind) {
   auto prefix = CudfConfig::getInstance().functionNamePrefix;
-  return kind.rfind(prefix + "count", 0) == 0;
+  if (kind.rfind(prefix + "count", 0) != 0) {
+    return false;
+  }
+  // Patch 68: count_if is a sum of a boolean, not a count.
+  return kind.rfind(prefix + "count_if", 0) != 0;
 }
 
 CountInputKind getCountInputKind(
@@ -80,6 +92,21 @@ core::AggregationNode::Step getCompanionStep(
   }
 
   return step;
+}
+
+// Patch 65: the aggregates that take a TIMESTAMP WITH TIME ZONE input as the
+// packed INT64 the GPU holds it in (see canAggregationBeEvaluatedByRegistry).
+bool isTimestampWithTimeZonePassThroughAggregate(const std::string& name) {
+  for (const auto suffix : {"min", "max", "count"}) {
+    if (name == suffix) {
+      return true;
+    }
+    const std::string dotted = std::string(".") + suffix;
+    if (name.size() > dotted.size() && name.ends_with(dotted)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::string getOriginalName(const std::string& kind) {
@@ -153,9 +180,12 @@ bool isCompanionAggregateName(std::string const& kind) {
 bool isSupportedZeroColumnAggregation(
     const core::AggregationNode& aggregationNode) {
   // Zero-column input: only global prefixed `count` aggregates (same as
-  // createAggregator). No GROUP BY keys.
+  // createAggregator). No GROUP BY keys. Patch 79: also the global aggregation
+  // with no aggregates at all (Aggregate[] => [], one row of no columns for a
+  // non-empty input: the presence test Presto plans for EXISTS and scalar
+  // subqueries; 42 of 500 sampled telemetry queries, 70k production runs a
+  // day, kept it on the CPU with a conversion on both sides).
   return aggregationNode.groupingKeys().empty() &&
-      !aggregationNode.aggregates().empty() &&
       std::all_of(
              aggregationNode.aggregates().begin(),
              aggregationNode.aggregates().end(),
@@ -218,11 +248,98 @@ std::unique_ptr<cudf::column> maskToValidityColumn(
       nullCount);
 }
 
+std::vector<std::unique_ptr<cudf::column>> gatherAtArgIndex(
+    cudf::table_view const& payload,
+    cudf::column_view const& argIndex,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  VELOX_CHECK(
+      argIndex.type().id() == cudf::type_id::INT32,
+      "ARGMAX/ARGMIN results are INT32 row indices");
+  VELOX_CHECK_EQ(argIndex.offset(), 0);
+  // libcudf's own MIN/MAX-via-ARGMIN pattern: view the indices without their
+  // null mask, since a nullable gather map is refused, and let the gather
+  // nullify the sentinel -1 (negative indices are not wrapped).
+  const cudf::column_view indices(
+      cudf::data_type{cudf::type_id::INT32},
+      argIndex.size(),
+      argIndex.head(),
+      /*null_mask=*/nullptr,
+      /*null_count=*/0);
+  auto gathered = cudf::gather(
+      payload,
+      indices,
+      cudf::out_of_bounds_policy::NULLIFY,
+      cudf::negative_index_policy::NOT_ALLOWED,
+      stream,
+      cudf::memory_resources{mr, get_temp_mr()});
+  auto columns = gathered->release();
+  if (argIndex.null_count() == 0) {
+    return columns;
+  }
+  // A NULL index whose word is in range addresses a row the group skipped,
+  // and the gather returned that row's value: AND the index validity into
+  // every gathered column so the group's result is NULL.
+  for (auto& column : columns) {
+    std::vector<cudf::column_view> masked{column->view(), argIndex};
+    auto [nullMask, nullCount] = cudf::bitmask_and(
+        cudf::table_view{masked},
+        stream,
+        cudf::memory_resources{mr, get_temp_mr()});
+    column->set_null_mask(std::move(nullMask), nullCount);
+    // A list or struct set to NULL after the fact keeps its elements; cuDF
+    // wants them gone.
+    if (cudf::is_nested(column->type()) &&
+        cudf::has_nonempty_nulls(column->view(), stream)) {
+      column = cudf::purge_nonempty_nulls(column->view(), stream, mr);
+    }
+  }
+  return columns;
+}
+
+std::unique_ptr<cudf::column> replaceNanCompareKeys(
+    cudf::column_view const& compare,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  switch (compare.type().id()) {
+    case cudf::type_id::FLOAT32: {
+      cudf::numeric_scalar<float> infinity(
+          std::numeric_limits<float>::infinity(),
+          /*is_valid=*/true,
+          stream,
+          get_temp_mr());
+      return cudf::replace_nans(compare, infinity, stream, mr);
+    }
+    case cudf::type_id::FLOAT64: {
+      cudf::numeric_scalar<double> infinity(
+          std::numeric_limits<double>::infinity(),
+          /*is_valid=*/true,
+          stream,
+          get_temp_mr());
+      return cudf::replace_nans(compare, infinity, stream, mr);
+    }
+    default:
+      return nullptr;
+  }
+}
+
+std::string aggregateInputTypeNames(const core::CallTypedExpr& call) {
+  std::string names;
+  for (const auto& input : call.inputs()) {
+    if (!names.empty()) {
+      names += ", ";
+    }
+    names += input->type()->toString();
+  }
+  return names;
+}
+
 std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
     core::AggregationNode const& aggregationNode,
     core::AggregationNode::Step step,
     TypePtr const& outputType,
     std::vector<VectorPtr> const& constants,
+    std::vector<std::vector<uint32_t>> const& inputIndices,
     std::vector<std::optional<uint32_t>> const& maskChannels) {
   const auto numKeys = aggregationNode.groupingKeys().size();
 
@@ -245,10 +362,21 @@ std::vector<ResolvedAggregateInfo> resolveAggregateInfos(
       maskIndex = maskChannels[i];
     }
 
+    // Patch 119: the channel builder's indices when given; otherwise the
+    // aggregators run over the buffered states, grouping keys followed by one
+    // state column per aggregate.
+    std::vector<uint32_t> indices;
+    if (i < inputIndices.size() && !inputIndices[i].empty()) {
+      indices = inputIndices[i];
+    } else {
+      indices.push_back(static_cast<uint32_t>(numKeys + i));
+    }
+
     params.emplace_back(
         companionStep,
         aggregate.call->name(),
-        static_cast<uint32_t>(numKeys + i),
+        indices.front(),
+        indices,
         constants[i],
         resultType,
         isCountFunctionName(aggregate.call->name())
@@ -267,6 +395,7 @@ AggregationInputChannels buildAggregationInputChannels(
     std::vector<column_index_t> const& groupingKeyInputChannels) {
   AggregationInputChannels result;
   result.constants.resize(aggregationNode.aggregates().size());
+  result.inputIndices.resize(aggregationNode.aggregates().size());
   result.channels.reserve(
       groupingKeyInputChannels.size() + aggregationNode.aggregates().size());
   result.channels.insert(
@@ -294,15 +423,28 @@ AggregationInputChannels buildAggregationInputChannels(
       }
     }
 
-    VELOX_CHECK(aggInputs.size() <= 1);
     if (aggInputs.empty()) {
       aggInputs.push_back(fallbackChannel);
     }
+    // Patch 119: one constant is kept per aggregate, and it stands in for the
+    // whole input; an aggregate of several inputs with a constant among them
+    // is declined at validation (canAggregationBeEvaluatedByRegistry).
+    VELOX_CHECK(
+        aggInputs.size() == 1 || result.constants[i] == nullptr,
+        "An aggregate of several inputs cannot take a constant: {}",
+        aggregate.call->toString());
 
     VELOX_NYI_CHECK(
         !aggregate.distinct, "De-dup before aggregation is not yet supported");
 
-    result.channels.push_back(aggInputs[0]);
+    // Patch 119: every input gets a channel, in call order, so max_by(v, c)
+    // sees its value and its compare key; the mask channels follow all of
+    // them.
+    for (const auto channel : aggInputs) {
+      result.inputIndices[i].push_back(
+          static_cast<uint32_t>(result.channels.size()));
+      result.channels.push_back(channel);
+    }
   }
 
   // Append a mask channel for each masked aggregate whose (companion) step is
@@ -385,15 +527,10 @@ void setupGroupingKeyChannelProjections(
       groupingKeyOutputChannels.begin(), groupingKeyOutputChannels.end(), 0);
 }
 
-bool matchTypedCallAgainstSignatures(
-    const core::CallTypedExpr& call,
+bool matchArgTypesAgainstSignatures(
+    const std::vector<TypePtr>& argTypes,
     const std::vector<exec::FunctionSignaturePtr>& sigs) {
-  const auto n = call.inputs().size();
-  std::vector<TypePtr> argTypes;
-  argTypes.reserve(n);
-  for (const auto& input : call.inputs()) {
-    argTypes.push_back(input->type());
-  }
+  const auto n = argTypes.size();
   for (const auto& sig : sigs) {
     std::vector<Coercion> coercions(n);
     exec::SignatureBinder binder(*sig, argTypes, TypeCoercer::defaults());
@@ -407,6 +544,32 @@ bool matchTypedCallAgainstSignatures(
     return true;
   }
   return false;
+}
+
+bool matchTypedCallAgainstSignatures(
+    const core::CallTypedExpr& call,
+    const std::vector<exec::FunctionSignaturePtr>& sigs) {
+  std::vector<TypePtr> argTypes;
+  argTypes.reserve(call.inputs().size());
+  for (const auto& input : call.inputs()) {
+    argTypes.push_back(input->type());
+  }
+  return matchArgTypesAgainstSignatures(argTypes, sigs);
+}
+
+// Patch 65: the signatures of min, max and count are written for the types
+// cuDF compares; a TIMESTAMP WITH TIME ZONE input binds them as the BIGINT it
+// is held as.
+bool matchZonedTimestampCallAsBigint(
+    const core::CallTypedExpr& call,
+    const std::vector<exec::FunctionSignaturePtr>& sigs) {
+  std::vector<TypePtr> argTypes;
+  argTypes.reserve(call.inputs().size());
+  for (const auto& input : call.inputs()) {
+    argTypes.push_back(
+        isTimestampWithTimeZoneType(input->type()) ? BIGINT() : input->type());
+  }
+  return matchArgTypesAgainstSignatures(argTypes, sigs);
 }
 
 bool canAggregationBeEvaluatedByRegistry(
@@ -436,10 +599,61 @@ bool canAggregationBeEvaluatedByRegistry(
     return false;
   }
 
+  // Patch 119: an aggregate of several inputs with a constant among them stays
+  // on the CPU: the channel builder keeps one constant per aggregate and puts
+  // the first grouping key in the constant's place, and canExprRunOnGpu
+  // accepts a bare constant, so this is the gate (max_by(x, 1), a constant
+  // compare key, 9 telemetry queries).
+  if (call.inputs().size() > 1 &&
+      std::any_of(
+          call.inputs().begin(), call.inputs().end(), [](const auto& arg) {
+            return dynamic_cast<const core::ConstantTypedExpr*>(arg.get()) !=
+                nullptr;
+          })) {
+    return false;
+  }
+
+  // Patch 119: max_by and min_by run on the GPU in their two-argument form
+  // alone; the N-ary max_by(x, y, n) binds none of the signatures below, and
+  // its raw input count says so at every step.
+  const auto prefix = CudfConfig::getInstance().functionNamePrefix;
+  const bool isMinMaxBy =
+      originalName == prefix + "max_by" || originalName == prefix + "min_by";
+  if (isMinMaxBy && !rawInputTypes.empty() && rawInputTypes.size() != 2) {
+    return false;
+  }
+
+  // The aggregate reads each input as a cuDF value, so its type must be one
+  // cuDF holds: a TIMESTAMP WITH TIME ZONE a GPU projection gives is a packed
+  // INT64 whose comparison by instant only the CPU implements. Patch 65: min
+  // and max are the exception, since the instant sits in the high bits of the
+  // packed value (the zone in the low 12), so the packed order is the order of
+  // the instants and the GPU returns the value the CPU returns, apart from the
+  // zone it reports for two equal instants in different zones; count reads no
+  // value.
+  const bool zonedTimestampPassesThrough =
+      isTimestampWithTimeZonePassThroughAggregate(originalName);
+  for (const auto& input : call.inputs()) {
+    if (!isTypeSupportedByCudf(input->type()) &&
+        !(zonedTimestampPassesThrough &&
+          isTimestampWithTimeZoneType(input->type()))) {
+      return false;
+    }
+  }
+
   // Validate against step-specific signatures from registry. A type variable
   // in a signature binds any type, so the result must still be one cuDF holds.
-  return matchTypedCallAgainstSignatures(call, stepIt->second) &&
-      isTypeSupportedByCudf(call.type());
+  const bool hasZonedInput =
+      std::any_of(call.inputs().begin(), call.inputs().end(), [](auto& in) {
+        return isTimestampWithTimeZoneType(in->type());
+      });
+  const bool matches = zonedTimestampPassesThrough && hasZonedInput
+      ? matchZonedTimestampCallAsBigint(call, stepIt->second)
+      : matchTypedCallAgainstSignatures(call, stepIt->second);
+  return matches &&
+      (isTypeSupportedByCudf(call.type()) ||
+       (zonedTimestampPassesThrough &&
+        isTimestampWithTimeZoneType(call.type())));
 }
 
 bool canBeEvaluatedByCudf(
@@ -499,6 +713,11 @@ bool canGroupingKeysBeEvaluatedByCudf(
     memory::MemoryPool* pool) {
   // Check grouping key expressions (with expansion)
   for (const auto& groupingKey : groupingKeys) {
+    // Patch 65: a TIMESTAMP WITH TIME ZONE groups by its instant on the CPU;
+    // cuDF would group by the packed value, zone included.
+    if (isTimestampWithTimeZoneType(groupingKey->type())) {
+      return false;
+    }
     auto expandedKey = expandFieldReference(groupingKey, sourceNode);
     if (!canExprRunOnGpu(expandedKey, queryCtx, pool)) {
       return false;

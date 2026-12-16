@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/ArrayAccessFunctions.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -32,6 +33,7 @@
 #include <cudf/filling.hpp>
 #include <cudf/lists/count_elements.hpp>
 #include <cudf/lists/extract.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -39,6 +41,9 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
+
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <limits>
 #include <memory>
@@ -48,6 +53,13 @@
 
 namespace facebook::velox::cudf_velox {
 namespace {
+
+// The device resource for intermediates that do not outlive the call (what
+// CudfNoDefaults.h get_temp_mr() returns; this file does not include that
+// header).
+rmm::device_async_resource_ref temporaryResource() {
+  return rmm::mr::get_current_device_resource_ref();
+}
 
 int64_t readConstantIntegralValue(
     const core::ConstantTypedExpr& expr,
@@ -448,16 +460,16 @@ void validateConstantIndex(
   }
 }
 
-std::unique_ptr<cudf::column> makeRepeatedArrayColumn(
+// A one-row lists column holding the constant array of 'arrayVector'.
+//
+// CudfFunction::eval receives columns only for non literal inputs. For a
+// constant array literal like subscript(array[1, 1, 0], groupid + 1), the
+// array side is not present in inputColumns. Only the single Velox array value
+// crosses to the device.
+std::unique_ptr<cudf::column> makeLiteralArrayColumn(
     const velox::VectorPtr& arrayVector,
-    cudf::size_type size,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  // CudfFunction::eval receives columns only for non literal inputs. For a
-  // constant array literal like subscript(array[1, 1, 0], groupid + 1), the
-  // array side is not present in inputColumns. Convert only the single Velox
-  // array value to cuDF, then repeat it on GPU to match the number of index
-  // rows.
   auto literalArray =
       BaseVector::create(arrayVector->type(), 1, arrayVector->pool());
   SelectivityVector singleRow(1);
@@ -475,12 +487,102 @@ std::unique_ptr<cudf::column> makeRepeatedArrayColumn(
       with_arrow::toCudfTable(rowVector, arrayVector->pool(), stream, mr);
   auto columns = table->release();
   VELOX_CHECK_EQ(columns.size(), 1);
+  return std::move(columns[0]);
+}
 
+// The constant array of 'literal' (a one-row lists column) once per index
+// row: the general form of a constant-array access, which costs the array's
+// element count times the rows in elements. gatherFromConstantArray() below
+// replaces it wherever the array has elements.
+std::unique_ptr<cudf::column> makeRepeatedArrayColumn(
+    cudf::column_view const& literal,
+    cudf::size_type size,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
   auto repeatedTable =
-      cudf::repeat(cudf::table_view{{columns[0]->view()}}, size, stream, mr);
+      cudf::repeat(cudf::table_view{{literal}}, size, stream, mr);
   auto repeatedColumns = repeatedTable->release();
   VELOX_CHECK_EQ(repeatedColumns.size(), 1);
   return std::move(repeatedColumns[0]);
+}
+
+// Patch 113: an access to a constant array by a per-row index gathers the
+// array's elements by the index instead of repeating the whole array once per
+// row. 'elements' are the K (> 0) elements of the constant array. The repeated
+// form builds K elements per row (element_at(ARRAY[<24 strings>], i) over 10M
+// rows: 240M strings) only to extract one of each copy; on the telemetry
+// workload (13,529 of the 15,809 queries index a 13, 16 or 24 element string
+// literal this way, up to seven times per query) that copy was the largest
+// device allocation of the query and most of its kernel time.
+//
+// The index rules stay those of normalizeAndValidateIndices() (the policy's
+// index origin, its errors, and which indices give NULL), which sees K as the
+// size of every row's array. Its result follows the cudf::lists
+// extract_list_element convention: a zero-based index, negative from the end
+// where the policy counts from the end, NULL or out of [-K, K) for a NULL
+// result. The gather map is that index with the from-the-end values wrapped
+// and every NULL-result row sent to K, one past the elements, which the
+// NULLIFY gather turns into NULL.
+std::unique_ptr<cudf::column> gatherFromConstantArray(
+    cudf::column_view const& elements,
+    cudf::column_view const& rawIndexView,
+    const ArrayAccessPolicy& policy,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  auto tempMr = temporaryResource();
+  const auto numElements = elements.size();
+  const auto indexType = cudf::data_type{cudf::type_id::INT32};
+  auto zero = cudf::numeric_scalar<cudf::size_type>(0, true, stream, tempMr);
+  auto last = cudf::numeric_scalar<cudf::size_type>(
+      numElements - 1, true, stream, tempMr);
+  auto pastTheEnd =
+      cudf::numeric_scalar<cudf::size_type>(numElements, true, stream, tempMr);
+
+  auto sizes = cudf::make_column_from_scalar(
+      pastTheEnd, rawIndexView.size(), stream, tempMr);
+  auto zeroBased = normalizeAndValidateIndices(
+      rawIndexView, sizes->view(), policy, stream, tempMr);
+
+  auto indices = zeroBased->view();
+  std::unique_ptr<cudf::column> wrapped;
+  if (policy.allowNegativeIndices && !policy.nullOnNegativeIndices) {
+    // -1 is the last element. A NULL index compares as NULL, which
+    // copy_if_else reads as false: the row keeps its NULL.
+    auto negative = cudf::binary_operation(
+        indices,
+        zero,
+        cudf::binary_operator::LESS,
+        cudf::data_type{cudf::type_id::BOOL8},
+        stream,
+        tempMr);
+    auto fromTheEnd = cudf::binary_operation(
+        indices,
+        pastTheEnd,
+        cudf::binary_operator::ADD,
+        indexType,
+        stream,
+        tempMr);
+    wrapped = cudf::copy_if_else(
+        fromTheEnd->view(), indices, negative->view(), stream, tempMr);
+    indices = wrapped->view();
+  }
+  // Below 0 (before the first element, counted from the end, or a negative
+  // index of a policy that gives NULL for it) and above K - 1: K.
+  auto clamped = cudf::clamp(
+      indices, zero, pastTheEnd, last, pastTheEnd, stream, tempMr);
+  auto gatherMap =
+      cudf::replace_nulls(clamped->view(), pastTheEnd, stream, tempMr);
+
+  auto gathered = cudf::gather(
+      cudf::table_view{{elements}},
+      gatherMap->view(),
+      cudf::out_of_bounds_policy::NULLIFY,
+      cudf::negative_index_policy::NOT_ALLOWED,
+      stream,
+      cudf::memory_resources{mr, tempMr});
+  auto columns = gathered->release();
+  VELOX_CHECK_EQ(columns.size(), 1);
+  return std::move(columns[0]);
 }
 
 // Shared array-access machinery for ARRAY index access.
@@ -539,17 +641,30 @@ class ArrayAccessFunction : public CudfFunction {
     //   subscript({1, 1, 0}, plus(groupid, 1))
     //
     // The array is stored in constantArrayVector_, so inputColumns contains
-    // only the computed index column. Materialize a repeated lists column with
-    // one list per index row, then use the same index normalization and cuDF
-    // extraction path as the non-constant case.
+    // only the computed index column. Patch 113: the array's elements are
+    // gathered by the index (gatherFromConstantArray()). Only a NULL or an
+    // empty constant array, which have no element to gather, materialize a
+    // repeated lists column with one list per index row and use the same
+    // index normalization and cuDF extraction path as the non-constant case.
     if (constantArrayVector_ != nullptr) {
       VELOX_CHECK_EQ(
           inputColumns.size(),
           1,
           "constant-array subscript expects exactly 1 input column (the index)");
       auto rawIndexView = asView(inputColumns[0]);
+      auto literal = makeLiteralArrayColumn(
+          constantArrayVector_, stream, temporaryResource());
+      if (CudfConfig::getInstance().constantArrayGatherEnabled &&
+          literal->null_count() == 0) {
+        const auto elements =
+            cudf::lists_column_view(literal->view()).get_sliced_child(stream);
+        if (elements.size() > 0) {
+          return gatherFromConstantArray(
+              elements, rawIndexView, policy_, stream, mr);
+        }
+      }
       auto listsColumn = makeRepeatedArrayColumn(
-          constantArrayVector_, rawIndexView.size(), stream, mr);
+          literal->view(), rawIndexView.size(), stream, mr);
       auto listsView = cudf::lists_column_view(listsColumn->view());
       auto sizes = cudf::lists::count_elements(listsView, stream, mr);
       auto zeroBased = normalizeAndValidateIndices(

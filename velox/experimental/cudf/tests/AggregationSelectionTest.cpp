@@ -101,20 +101,25 @@ class CudfAggregationSelectionTest : public ::testing::Test,
     pool_.reset();
   }
 
+  // Three rows of rowType_ (c0 .. c7).
+  RowVectorPtr fixtureRows() {
+    return makeRowVector({
+        makeFlatVector<int64_t>({1, 2, 3}),
+        makeFlatVector<int64_t>({10, 20, 30}),
+        makeFlatVector<int32_t>({100, 200, 300}),
+        makeFlatVector<double>({1.1, 2.2, 3.3}),
+        makeFlatVector<float>({1.5f, 2.5f, 3.5f}),
+        makeFlatVector<double>({10.1, 20.2, 30.3}),
+        makeFlatVector<std::string>({"a", "b", "c"}),
+        makeFlatVector<bool>({true, false, true}),
+    });
+  }
+
   std::shared_ptr<const core::AggregationNode> createAggregationNode(
       const std::vector<std::string>& groupingKeys,
       const std::vector<std::string>& aggregates) {
     auto plan = PlanBuilder()
-                    .values({makeRowVector({
-                        makeFlatVector<int64_t>({1, 2, 3}),
-                        makeFlatVector<int64_t>({10, 20, 30}),
-                        makeFlatVector<int32_t>({100, 200, 300}),
-                        makeFlatVector<double>({1.1, 2.2, 3.3}),
-                        makeFlatVector<float>({1.5f, 2.5f, 3.5f}),
-                        makeFlatVector<double>({10.1, 20.2, 30.3}),
-                        makeFlatVector<std::string>({"a", "b", "c"}),
-                        makeFlatVector<bool>({true, false, true}),
-                    })})
+                    .values({fixtureRows()})
                     .aggregation(
                         groupingKeys,
                         aggregates,
@@ -296,6 +301,41 @@ TEST_F(CudfAggregationSelectionTest, arrayAggUnsupportedElementTypes) {
     ASSERT_FALSE(
         canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
   }
+}
+
+// An aggregate reads a TIMESTAMP WITH TIME ZONE as the packed INT64 cuDF
+// holds, whose comparison by instant only the CPU implements, so it stays
+// there; count, which reads no value, does not.
+TEST_F(CudfAggregationSelectionTest, timestampWithTimeZoneInput) {
+  auto data = makeRowVector(
+      {"k", "tz"},
+      {
+          makeFlatVector<int64_t>({1, 2}),
+          makeFlatVector<int64_t>(
+              {pack(0, 0), pack(1, 0)}, TIMESTAMP_WITH_TIME_ZONE()),
+      });
+  const auto aggregationNode = [&](const std::vector<std::string>& keys,
+                                   const std::string& aggregate) {
+    auto plan = PlanBuilder()
+                    .values({data})
+                    .singleAggregation(keys, {aggregate})
+                    .planNode();
+    return std::dynamic_pointer_cast<const core::AggregationNode>(plan);
+  };
+  // Patch 65: min and max read the packed value, whose order is the order of
+  // the instants, and count reads none; array_agg would hand the values on.
+  for (const auto* aggregate : {"min(tz)", "max(tz)", "count(tz)"}) {
+    SCOPED_TRACE(aggregate);
+    ASSERT_TRUE(canBeEvaluatedByCudf(
+        *aggregationNode({}, aggregate), queryCtx_.get(), pool_.get()));
+    ASSERT_TRUE(canBeEvaluatedByCudf(
+        *aggregationNode({"k"}, aggregate), queryCtx_.get(), pool_.get()));
+  }
+  ASSERT_FALSE(canBeEvaluatedByCudf(
+      *aggregationNode({}, "array_agg(tz)"), queryCtx_.get(), pool_.get()));
+  // Grouping by the zoned timestamp compares by instant: CPU.
+  ASSERT_FALSE(canBeEvaluatedByCudf(
+      *aggregationNode({"tz"}, "count(k)"), queryCtx_.get(), pool_.get()));
 }
 
 // Test complex groupby clause with expressions
@@ -765,6 +805,82 @@ TEST_F(CudfAggregationSelectionTest, distinctAggregationsRejected) {
       canBeEvaluatedByCudf(*aggregationNode, queryCtx_.get(), pool_.get()));
 }
 
+// Patch 119: max_by and min_by are accepted grouped and global, at the single
+// step and split into a partial and a final step, with a FILTER mask, for the
+// compare key types the GPU orders (bigint, varchar, integer, boolean, real);
+// the N-ary form, a constant compare key or value, and a ROW compare key stay
+// on the CPU.
+TEST_F(CudfAggregationSelectionTest, maxByMinBySelection) {
+  for (const auto* aggregate :
+       {"max_by(c6, c1)",
+        "min_by(c1, c6)",
+        "max_by(c3, c2)",
+        "min_by(c6, c7)",
+        "max_by(c7, c4)"}) {
+    SCOPED_TRACE(aggregate);
+    EXPECT_TRUE(canBeEvaluatedByCudf(
+        *createAggregationNode({"c0"}, {aggregate}),
+        queryCtx_.get(),
+        pool_.get()));
+    EXPECT_TRUE(canBeEvaluatedByCudf(
+        *createAggregationNode({}, {aggregate}), queryCtx_.get(), pool_.get()));
+  }
+  for (const auto* aggregate :
+       {"max_by(c6, c1, 2)", "max_by(c6, 1)", "min_by(1, c1)"}) {
+    SCOPED_TRACE(aggregate);
+    EXPECT_FALSE(canBeEvaluatedByCudf(
+        *createAggregationNode({"c0"}, {aggregate}),
+        queryCtx_.get(),
+        pool_.get()));
+    EXPECT_FALSE(canBeEvaluatedByCudf(
+        *createAggregationNode({}, {aggregate}), queryCtx_.get(), pool_.get()));
+  }
+
+  // A ROW compare key binds no signature.
+  auto rowKey = PlanBuilder()
+                    .values({fixtureRows()})
+                    .project({"c0", "c6", "row_constructor(c1, c6) AS r"})
+                    .singleAggregation({"c0"}, {"max_by(c6, r)"})
+                    .planNode();
+  EXPECT_FALSE(canBeEvaluatedByCudf(
+      *std::dynamic_pointer_cast<const core::AggregationNode>(rowKey),
+      queryCtx_.get(),
+      pool_.get()));
+
+  // The partial step produces the row(V, C) state the final step takes.
+  for (const std::vector<std::string>& groupingKeys :
+       {std::vector<std::string>{"c0"}, std::vector<std::string>{}}) {
+    SCOPED_TRACE(groupingKeys.size());
+    auto plan = PlanBuilder()
+                    .values({fixtureRows()})
+                    .partialAggregation(
+                        groupingKeys, {"max_by(c6, c1)", "min_by(c3, c6)"})
+                    .finalAggregation()
+                    .planNode();
+    auto finalNode =
+        std::dynamic_pointer_cast<const core::AggregationNode>(plan);
+    ASSERT_TRUE(finalNode != nullptr);
+    auto partialNode = std::dynamic_pointer_cast<const core::AggregationNode>(
+        finalNode->sources()[0]);
+    ASSERT_TRUE(partialNode != nullptr);
+    EXPECT_TRUE(
+        canBeEvaluatedByCudf(*partialNode, queryCtx_.get(), pool_.get()));
+    EXPECT_TRUE(canBeEvaluatedByCudf(*finalNode, queryCtx_.get(), pool_.get()));
+  }
+
+  for (const auto* aggregate : {"max_by(c1, c1)", "min_by(c1, c1)"}) {
+    SCOPED_TRACE(aggregate);
+    EXPECT_TRUE(canBeEvaluatedByCudf(
+        *createMaskedAggregationNode(aggregate, {"c0"}),
+        queryCtx_.get(),
+        pool_.get()));
+    EXPECT_TRUE(canBeEvaluatedByCudf(
+        *createMaskedAggregationNode(aggregate, {}),
+        queryCtx_.get(),
+        pool_.get()));
+  }
+}
+
 // An aggregate with ORDER BY stays on the CPU when its result depends on the
 // input order, which Velox records per function, and is accepted otherwise,
 // as the CPU skips that sort as well. The grouped and the global validation
@@ -813,6 +929,8 @@ TEST_F(CudfAggregationSelectionTest, maskedAggregatesByPath) {
       {"stddev(c1)", true, false},
       {"approx_distinct(c1)", false, true},
       {"array_agg(c1)", false, false},
+      {"max_by(c1, c1)", true, true},
+      {"min_by(c1, c1)", true, true},
   };
   for (const auto& testCase : cases) {
     SCOPED_TRACE(testCase.aggregate);

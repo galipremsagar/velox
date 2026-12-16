@@ -173,7 +173,20 @@ be adopted incrementally.
 
 The UCX exchange is experimental and is built separately from the core library
 (it requires a system UCX installation and benefits from GPUDirect/RDMA-capable
-hardware).
+hardware). It is controlled by ``VELOX_ENABLE_UCX_EXCHANGE``, declared with the
+bundled cuDF build and defaulting, on the first configure of a build directory,
+to whether UCX's CMake package was found; the value is cached after that, so a
+UCX installed later needs ``-DVELOX_ENABLE_UCX_EXCHANGE=ON``, and ``OFF`` builds
+the cuDF backend without the transport, in which case no plan can select
+``TransportKind::kUcx``. Setting it ``ON`` without a system UCX is a configure
+error.
+
+Exchange payloads can optionally be compressed on the GPU before they are sent.
+This is off by default (``cudf.exchange_compression=none``) and is selected per
+worker through the ``cudf.exchange_compression*`` properties listed in
+:doc:`../configs` (Cudf-specific Configuration); the policies, the adaptive cost
+model and the CUDA IPC endpoint gate are described in
+``velox/experimental/ucx-exchange/COMPRESSION.md``.
 
 Choosing an approach
 --------------------

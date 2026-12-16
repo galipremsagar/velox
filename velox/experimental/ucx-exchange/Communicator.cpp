@@ -21,6 +21,7 @@
 #include <iostream>
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeModules.h"
@@ -113,6 +114,9 @@ void Communicator::run() {
           << CudfConfig::getInstance().ucxxBlockingProgress << std::endl;
 
   running_.store(true);
+  // Patch 67: this thread progresses every UCX transfer of the worker; it
+  // takes an out-of-memory at once rather than waiting for memory.
+  cudf_velox::setDeviceAllocationRetryEnabledForThread(false);
   // Force CUDA context creation.
   auto cudaStatus = cudaFree(0);
   VELOX_CHECK(
@@ -148,6 +152,11 @@ void Communicator::run() {
 
   VLOG(3) << "Communicator running.";
   const bool blockingMode = CudfConfig::getInstance().ucxxBlockingProgress;
+  // Intra-node sources poll the transfer registry by re-enqueuing themselves.
+  // Therefore workQueue_ can remain non-empty indefinitely. Process it in
+  // bounded batches so deferred handshakes, endpoint cleanup, and heartbeat
+  // work at the top of this loop cannot be starved.
+  constexpr size_t kMaxWorkItemsPerLoop = 256;
   while (running_) {
     try {
       // Periodic heartbeat for diagnostic logging.
@@ -187,12 +196,17 @@ void Communicator::run() {
                 << ")"
                 << " endpoints=" << numEndpoints
                 << " deferredCleanup=" << deferredEndpointCleanup_.size()
+                << " deferredActions=" << deferredActions_.size()
                 << " deferredRequests=" << deferredRequests_.size()
                 << " workItemsProcessed=" << workItemsProcessed_
                 << " GPU=" << gpuUsedMB << "/" << gpuTotalMB << "MB"
                 << " (free=" << gpuFreeMB << "MB)";
         workItemsProcessed_ = 0;
         lastHeartbeat_ = now;
+        if (now - lastStallReport_ >= kStallReportInterval) {
+          reportStalledElementsLocked(now);
+          lastStallReport_ = now;
+        }
       }
 
       // Process deferred endpoint cleanups from callbacks.
@@ -208,11 +222,35 @@ void Communicator::run() {
         removeEndpointRef(ep);
       }
 
-      // Process the work queue. Make sure that communication is progressed
-      // after each call to a comms element, otherwise we will deadlock.
-      while (auto comms = workQueue_.pop()) {
-        comms->process();
+      // Run actions submitted by other threads. These must execute here
+      // because they may issue UCXX operations on this worker.
+      while (auto deferredAction = deferredActions_.pop()) {
+        deferredAction->action();
+      }
+
+      // Process a bounded batch from the work queue. Make sure that
+      // communication is progressed after each call to a comms element,
+      // otherwise we will deadlock.
+      size_t workItemsThisLoop = 0;
+      while (workItemsThisLoop < kMaxWorkItemsPerLoop) {
+        auto comms = workQueue_.pop();
+        if (!comms) {
+          break;
+        }
+        try {
+          comms->process();
+        } catch (const ucxx::IOError&) {
+          throw;
+        } catch (const std::exception& e) {
+          // A failure inside one element (typically rmm::out_of_memory while
+          // packing or compressing a chunk) must fail that element's task, not
+          // unwind this thread: an uncaught exception here terminates the
+          // process and takes every task on the worker down with it.
+          LOG(ERROR) << "Comm element failed in process(): " << e.what();
+          comms->onProcessError(std::current_exception());
+        }
         ++workItemsProcessed_;
+        ++workItemsThisLoop;
         // Progress after each work item to allow UCXX to advance
         // its internal state (complete sends/receives, fire callbacks).
         // Use non-blocking progress here to avoid blocking between
@@ -232,11 +270,12 @@ void Communicator::run() {
             deferredRequests_.end());
       }
 
-      // All queues are drained. Now wait for UCXX network events.
-      // In blocking mode, this will block until a UCXX event arrives
-      // or worker_->signal() is called (from addToWorkQueue,
-      // deferEndpointCleanup, or stop).
-      if (blockingMode) {
+      // Wait for UCXX network events only if there is no process-local work.
+      // A bounded batch may intentionally leave workQueue_ non-empty; blocking
+      // in that case would strand it until an unrelated network event arrives.
+      const bool hasLocalWork = !deferredEndpointCleanup_.empty() ||
+          !deferredActions_.empty() || !workQueue_.empty();
+      if (blockingMode && !hasLocalWork) {
         worker_->progressWorkerEvent(0);
       } else {
         worker_->progress();
@@ -261,6 +300,29 @@ void Communicator::stop() {
           << " workQueue_.size(): " << workQueue_.size();
 }
 
+void Communicator::reportStalledElementsLocked(
+    std::chrono::steady_clock::time_point now) {
+  constexpr size_t kMaxReported = 50;
+  size_t stalled = 0;
+  for (const auto& elem : elements_) {
+    elem->onStallScan(now); // Patch 107
+    auto description = elem->stallDescription(now, kStallReportThreshold);
+    if (description.empty()) {
+      continue;
+    }
+    if (++stalled <= kMaxReported) {
+      LOG(WARNING) << "[UCX-STALL] worker=" << getWorkerId() << " "
+                   << description;
+    }
+  }
+  if (stalled > kMaxReported) {
+    LOG(WARNING) << "[UCX-STALL] worker=" << getWorkerId() << " and "
+                 << (stalled - kMaxReported)
+                 << " more elements in the same state for over "
+                 << kStallReportThreshold.count() << " s";
+  }
+}
+
 void Communicator::registerCommElement(std::shared_ptr<CommElement> comms) {
   std::lock_guard<std::mutex> lock(elemMutex_);
   auto ret = elements_.insert(comms);
@@ -282,6 +344,19 @@ void Communicator::addToWorkQueue(std::shared_ptr<CommElement> comms) {
   }
   workQueue_.push(comms);
   signalWorker();
+}
+
+void Communicator::deferAction(std::function<void()> action) {
+  if (!action) {
+    return;
+  }
+  deferredActions_.push(std::make_shared<DeferredAction>(std::move(action)));
+  signalWorker();
+}
+
+size_t Communicator::numRegisteredElements() {
+  std::lock_guard<std::mutex> lock(elemMutex_);
+  return elements_.size();
 }
 
 void Communicator::unregister(std::shared_ptr<CommElement> comms) {

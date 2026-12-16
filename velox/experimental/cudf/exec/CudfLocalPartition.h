@@ -29,6 +29,14 @@ enum class PartitionFunctionType {
   kRoundRobinRow,
 };
 
+/// Patch 142: true when the rows of the local partition 'localPartitionId'
+/// reach the build side of a hash join of the plan under 'planRoot' through
+/// filters and projections only. Such a partition may hand its batches on
+/// whole: the build merges the input of all its drivers.
+bool localPartitionFeedsJoinBuild(
+    const core::PlanNodePtr& planRoot,
+    const core::PlanNodeId& localPartitionId);
+
 class CudfLocalPartition : public CudfOperatorBase {
  public:
   CudfLocalPartition(
@@ -81,7 +89,14 @@ class CudfLocalPartition : public CudfOperatorBase {
   std::vector<exec::BlockingReason> blockingReasons_;
   std::vector<ContinueFuture> futures_;
 
+  // Real (column) partition keys as indices into the output layout.
   std::vector<column_index_t> partitionKeyIndices_;
+  // The HASH spec's full key list (output indices or kConstantChannel), the
+  // Velox type of each key and the constant key values, needed to hash exactly
+  // as the Velox LocalPartition does (see VeloxHashPartition.h).
+  std::vector<column_index_t> hashKeyChannels_;
+  std::vector<TypePtr> hashKeyTypes_;
+  std::vector<VectorPtr> hashKeyConstants_;
 };
 
 } // namespace facebook::velox::cudf_velox

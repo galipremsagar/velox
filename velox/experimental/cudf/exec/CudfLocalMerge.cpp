@@ -22,6 +22,8 @@
 
 #include <cudf/merge.hpp>
 
+#include <folly/ScopeGuard.h>
+
 namespace facebook::velox::cudf_velox {
 
 CudfLocalMerge::CudfLocalMerge(
@@ -205,12 +207,20 @@ RowVectorPtr CudfLocalMerge::mergeSources() {
   }
 
   cudf::detail::join_streams(inputStreams, stream);
-  auto mergedTable =
-      cudf::merge(tableViews, sortKeys_, columnOrder_, nullOrder_, stream, mr);
   // Order the source deallocations after the merge by rebinding their buffers
   // to `stream` (with an event-wait fallback). This frees the inputs promptly
   // without forcing the pooled producer streams to wait on the merge.
-  orderCudfVectorDeallocationsAfterStream(inputs, inputStreams, stream);
+  // Patch 94: the rebind is host-only and comes before the merge, so that the
+  // inputs a throwing merge destroys are still freed behind its kernels; the
+  // event-wait fallback runs from the guard, on unwind too.
+  const bool allRebound = rebindCudfVectorDeallocationsToStream(inputs, stream);
+  auto orderUnbound = folly::makeGuard([&]() noexcept {
+    if (!allRebound) {
+      orderStreamsAfterStreamNoThrow(inputStreams, stream);
+    }
+  });
+  auto mergedTable =
+      cudf::merge(tableViews, sortKeys_, columnOrder_, nullOrder_, stream, mr);
 
   auto numRows = mergedTable->num_rows();
   return std::make_shared<CudfVector>(

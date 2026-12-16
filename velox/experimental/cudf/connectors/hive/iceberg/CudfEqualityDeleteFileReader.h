@@ -143,7 +143,8 @@ class CudfEqualityDeleteFileReader {
       const velox_iceberg::IcebergDeleteFile& deleteFile,
       std::shared_ptr<dwio::common::BufferedInput> bufferedInput,
       const std::vector<TypePtr>& equalityColumnTypes,
-      bool caseInsensitiveColumnNames);
+      bool caseInsensitiveColumnNames,
+      const std::shared_ptr<::facebook::velox::IoStats>& ioStats);
 
   // Lazily constructs the equality column indices in the input table
   // on the first call to applyDeletes().

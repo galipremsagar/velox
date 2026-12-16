@@ -13,7 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/AstUtils.h"
 #include "velox/experimental/cudf/expression/prestosql/DateAddFunction.h"
 
@@ -39,6 +41,51 @@ namespace {
 // months are not a fixed number of days.
 bool isDayBasedUnit(DateTimeUnit unit) {
   return unit == DateTimeUnit::kDay || unit == DateTimeUnit::kWeek;
+}
+
+bool isCalendarUnit(DateTimeUnit unit) {
+  return unit == DateTimeUnit::kMonth || unit == DateTimeUnit::kQuarter ||
+      unit == DateTimeUnit::kYear;
+}
+
+// Patch 98-datetime: the ticks of a cuDF timestamp type in one fixed unit;
+// 1 for a calendar unit, which add_calendrical_months handles.
+int64_t ticksPerUnitOf(cudf::data_type timestampType, DateTimeUnit unit) {
+  int64_t ticksPerSecond{1};
+  switch (timestampType.id()) {
+    case cudf::type_id::TIMESTAMP_SECONDS:
+      ticksPerSecond = 1;
+      break;
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+      ticksPerSecond = 1'000;
+      break;
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+      ticksPerSecond = 1'000'000;
+      break;
+    case cudf::type_id::TIMESTAMP_NANOSECONDS:
+      ticksPerSecond = 1'000'000'000;
+      break;
+    default:
+      VELOX_FAIL(
+          "Unsupported cuDF timestamp type for date_add: {}",
+          static_cast<int32_t>(timestampType.id()));
+  }
+  switch (unit) {
+    case DateTimeUnit::kMillisecond:
+      return ticksPerSecond / 1'000;
+    case DateTimeUnit::kSecond:
+      return ticksPerSecond;
+    case DateTimeUnit::kMinute:
+      return ticksPerSecond * 60;
+    case DateTimeUnit::kHour:
+      return ticksPerSecond * 3'600;
+    case DateTimeUnit::kDay:
+      return ticksPerSecond * 86'400;
+    case DateTimeUnit::kWeek:
+      return ticksPerSecond * 604'800;
+    default:
+      return 1;
+  }
 }
 
 // Multiplier from the user-supplied value to the underlying duration_D or
@@ -148,8 +195,14 @@ std::unique_ptr<cudf::column> scaleToInt32(
 } // namespace
 
 bool DateAddFunction::canEvaluate(const core::TypedExprPtr& expr) {
-  if (expr->inputs().size() != 3 || !expr->type()->isDate() ||
-      !expr->inputs()[2]->type()->isDate()) {
+  if (expr->inputs().size() != 3) {
+    return false;
+  }
+  const auto& targetType = expr->inputs()[2]->type();
+  const bool isDate = expr->type()->isDate() && targetType->isDate();
+  const bool isTimestamp =
+      expr->type()->isTimestamp() && targetType->isTimestamp();
+  if (!isDate && !isTimestamp) {
     return false;
   }
 
@@ -164,7 +217,18 @@ bool DateAddFunction::canEvaluate(const core::TypedExprPtr& expr) {
     return false;
   }
 
-  return functions::getDateUnit(*unitString, false).has_value();
+  if (isDate) {
+    return functions::getDateUnit(*unitString, false).has_value();
+  }
+  // Patch 98-datetime: a TIMESTAMP takes every unit; a millisecond is no
+  // tick of the seconds unit.
+  const auto unit = functions::fromDateTimeUnitString(*unitString, false);
+  if (!unit.has_value()) {
+    return false;
+  }
+  return *unit != DateTimeUnit::kMillisecond ||
+      CudfConfig::getInstance().timestampUnit !=
+      cudf::type_id::TIMESTAMP_SECONDS;
 }
 
 DateAddFunction::DateAddFunction(
@@ -175,7 +239,14 @@ DateAddFunction::DateAddFunction(
       "date_add expression cannot be evaluated by prestosql::DateAddFunction");
 
   auto unitString = constantVarcharValue(expr->inputs()[0]);
-  unit_ = *functions::getDateUnit(*unitString, true);
+  isTimestamp_ = expr->type()->isTimestamp();
+  if (isTimestamp_) {
+    unit_ = *functions::fromDateTimeUnitString(*unitString, true);
+    timestampType_ = veloxToCudfDataType(TIMESTAMP());
+    ticksPerUnit_ = ticksPerUnitOf(timestampType_, unit_);
+  } else {
+    unit_ = *functions::getDateUnit(*unitString, true);
+  }
 
   valueIsLiteral_ = expr->inputs()[1]->isConstantKind();
   dateIsLiteral_ = expr->inputs()[2]->isConstantKind();
@@ -228,8 +299,63 @@ ColumnOrView DateAddFunction::eval(
     dateCol = literalDateColumn->view();
   }
 
+  if (isTimestamp_) {
+    return isCalendarUnit(unit_)
+        ? evalMonthBased(dateCol, valueCol, stream, mr)
+        : evalFixedUnit(dateCol, valueCol, stream, mr);
+  }
   return isDayBasedUnit(unit_) ? evalDayBased(dateCol, valueCol, stream, mr)
                                : evalMonthBased(dateCol, valueCol, stream, mr);
+}
+
+ColumnOrView DateAddFunction::evalFixedUnit(
+    cudf::column_view timestampCol,
+    std::optional<cudf::column_view> valueCol,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) const {
+  auto tempMr = get_temp_mr();
+  const auto int64Type = cudf::data_type(cudf::type_id::INT64);
+  // A column a reader produced at another resolution is brought to the
+  // configured unit first, so that the result has that unit.
+  std::unique_ptr<cudf::column> normalized;
+  if (timestampCol.type() != timestampType_) {
+    normalized = cudf::cast(timestampCol, timestampType_, stream, tempMr);
+    timestampCol = normalized->view();
+  }
+  const auto ticks = cudf::bit_cast(timestampCol, int64Type);
+  // addToEpochTime(): the seconds shifted by value * seconds per unit, the
+  // nanoseconds kept; in ticks, value * ticksPerUnit_ added.
+  std::unique_ptr<cudf::column> shifted;
+  if (!valueCol.has_value()) {
+    if (literalValueIsValid_) {
+      checkDateAddValueInInt32Range(literalValue_);
+    }
+    cudf::numeric_scalar<int64_t> delta(
+        literalValueIsValid_ ? literalValue_ * ticksPerUnit_ : 0,
+        literalValueIsValid_,
+        stream,
+        tempMr);
+    shifted = cudf::binary_operation(
+        ticks, delta, cudf::binary_operator::ADD, int64Type, stream, mr);
+  } else {
+    checkValueRange(*valueCol, timestampCol, stream, tempMr);
+    cudf::numeric_scalar<int64_t> factor(
+        ticksPerUnit_, /*is_valid=*/true, stream, tempMr);
+    auto delta = cudf::binary_operation(
+        *valueCol, factor, cudf::binary_operator::MUL, int64Type, stream, tempMr);
+    shifted = cudf::binary_operation(
+        ticks, delta->view(), cudf::binary_operator::ADD, int64Type, stream, mr);
+  }
+  // The INT64 buffers become the timestamp column as they are.
+  const auto numRows = shifted->size();
+  const auto nullCount = shifted->null_count();
+  auto contents = shifted->release();
+  return std::make_unique<cudf::column>(
+      timestampType_,
+      numRows,
+      std::move(*contents.data),
+      std::move(*contents.null_mask),
+      nullCount);
 }
 
 ColumnOrView DateAddFunction::evalDayBased(
@@ -266,6 +392,14 @@ ColumnOrView DateAddFunction::evalMonthBased(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
   const auto scale = unitScale(unit_);
+  // Patch 98-datetime: as in evalFixedUnit(), a TIMESTAMP a reader produced
+  // at another resolution is brought to the configured unit first, so that
+  // the result has that unit.
+  std::unique_ptr<cudf::column> normalized;
+  if (isTimestamp_ && dateCol.type() != timestampType_) {
+    normalized = cudf::cast(dateCol, timestampType_, stream, get_temp_mr());
+    dateCol = normalized->view();
+  }
 
   if (!valueCol.has_value()) {
     cudf::numeric_scalar<int32_t> months(

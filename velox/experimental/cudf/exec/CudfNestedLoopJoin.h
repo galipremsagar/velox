@@ -34,6 +34,8 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <queue>
+#include <vector>
 
 namespace facebook::velox::cudf_velox {
 
@@ -135,14 +137,22 @@ class CudfNestedLoopJoinBuild : public CudfJoinBuild {
 ///   filter on GPU, returning only matching row index pairs, then gathers
 ///   actual data using indices.
 ///
+/// Slicing (patch 55):
+///   A probe batch is joined in slices of probe rows sized so that the
+///   probe x build pairs of a slice stay within cudf.join_max_pairs_per_batch
+///   and its materialized output within cudf.join_output_batch_bytes, one
+///   slice per getOutput() call. A count-only cross join emits its product in
+///   batches of at most cudf.batch_size_max_threshold rows.
+///
 /// Mismatch handling (left/right joins):
 ///   We cannot use per-probe left/right join APIs (a probe row unmatched
 ///   against the build may still match in another probe batch). Instead, we
 ///   always use conditional_inner_join and track mismatches via GPU-side BOOL8
 ///   flag columns:
 ///   - Left join: probeMatchedFlags_ tracks probe mismatches for the current
-///     probe batch. After the build is exhausted, unmatched probe rows are
-///     emitted with null build columns.
+///     probe slice. The build side is a single table, so the slice's unmatched
+///     probe rows are emitted with null build columns right behind its
+///     matches.
 ///   - Right join: buildMatchedFlags_ tracks build mismatches across all probe
 ///     inputs. After all probes finish, the last driver (via allPeersArrived)
 ///     merges flags from all peers and emits unmatched build rows with null
@@ -198,33 +208,80 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   void doClose() override;
 
  private:
-  /// Joins a single probe batch against the build table. Uses cuDF cross_join
-  /// for regular unfiltered joins and a repeat path for zero-column builds.
-  /// Uses conditional_inner_join for filtered joins. Updates probeMatchedFlags_
+  /// A join result together with its logical row count. The count is separate
+  /// because a table with no columns cannot report one, which happens whenever
+  /// the output projects nothing from either side.
+  struct JoinOutput {
+    std::unique_ptr<cudf::table> table;
+    cudf::size_type numRows{0};
+  };
+
+  /// Joins one slice of a probe batch against the build table. Uses cuDF
+  /// cross_join for regular unfiltered joins and a repeat/tile path when
+  /// either side has zero columns. Uses conditional_inner_join for filtered
+  /// joins, whose matched pairs are gathered in batches of at most
+  /// outputChunkRows_ rows, one JoinOutput each. Updates probeMatchedFlags_
   /// for left/full joins and buildMatchedFlags_ for right/full joins.
-  std::unique_ptr<cudf::table> joinWithBuildBatch(
+  /// 'probeRows' is the slice's logical row count, passed separately for the
+  /// same reason 'buildRows' is. Empty when the slice matched nothing.
+  std::vector<JoinOutput> joinWithBuildBatch(
       cudf::table_view probeTableView,
+      cudf::size_type probeRows,
       cudf::table_view buildView,
       cudf::size_type buildRows,
       cuda::stream_ref stream);
+
+  /// Sizes the slices of the current probe input so that the probe x build
+  /// pairs of a slice stay within joinMaxPairsPerBatch() and, when the pairs
+  /// are materialized, within joinOutputBatchBytes(); also sizes the gathered
+  /// output batches of a filtered slice. See probeSliceRows_.
+  void sizeProbeSlices(
+      cudf::table_view probeTableView,
+      cudf::size_type probeRows,
+      cudf::size_type buildRows,
+      cuda::stream_ref stream);
+
+  /// Wraps a join result as the operator's output vector.
+  CudfVectorPtr makeOutput(
+      std::unique_ptr<cudf::table> table,
+      cudf::size_type numRows,
+      cuda::stream_ref stream);
+
+  /// Pops the front of outputQueue_, or returns nullptr when it is empty.
+  RowVectorPtr popOutput();
 
   /// Produces the cross-join output when the build side has zero columns.
   /// cudf::cross_join cannot be used because a zero-column build table reports
   /// num_rows() == 0, so each probe row is repeated buildRows times.
   std::unique_ptr<cudf::table> crossJoinZeroColumnBuild(
       cudf::table_view probeView,
+      cudf::size_type probeRows,
       cudf::size_type buildRows,
+      cuda::stream_ref stream);
+
+  /// Produces the cross-join output when the probe side has zero columns, the
+  /// mirror of crossJoinZeroColumnBuild. cudf::cross_join is probe-major, so
+  /// the build table is tiled probeRows times rather than repeated row by row:
+  /// repeating would pair the rows the other way round.
+  std::unique_ptr<cudf::table> crossJoinZeroColumnProbe(
+      cudf::table_view buildView,
+      cudf::size_type probeRows,
       cuda::stream_ref stream);
 
   /// Emits probe rows that had no match across all build batches, with null
   /// build columns. Used for left/full joins after all build batches exhausted.
-  std::unique_ptr<cudf::table> emitProbeMismatchRows(
+  /// 'probeRows' is the probe batch's logical row count. The result carries
+  /// its own row count: the table has none when the output has no columns.
+  JoinOutput emitProbeMismatchRows(
       cudf::table_view probeTableView,
+      cudf::size_type probeRows,
       cuda::stream_ref stream);
 
   /// Emits build rows that had no match across all probe inputs, with null
   /// probe columns. Used for right/full joins after all probes finish. Only
-  /// called by the last driver after merging flags from all peers.
+  /// called by the last driver after merging flags from all peers. Without a
+  /// filter this is every build row when the probe side was empty, and no row
+  /// otherwise.
   RowVectorPtr emitBuildMismatchRows(cuda::stream_ref stream);
 
   // Makes the given probe stream wait on the build-ready event before it
@@ -240,12 +297,18 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // if buildStream_ was never fetched (e.g. build side never ran).
   void recordReadCompletion(cuda::stream_ref probeStream);
 
+  // Patch 94: remembers a stream that reads the build-side filter state, for
+  // doClose() to wait on. See readStreams_.
+  void noteReadStream(cuda::stream_ref stream);
+
   /// Evaluates a join condition that isn't AST-representable (e.g. `probe.col
-  /// LIKE build.pattern`) by materializing the probe x build cross product
-  /// and running filterEvaluator_ over it. Returns (probeIndex, buildIndex)
-  /// pairs where the condition holds, matching cudf::conditional_inner_join's
-  /// output shape. `needBuildIndices=false` skips building the build-index
-  /// column for callers that don't need it (e.g. left semi project).
+  /// LIKE build.pattern`) by materializing the probe x build cross product of
+  /// the columns the condition references and running filterEvaluator_ over
+  /// it. Returns (probeIndex, buildIndex) pairs where the condition holds,
+  /// matching cudf::conditional_inner_join's output shape. The product must
+  /// fit cudf::size_type, which the probe slicing guarantees.
+  /// `needBuildIndices=false` skips building the build-index column for
+  /// callers that don't need it (e.g. left semi project).
   std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>>
   crossJoinConditionalIndices(
       cudf::table_view probeTableView,
@@ -283,9 +346,29 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // sub-expression spanning both sides (see crossJoinConditionalIndices).
   // In that case tree_/scalars_/*PrecomputeInstructions_ above are unused
   // (left empty) and filterEvaluator_ below evaluates the whole condition
-  // instead.
+  // instead, over the referenced columns of each side only
+  // (probeConditionChannels_ and buildConditionChannels_, in that order).
   bool useAstFilter_{true};
   std::shared_ptr<CudfExpression> filterEvaluator_;
+  std::vector<cudf::size_type> probeConditionChannels_;
+  std::vector<cudf::size_type> buildConditionChannels_;
+
+  // Patch 55: the probe batch is joined in slices of at most probeSliceRows_
+  // rows, one slice per doGetOutput() call, so that the probe x build pairs
+  // of a step stay within the pairs budget and its materialized output
+  // within the byte budget. probeOffset_ is the first row of the next slice;
+  // both are reset with each input.
+  cudf::size_type probeOffset_{0};
+  cudf::size_type probeSliceRows_{0};
+
+  // Rows per gathered output batch of a filtered slice: the byte budget over
+  // the estimated output row bytes, at most maxBatchRows().
+  size_t outputChunkRows_{0};
+
+  // Output batches of the current slice beyond the one doGetOutput() returns
+  // (further gathered chunks, the slice's unmatched probe rows), drained
+  // before the next slice is joined.
+  std::queue<CudfVectorPtr> outputQueue_;
 
   // Probe and build types (cached for null column creation in left joins).
   RowTypePtr probeType_;
@@ -319,6 +402,12 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // peers in noMoreInput() before the last driver emits unmatched build rows.
   std::unique_ptr<cudf::column> buildMatchedFlags_;
 
+  // True until this driver receives a non-empty probe batch. Merged across
+  // peers (logical AND) in noMoreInput() for right/full joins: an unfiltered
+  // join leaves every build row unmatched only when the whole probe side was
+  // empty.
+  bool probeSideEmpty_{true};
+
   // Multi-driver coordination for right/full join build mismatch emission.
   bool isLastDriver_{false};
   ContinueFuture peerFuture_{ContinueFuture::makeEmpty()};
@@ -328,6 +417,15 @@ class CudfNestedLoopJoinProbe : public CudfOperatorBase {
   // noMoreInput() to ensure GPU-side ordering before the cross-peer
   // buildMatchedFlags_ merge (right/full join only).
   std::optional<cuda::stream_ref> lastProbeStream_;
+
+  // Patch 94: every stream that read the build-side filter state: the probe
+  // input streams and the pool stream of emitBuildMismatchRows().
+  // buildPrecomputed_, scalars_ and buildMatchedFlags_ are freed
+  // stream-ordered on the streams that made them (the precompute stream, the
+  // thread's default stream, the stream of the last flags update), which
+  // recordReadCompletion() does not chain, so doClose() host-waits these
+  // first. De-duplicated, bounded by the stream pool.
+  std::vector<cuda::stream_ref> readStreams_;
 
   // Build-ready event, fetched once from the bridge in isBlocked() -
   // already created and recorded by the build side, so waitForBuildReady()

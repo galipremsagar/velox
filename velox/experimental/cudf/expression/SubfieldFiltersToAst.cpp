@@ -24,6 +24,7 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/types.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -520,6 +521,171 @@ void collectValueFilters(
   }
 }
 
+// Patch 42: the nanoseconds in one tick of a cuDF timestamp type. The cuDF
+// Parquet reader fills a TIMESTAMP_DAYS column with seconds (its clock rate,
+// cudf::io::detail::to_clockrate, is the period's denominator, 1 for days as
+// for seconds), so no literal in days could match such a column: the unit is
+// refused, as constantTimestampType() in CudfSplitReader.cpp leaves it out.
+int128_t nanosPerTick(cudf::type_id timestampType) {
+  switch (timestampType) {
+    case cudf::type_id::TIMESTAMP_SECONDS:
+      return 1'000'000'000;
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+      return 1'000'000;
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+      return 1'000;
+    case cudf::type_id::TIMESTAMP_NANOSECONDS:
+      return 1;
+    case cudf::type_id::TIMESTAMP_DAYS:
+      VELOX_UNSUPPORTED(
+          "TimestampRange pushdown is not supported with "
+          "parquet.reader.timestamp-type TIMESTAMP_DAYS, which the cuDF "
+          "Parquet reader fills with seconds");
+    default:
+      VELOX_FAIL(
+          "Not a cuDF timestamp type for a TimestampRange literal: {}",
+          static_cast<int32_t>(timestampType));
+  }
+}
+
+// Patch 42: the nanoseconds since the epoch of 'timestamp', wide enough for
+// every Timestamp (Timestamp::toNanos() raises past the int64_t range).
+int128_t timestampNanos(const Timestamp& timestamp) {
+  return static_cast<int128_t>(timestamp.getSeconds()) * 1'000'000'000 +
+      static_cast<int128_t>(timestamp.getNanos());
+}
+
+// Patch 42: 'value' / 'divisor' rounded toward minus infinity, 'divisor'
+// positive.
+int128_t floorDiv(int128_t value, int128_t divisor) {
+  const auto quotient = value / divisor;
+  return (value % divisor != 0 && value < 0) ? quotient - 1 : quotient;
+}
+
+// Patch 42: 'value' / 'divisor' rounded toward plus infinity, 'divisor'
+// positive.
+int128_t ceilDiv(int128_t value, int128_t divisor) {
+  const auto quotient = value / divisor;
+  return (value % divisor != 0 && value > 0) ? quotient + 1 : quotient;
+}
+
+// Patch 42: a literal of the cuDF timestamp type 'CudfTimestamp' holding
+// 'ticks' of its unit since the epoch; the scalar is owned by 'scalars'.
+template <typename CudfTimestamp>
+const cudf::ast::expression& pushTimestampLiteral(
+    int64_t ticks,
+    cudf::ast::tree& tree,
+    std::vector<std::unique_ptr<cudf::scalar>>& scalars,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  using Scalar = cudf::timestamp_scalar<CudfTimestamp>;
+  using Rep = typename CudfTimestamp::rep;
+  scalars.emplace_back(
+      std::make_unique<Scalar>(
+          CudfTimestamp{
+              typename CudfTimestamp::duration{static_cast<Rep>(ticks)}},
+          true,
+          stream,
+          mr));
+  stream.sync();
+  return tree.push(
+      cudf::ast::literal{*static_cast<Scalar*>(scalars.back().get())});
+}
+
+const cudf::ast::expression& pushTimestampLiteral(
+    cudf::type_id timestampType,
+    int64_t ticks,
+    cudf::ast::tree& tree,
+    std::vector<std::unique_ptr<cudf::scalar>>& scalars,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  switch (timestampType) {
+    case cudf::type_id::TIMESTAMP_SECONDS:
+      return pushTimestampLiteral<cudf::timestamp_s>(
+          ticks, tree, scalars, stream, mr);
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+      return pushTimestampLiteral<cudf::timestamp_ms>(
+          ticks, tree, scalars, stream, mr);
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+      return pushTimestampLiteral<cudf::timestamp_us>(
+          ticks, tree, scalars, stream, mr);
+    case cudf::type_id::TIMESTAMP_NANOSECONDS:
+      return pushTimestampLiteral<cudf::timestamp_ns>(
+          ticks, tree, scalars, stream, mr);
+    default:
+      VELOX_FAIL(
+          "Not a cuDF timestamp type for a TimestampRange literal: {}",
+          static_cast<int32_t>(timestampType));
+  }
+}
+
+// Patch 42: column >= lower AND column <= upper for a TimestampRange over a
+// TIMESTAMP column the reader holds in 'timestampType' (seconds, milli-,
+// micro- or nanoseconds, an int64_t tick count). A bound finer than that unit
+// rounds toward the inside of the range, the lower bound up and the upper
+// bound down, so that a bound moved by one nanosecond to make it exclusive
+// (presto_cpp timestampRangeToFilter, ExprToSubfieldFilter's lessThan and
+// greaterThan) does not re-admit the boundary value in the coarser unit. A
+// bound outside the tick counts the column holds, Timestamp::min() and
+// Timestamp::max() in particular, is unbounded and gets no literal. Nulls are
+// handled by createAstFromSubfieldFilter().
+const cudf::ast::expression& createTimestampRangeExpr(
+    const common::Filter& filter,
+    cudf::ast::tree& tree,
+    std::vector<std::unique_ptr<cudf::scalar>>& scalars,
+    const cudf::ast::expression& columnRef,
+    cudf::type_id timestampType,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  using Op = cudf::ast::ast_operator;
+  using Operation = cudf::ast::operation;
+
+  const auto* range = dynamic_cast<const common::TimestampRange*>(&filter);
+  VELOX_CHECK_NOT_NULL(range, "Filter is not a TimestampRange");
+
+  constexpr int128_t kMinTick = std::numeric_limits<int64_t>::min();
+  constexpr int128_t kMaxTick = std::numeric_limits<int64_t>::max();
+  const auto tick = nanosPerTick(timestampType);
+  const auto lower = ceilDiv(timestampNanos(range->lower()), tick);
+  const auto upper = floorDiv(timestampNanos(range->upper()), tick);
+
+  // No tick of the column lies in the range: no non-null row passes.
+  if (lower > upper || lower > kMaxTick || upper < kMinTick) {
+    return tree.push(Operation{Op::NOT_EQUAL, columnRef, columnRef});
+  }
+  const bool skipLowerBound =
+      range->lower() == Timestamp::min() || lower <= kMinTick;
+  const bool skipUpperBound =
+      range->upper() == Timestamp::max() || upper >= kMaxTick;
+  if (!skipLowerBound && !skipUpperBound && lower == upper) {
+    const auto* literal = &pushTimestampLiteral(
+        timestampType, static_cast<int64_t>(lower), tree, scalars, stream, mr);
+    return tree.push(Operation{Op::EQUAL, columnRef, *literal});
+  }
+
+  const cudf::ast::expression* lowerExpr = nullptr;
+  if (!skipLowerBound) {
+    const auto* literal = &pushTimestampLiteral(
+        timestampType, static_cast<int64_t>(lower), tree, scalars, stream, mr);
+    lowerExpr = &tree.push(Operation{Op::GREATER_EQUAL, columnRef, *literal});
+  }
+  const cudf::ast::expression* upperExpr = nullptr;
+  if (!skipUpperBound) {
+    const auto* literal = &pushTimestampLiteral(
+        timestampType, static_cast<int64_t>(upper), tree, scalars, stream, mr);
+    upperExpr = &tree.push(Operation{Op::LESS_EQUAL, columnRef, *literal});
+  }
+  if (lowerExpr && upperExpr) {
+    return tree.push(Operation{Op::NULL_LOGICAL_AND, *lowerExpr, *upperExpr});
+  } else if (lowerExpr) {
+    return *lowerExpr;
+  } else if (upperExpr) {
+    return *upperExpr;
+  }
+  // Every tick of the column lies in the range: every non-null row passes.
+  return tree.push(Operation{Op::EQUAL, columnRef, columnRef});
+}
+
 cudf::ast::expression const& createAlwaysFalseExpr(
     const cudf::ast::column_reference& columnRef,
     cudf::ast::tree& tree) {
@@ -537,7 +703,8 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes);
+    const SubfieldFilterDecimalTypes* decimalTypes,
+    cudf::type_id timestampType);
 
 cudf::ast::expression const& createAstFromFiltersOr(
     const common::Subfield& subfield,
@@ -545,7 +712,8 @@ cudf::ast::expression const& createAstFromFiltersOr(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes) {
+    const SubfieldFilterDecimalTypes* decimalTypes,
+    cudf::type_id timestampType) {
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
 
@@ -555,7 +723,13 @@ cudf::ast::expression const& createAstFromFiltersOr(
   exprRefs.reserve(filters.size());
   for (const auto* subFilter : filters) {
     auto const& subExpr = createAstFromSubfieldFilterImpl(
-        subfield, *subFilter, tree, scalars, inputRowSchema, decimalTypes);
+        subfield,
+        *subFilter,
+        tree,
+        scalars,
+        inputRowSchema,
+        decimalTypes,
+        timestampType);
     exprRefs.push_back(&subExpr);
   }
 
@@ -572,7 +746,8 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes) {
+    const SubfieldFilterDecimalTypes* decimalTypes,
+    cudf::type_id timestampType) {
   // First, create column reference from subfield
   // For now, only support simple field references
   if (subfield.path().empty() ||
@@ -726,7 +901,13 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
         ranges.push_back(range.get());
       }
       return createAstFromFiltersOr(
-          subfield, ranges, tree, scalars, inputRowSchema, decimalTypes);
+          subfield,
+          ranges,
+          tree,
+          scalars,
+          inputRowSchema,
+          decimalTypes,
+          timestampType);
     }
 
     case common::FilterKind::kMultiRange: {
@@ -736,7 +917,13 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
         return createAlwaysFalseExpr(columnRef, tree);
       }
       return createAstFromFiltersOr(
-          subfield, valueFilters, tree, scalars, inputRowSchema, decimalTypes);
+          subfield,
+          valueFilters,
+          tree,
+          scalars,
+          inputRowSchema,
+          decimalTypes,
+          timestampType);
     }
 
     case common::FilterKind::kNegatedBigintRange: {
@@ -765,7 +952,30 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
       return tree.push(Operation{Op::NOT, innerResult.get()});
     }
 
+    case common::FilterKind::kTimestampRange: {
+      // Patch 42: the literals take the unit of the reader's timestamp
+      // columns.
+      return createTimestampRangeExpr(
+          filter, tree, scalars, columnRef, timestampType, stream, mr);
+    }
+
+    case common::FilterKind::kAlwaysTrue: {
+      // Patch 42: every non-null row passes; the nulls AlwaysTrue admits are
+      // added by createAstFromSubfieldFilter(). The IsNotNull tree, rather
+      // than column == column, which IEEE comparison makes false for a NaN,
+      // and rather than a bare boolean literal, which the reader's statistics
+      // pass does not expect as a whole filter.
+      auto const& nullCheck = tree.push(Operation{Op::IS_NULL, columnRef});
+      return tree.push(Operation{Op::NOT, nullCheck});
+    }
+
+    case common::FilterKind::kAlwaysFalse: {
+      // Patch 42: no row passes, nulls included.
+      return createAlwaysFalseExpr(columnRef, tree);
+    }
+
     default:
+      // Keep isSubfieldFilterSupportedByCudf() in step with the cases above.
       VELOX_NYI(
           "Filter type {} not yet supported for subfield filter conversion",
           static_cast<int>(filter.kind()));
@@ -773,6 +983,47 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
 }
 
 } // namespace
+
+bool isSubfieldFilterSupportedByCudf(const common::Filter& filter) {
+  // Patch 42: one case per FilterKind, so that a kind added to velox fails to
+  // compile here until createAstFromSubfieldFilterImpl() and this agree on it.
+  switch (filter.kind()) {
+    case common::FilterKind::kAlwaysFalse:
+    case common::FilterKind::kAlwaysTrue:
+    case common::FilterKind::kIsNull:
+    case common::FilterKind::kIsNotNull:
+    case common::FilterKind::kBoolValue:
+    case common::FilterKind::kBigintRange:
+    case common::FilterKind::kBigintValuesUsingHashTable:
+    case common::FilterKind::kBigintValuesUsingBitmask:
+    case common::FilterKind::kNegatedBigintRange:
+    case common::FilterKind::kDoubleRange:
+    case common::FilterKind::kFloatRange:
+    case common::FilterKind::kBytesRange:
+    case common::FilterKind::kBytesValues:
+    case common::FilterKind::kNegatedBytesValues:
+    case common::FilterKind::kBigintMultiRange:
+    case common::FilterKind::kHugeintRange:
+    case common::FilterKind::kTimestampRange:
+    case common::FilterKind::kHugeintValuesUsingHashTable:
+      return true;
+    case common::FilterKind::kMultiRange: {
+      // The conversion builds each child; an IsNull child is left out.
+      const auto& children =
+          static_cast<const common::MultiRange&>(filter).filters();
+      return std::all_of(
+          children.begin(), children.end(), [](const auto& child) {
+            return isSubfieldFilterSupportedByCudf(*child);
+          });
+    }
+    case common::FilterKind::kNegatedBigintValuesUsingHashTable:
+    case common::FilterKind::kNegatedBigintValuesUsingBitmask:
+    case common::FilterKind::kNegatedBytesRange:
+    case common::FilterKind::kBigintValuesUsingBloomFilter:
+      return false;
+  }
+  return false;
+}
 
 bool hasDecimalSubfieldFilter(
     const common::SubfieldFilters& subfieldFilters,
@@ -799,9 +1050,16 @@ cudf::ast::expression const& createAstFromSubfieldFilter(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes) {
+    const SubfieldFilterDecimalTypes* decimalTypes,
+    cudf::type_id timestampType) {
   auto const& expression = createAstFromSubfieldFilterImpl(
-      subfield, filter, tree, scalars, inputRowSchema, decimalTypes);
+      subfield,
+      filter,
+      tree,
+      scalars,
+      inputRowSchema,
+      decimalTypes,
+      timestampType);
   if (filter.testNull() && filter.kind() != common::FilterKind::kIsNull &&
       filter.kind() != common::FilterKind::kIsNotNull) {
     using Op = cudf::ast::ast_operator;
@@ -823,7 +1081,8 @@ cudf::ast::expression const& createAstFromSubfieldFilters(
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes) {
+    const SubfieldFilterDecimalTypes* decimalTypes,
+    cudf::type_id timestampType) {
   using Op = cudf::ast::ast_operator;
   using Operation = cudf::ast::operation;
 
@@ -835,7 +1094,13 @@ cudf::ast::expression const& createAstFromSubfieldFilters(
       continue;
     }
     auto const& expr = createAstFromSubfieldFilter(
-        subfield, *filterPtr, tree, scalars, inputRowSchema, decimalTypes);
+        subfield,
+        *filterPtr,
+        tree,
+        scalars,
+        inputRowSchema,
+        decimalTypes,
+        timestampType);
     exprRefs.push_back(&expr);
   }
 

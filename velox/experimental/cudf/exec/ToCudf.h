@@ -53,4 +53,15 @@ void unregisterCudf();
 /// Returns true if cuDF is registered.
 bool cudfIsRegistered();
 
+/// Patch 170: returns the driver limit of every pipeline of a task that is
+/// planned while 'numQueries' distinct queries have a running task on this
+/// worker: 'idleLimit' when that is above 0 and 'numQueries' is at most
+/// 'idleQueries', 'normalLimit' otherwise. A limit of 0 is no limit. See
+/// CudfConfig::maxDriversPerPipelineIdle.
+int32_t loadAwareDriverLimit(
+    int32_t normalLimit,
+    int32_t idleLimit,
+    int32_t idleQueries,
+    int32_t numQueries);
+
 } // namespace facebook::velox::cudf_velox

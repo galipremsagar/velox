@@ -28,7 +28,10 @@ namespace facebook::velox::ucx_exchange {
 
 /// Struct that bundles a packed_table with the CUDA stream that was used
 /// to allocate its memory. This allows the receiver to reuse the same stream
-/// for subsequent operations on the data.
+/// for subsequent operations on the data. Invariant: the packed buffer also
+/// deallocates on 'stream' (the receive buffer is allocated on it; a buffer
+/// handed over in-process is rebound to it), so a consumer that computes on
+/// 'stream' may drop the table without a host wait.
 struct PackedTableWithStream {
   std::unique_ptr<cudf::packed_table> packedTable;
   cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
@@ -107,6 +110,11 @@ class UcxExchangeQueue {
       bool* atEnd,
       ContinueFuture* future,
       ContinuePromise* stalePromise);
+
+  /// Patch 122: dequeues a packed table only if one is queued. Returns null
+  /// without registering a wait when the queue is empty, with 'atEnd' set
+  /// when no more data is expected; throws like dequeueLocked() on an error.
+  PackedTableWithStreamPtr dequeueIfQueuedLocked(bool* atEnd);
 
   /// Returns the number of queued packed tables. Safe to call without
   /// 'mutex_'.

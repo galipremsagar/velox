@@ -107,11 +107,24 @@ class UcxExchangeTestBase : public testing::Test {
 
   void SetUp() override;
 
+  // Patch 99-batching: UcxPartitionedOutput flushes its pending inputs as
+  // they arrive while the device is low on memory, which would change the
+  // chunk counts batchAccumulationTest asserts (a co-located worker's pool
+  // reads as used memory from this process). SetUp pins "not low" for every
+  // case of this fixture; TearDown restores the measurement.
+  void TearDown() override;
+
   // Returns a split that makes the UcxExchange fetch partition 'partitionId' of
   // task 'taskId' over this process's Communicator.
   exec::Split remoteSplit(std::string_view taskId, int partitionId);
 
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
+
+  // Patch 122: see SetUp().
+  int64_t savedExchangeOutputBatchRows_{0};
+
+  // Patch 125: see SetUp().
+  bool savedExchangeBatchConcatEnabled_{true};
 };
 
 } // namespace facebook::velox::ucx_exchange

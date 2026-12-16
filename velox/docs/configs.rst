@@ -1250,6 +1250,23 @@ The legacy ``hive.s3.`` prefix is still accepted as a deprecated fallback; a
 key set with the ``s3.`` prefix takes precedence over the same key set with the
 ``hive.s3.`` prefix. New configurations should use the ``s3.`` prefix.
 
+The experimental, default-off direct-receive build (``VELOX_ENABLE_S3_DIRECT_RECEIVE``)
+needs exact patched curl and AWS SDK revisions. Install them into a shared
+isolated prefix before configuring either a CPU-only or cuDF-enabled Velox
+build::
+
+  export DEPENDENCY_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/velox/s3-direct-receive"
+  export S3_DIRECT_RECEIVE_INSTALL_PREFIX="${DEPENDENCY_DIR}/prefix"
+  source scripts/setup-common.sh
+  install_s3_direct_receive_deps
+
+Then enable ``VELOX_ENABLE_S3_DIRECT_RECEIVE`` and pass the prefix printed by
+the installer as ``CMAKE_PREFIX_PATH``, ``AWSSDK_ROOT_DIR``, ``AWSSDK_DIR``,
+and ``CURL_DIR``. Ordinary S3 builds continue to use ``install_aws_deps`` and
+the stock AWS SDK, and do not resolve these patched dependencies; with the
+option off, ``s3.direct-receive-mode`` and ``s3.adaptive-tcp-mss-enabled``
+accept only their default values.
+
 .. list-table::
    :widths: 30 10 10 70
    :header-rows: 1
@@ -1362,6 +1379,24 @@ key set with the ``s3.`` prefix takes precedence over the same key set with the
        Otherwise, the file is split into multiple equal sized chunks of this part size excluding the last chunk.
        The `AWS specification <https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html> `_ limits the part size between 5MB and 5GB.
        Some S3 backend providers enforce these limits strictly.
+   * - ``s3.adaptive-tcp-mss-enabled``
+     - bool
+     - false
+     - Experimental; requires the ``VELOX_ENABLE_S3_DIRECT_RECEIVE`` build with its patched AWS SDK, and is rejected otherwise.
+       Observe ``TCP_INFO`` after successful, sufficiently large S3 responses and avoid reusing standard-MTU connections only after a jumbo-capable connection has been observed on the same local address and IP family.
+       A bounded fallback retains a working standard-MTU connection if jumbo connectivity disappears. Linux and the patched AWS SDK curl client only. Proxied connections are not classified.
+       Part of the S3 filesystem cache identity, so buckets with different settings get separate clients.
+   * - ``s3.direct-receive-mode``
+     - string
+     - disabled
+     - **Allowed values:** "disabled", "caller-buffer", "preferred", "required".
+       Experimental. "caller-buffer" receives accepted response data into caller-owned CPU-addressable host buffers without requiring kTLS.
+       "preferred" attempts strict RX kTLS over HTTPS and retries on a fresh connection with caller-buffer receive only after a zero-body capability rejection; with plain HTTP it resolves directly to "caller-buffer".
+       "required" requires HTTPS and fails unless strict RX kTLS is active.
+       Every mode other than "disabled" requires ``VELOX_ENABLE_S3_DIRECT_RECEIVE`` and the patched AWS SDK/curl receive-buffer ABI; the HTTPS "preferred" and "required" modes additionally require strict RX kTLS build support. A stock build rejects them with a user error when the S3 file is opened.
+       This property controls standard Velox S3 reads through ``S3ReadFile``, that is CPU scans and cuDF scans using buffered input (``cudf.hive.use-buffered-input=true``).
+       Direct cuDF/KvikIO reads (``cudf.hive.use-buffered-input=false``) bypass the Velox S3 filesystem and are not affected: the KvikIO pinned by this tree has no direct-receive mode.
+       Part of the S3 filesystem cache identity together with ``s3.ssl.enabled``.
 
 Bucket Level Configuration
 """"""""""""""""""""""""""
@@ -1628,6 +1663,66 @@ Note: These configurations are experimental and subject to change.
      - integer
      - 50
      - The initial percent of GPU memory to allocate for pool or arena memory resources.
+   * - cudf.device_alloc_retry_max_ms
+     - integer
+     - 20000
+     - A device allocation that fails with an out-of-memory is retried after short waits (5 ms, doubling to 200 ms) for up to this long before the error is raised, so that memory other queries are releasing at that moment is waited for instead of failing the query. The UCX communicator thread never waits. 0 disables the retries.
+   * - cudf.memory_statistics_enabled
+     - bool
+     - true
+     - If true, the cuDF memory resource, and the separate ``cudf.output_mr`` resource when one is configured, is wrapped in an ``rmm::mr::statistics_resource_adaptor`` so that the live allocated bytes can be reported. Each adaptor takes its one lock on every allocation and free, which every driver thread and the exchange thread allocating through the wrapped resource contend for. If false, the memory resource is installed directly, no statistics are kept, and the live-bytes report is unavailable (-1), as when cuDF is not registered.
+   * - cudf.host_to_device_staging_enabled
+     - bool
+     - false
+     - If true, buffered GPU reads (``cudf.hive.use-buffered-input=true``) stage cache-backed and pageable host input through bounded pinned host windows before asynchronous host-to-device copies. Off by default: reads then copy from pageable host memory. Enabling it lazily allocates ``cudf.host_to_device_staging_window_sets`` x 2 x ``cudf.host_to_device_staging_window_bytes`` of pinned host memory per worker process on the first large buffered batch.
+   * - cudf.host_to_device_staging_window_bytes
+     - integer
+     - 134217728
+     - Size in bytes of each process-wide pinned host staging window.
+   * - cudf.host_to_device_staging_pack_threads
+     - integer
+     - 4
+     - Number of persistent host threads in each pinned staging window set. Total persistent pack threads are this value multiplied by ``cudf.host_to_device_staging_window_sets``.
+   * - cudf.host_to_device_staging_window_sets
+     - integer
+     - 2
+     - Number of concurrent two-window sets in the process-wide pinned host staging arena. Total pinned memory is twice this value multiplied by ``cudf.host_to_device_staging_window_bytes``. If a later set cannot be allocated, completed sets remain available. The effective capacity and active leases are recorded as the ``cudfPinnedStagingWindowSetCapacityAtAcquireSamples`` and ``cudfPinnedStagingActiveLeasesAtAcquireSamples`` runtime distributions; their sums are sample totals, not gauges.
+   * - cudf.cache_host_registration_enabled
+     - bool
+     - false
+     - If true, back AsyncDataCache entries filled by the GPU readers (BufferedInput and the KvikIO read-through cache) with reusable CUDA-registered host slabs, so cache fills and host-to-device copies share the same registered storage. Off by default: cache entries use ordinary allocator memory and the staging fallback. See ``velox/experimental/cudf/README.md``.
+   * - cudf.cache_host_registration_max_bytes
+     - integer
+     - 34359738368
+     - Process-wide limit on registered slab capacity, including unused slices and pending registrations, when ``cudf.cache_host_registration_enabled`` is true. Must be positive when the feature is enabled. Admissions beyond the limit use ordinary cache memory and staging; other CUDA/UCX/staging host registrations are outside this budget.
+   * - cudf.exchange_compression
+     - string
+     - none
+     - GPU codec policy for UCX exchange payloads (``cudf.exchange=true`` and ``TransportKind::kUcx`` edges only). ``none`` sends raw device buffers. ``column`` applies the per-column codec unconditionally, ``column-adaptive`` uses fused encode/send/decode samples to skip the codec where it does not pay, and ``column-adaptive-freq-pfor-min128`` additionally enables the dictionary/frequency/delta-frequency PFOR candidates for numeric regions of at least 128 MiB. See ``velox/experimental/ucx-exchange/COMPRESSION.md`` for all policy names.
+   * - cudf.exchange_compression_pipeline
+     - bool
+     - false
+     - If true, run exchange compression and decompression on a bounded codec executor instead of the UCXX communicator thread, so transport progress overlaps the GPU codec.
+   * - cudf.exchange_compression_pipeline_threads
+     - integer
+     - 1
+     - Maximum number of codec tasks executing concurrently per worker process when the pipeline is enabled. Must be greater than zero.
+   * - cudf.exchange_compression_min_bytes
+     - integer
+     - 0
+     - Exchange chunks smaller than this many bytes are sent without attempting the GPU codec. Zero disables the size gate; the codec's own post-encode gain check still applies. Must not be negative.
+   * - cudf.exchange_compression_safety_margin
+     - double
+     - 1.10
+     - In the adaptive policies, the estimated transfer saving must exceed the measured codec cost by this factor before compression is selected. Must be at least 1.0.
+   * - cudf.exchange_compression_allow_cuda_ipc
+     - bool
+     - false
+     - If true, endpoints that advertise a CUDA IPC lane (including mixed SRD/IPC endpoints) may use the configured codec. False keeps such endpoints uncompressed. Only the endpoint veto is lifted; size, gain and adaptive cost checks still apply, and the in-process same-worker path stays uncompressed.
+   * - cudf.wxd_gpu_defaults_enabled
+     - bool
+     - false
+     - If true, ``registerCudf()`` supplies the UCX (when ``cudf.exchange`` is true) and KvikIO environment defaults of the WXD/IBM GPU deployment profile before UCXX or KvikIO initialize, without overwriting variables already set. It changes no other configuration default; the profile's property values are listed in ``velox/experimental/cudf/WXD_IBM_DEFAULTS.md`` and must be set explicitly.
    * - cudf.function_name_prefix
      - string
      - ""
@@ -1652,14 +1747,78 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, log a reason for falling back to Velox CPU execution, when an operation is not supported in cuDF execution.
+   * - cudf.join_filter_varchar_cast_enabled
+     - bool
+     - false
+     - If true, a hash or nested loop join whose filter holds a CAST from VARCHAR runs on the GPU instead of falling back to the CPU. The GPU casts every row of a side, where the CPU casts only the pairs the join matches and drops a cast error the rest of the filter settles, so a string that spells no value of the target type in a row the join never matches, or in a pair the rest of the filter decides, fails the query on the GPU and not on the CPU. Enable it only for data known to hold valid values; a TRY_CAST, which gives NULL instead, runs on the GPU without it.
+   * - cudf.join_max_pairs_per_batch
+     - integer
+     - 268435456
+     - Index pairs a GPU join may produce per step, which bounds its two index vectors to 8 bytes per pair. A hash join probes each probe batch in ranges of probe rows whose match counts fit the budget (a probe row with more matches than the budget forms a range of its own, bounded by the build table), and a nested loop join iterates the probe batch in slices of at most this many probe x build pairs. Each step is one output step of the operator, so a join whose output exceeds the budget takes several steps instead of failing on the size of its indices. Capped at cudf::size_type max - 1.
+   * - cudf.join_output_batch_bytes
+     - integer
+     - 1073741824
+     - Estimated device bytes of one materialized GPU join output batch (hash and nested loop joins). The gathered rows of a step are emitted in batches of at most this many bytes, estimated from the output columns' types and average string lengths, and of at most cudf.batch_size_max_threshold rows. Note that cudf.batch_size_max_threshold also splits a hash join's build side into several hash tables that are probed one after the other; the two join keys above are the intended knobs for large join outputs.
+   * - cudf.distinct_compaction_bytes
+     - integer
+     - 1073741824
+     - Device bytes of raw (not yet deduplicated) keys a single or final GPU DISTINCT step buffers before it deduplicates what it holds, bucket by bucket, together with the keys deduplicated before; it also compacts when the buffered raw keys outweigh those keys or when the device runs low, so its memory follows the distinct result rather than the input.
+   * - cudf.distinct_spill_max_bytes
+     - integer
+     - 17179869184
+     - The most pinned host memory one GPU DISTINCT operator may hold in spilled buckets. A spill past it fails the query with a user error instead of exhausting the host.
+   * - cudf.scan_memory_wait_fraction
+     - double
+     - 0.25
+     - A GPU table scan waits before reading its next chunk while less than this fraction of the device memory is free, so that the operators downstream drain before the reader allocates. 0 disables the wait.
+   * - cudf.scan_max_concurrent_chunks
+     - integer
+     - 16
+     - At most this many chunks are read, decompressed and filtered at once by the GPU table scans of one worker; a scan whose turn has not come waits, bounded by cudf.scan_memory_wait_max_ms. 0 disables the limit.
+   * - cudf.scan_memory_budget_fraction
+     - double
+     - 0.3
+     - The chunks being read by the GPU table scans of one worker may together take this fraction of the device memory: a read reserves twice the chunk's decompressed size estimated from the Parquet footer and waits, bounded by cudf.scan_memory_wait_max_ms, while that does not fit; a read is admitted whenever none is in flight. 0 disables the budget.
+   * - cudf.scan_memory_wait_max_ms
+     - integer
+     - 30000
+     - The longest a GPU table scan waits for device memory before one chunk; past it the read proceeds and may fail with an out-of-memory as it would have without the wait.
+   * - cudf.exchange_drain_on_close
+     - bool
+     - true
+     - A UCX exchange source closed before the end of its stream keeps matching the producer's sends with receives that take nothing until the stream ends, so that the page send in flight for it completes and the producer releases the page's device buffer. false restores the old behaviour, under which every such page stayed allocated for the life of the worker.
+   * - cudf.varchar_cast_lenient_inf_nan_enabled
+     - bool
+     - false
+     - If true, the GPU CAST and TRY_CAST from VARCHAR to REAL or DOUBLE accept inf, infinity and nan in any letter case after an optional sign, the spellings the CPU accepts under the query configuration property cast_string_to_floating_point_lenient_inf_nan, whether or not a session sets that configuration, and a session that sets it keeps those casts on the GPU instead of falling back to the CPU. Otherwise the GPU accepts NaN and Infinity in exactly that case, as Presto does, and such a session falls back. The CPU casts are not affected: a cast evaluated on the CPU stays strict unless that configuration is set. Enable it for data whose writer printed the C-style spellings and whose queries should read them as values on the GPU; it deviates from Presto.
    * - cudf.function_engine
      - string
      - presto
+     - Register the function for a specific engine. The optional values are presto or spark.
    * - cudf.timestamp_unit
      - string
      - ns
      - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
-     - Register the function for a specific engine. The optional values are presto or spark.
+   * - cudf.presto_output_enabled
+     - bool
+     - true
+     - If true, a task output with one destination buffer (a single, broadcast or arbitrary output without partition keys) that uses the Presto serde without compression is serialized into Presto pages on the GPU by CudfPrestoOutput. Otherwise the GPU batches are converted to Velox vectors and serialized by PartitionedOutput on the CPU. The pages carry a checksum when the output buffer manager has a Presto output stream listener, as the pages of PartitionedOutput do. Also a query config key.
+   * - cudf.presto_output_page_bytes
+     - integer
+     - 8388608
+     - Serialized bytes per Presto page built on the GPU; a page exceeds it by less than one row and holds at most 1048576 rows. CudfPrestoOutput gathers input until it fills a page, unless the output flushes eagerly. Also a query config key.
+   * - cudf.presto_output_compression
+     - string
+     - none
+     - Compression of the Presto pages CudfPrestoOutput builds on the GPU: none, or lz4 for nvcomp's batched LZ4, whose output is the LZ4 block format that a Presto coordinator reads with exchange.compression-codec=LZ4. A page is sent compressed when its compressed body is below cudf.presto_output_min_compression_ratio of the uncompressed one and the body fits nvcomp's 16 MiB chunk; the other pages go out uncompressed, as the Presto page format allows page by page. The pages are then cudf.presto_output_lz4_page_bytes large, and an LZ4 shuffle compression is served by the GPU instead of falling back to PartitionedOutput. Also a query config key.
+   * - cudf.presto_output_min_compression_ratio
+     - double
+     - 0.8
+     - Under cudf.presto_output_compression=lz4, a page is sent compressed only when its compressed body is below this fraction of the uncompressed body, in (0, 1]. Also a query config key.
+   * - cudf.presto_output_lz4_page_bytes
+     - integer
+     - 1048576
+     - Serialized bytes per Presto page in place of cudf.presto_output_page_bytes under cudf.presto_output_compression=lz4: nvcomp compresses the pages of a wave in parallel, so smaller pages compress faster. Also a query config key.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
@@ -1692,6 +1851,56 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - bool
      - false
      - Whether to serialize I/O submission batches to prevent requests from concurrent splits from interleaving.
+   * - cudf.hive.kvikio-host-cache-enabled
+     - cudf.hive.kvikio_host_cache_enabled
+     - bool
+     - false
+     - Whether KvikIO data sources (``cudf.hive.use-buffered-input=false``) read through the process-wide AsyncDataCache, so repeated scans of a cacheable split are served from host memory (and SSD when configured) instead of remote storage. Has no effect without an AsyncDataCache instance or for splits the scheduler marks non-cacheable. Off by default: a plain configuration keeps the direct KvikIO path. Cache entries filled this way can use the registered slab backing selected by ``cudf.cache_host_registration_enabled``; see ``velox/experimental/cudf/README.md``.
+   * - cudf.hive.kvikio-host-cache-decompressed
+     - cudf.hive.kvikio_host_cache_decompressed
+     - bool
+     - false
+     - Whether the KvikIO host cache (``cudf.hive.kvikio-host-cache-enabled``) holds the column chunks the cuDF reader reads with their pages already decompressed. A chunk is decompressed once, on the host, when it enters the cache; a warm read then copies uncompressed pages to the device and decompresses nothing there. Only chunks of V1 data pages and a dictionary page in ZSTD, SNAPPY, GZIP or (with lz4 in the build) LZ4_RAW take this form; any other chunk is read as before and counted under ``cudfKvikioDecompressedRefusedChunks``. The cache then holds the uncompressed size of such chunks. Has no effect without the KvikIO host cache, with ``cudf.hive.footer-cache-dir`` set, for a filter-first read, or for a read with a filter whose row groups are not chosen on the host (``cudf.hive.host-row-group-pruning=false``); such a split is counted under ``cudfKvikioDecompressedSkippedSplits``.
+   * - cudf.hive.key-sketch-enabled
+     - cudf.hive.key_sketch_enabled
+     - bool
+     - false
+     - Whether a table scan leaves out the row groups in which no row can pass an equality or IN filter on a VARCHAR or VARBINARY column that the plan applies directly above the scan. Whether a row group can hold one of the filter's values is answered by a key sketch of the column's values in that row group (a split-block bloom filter over XXH64 of the stored bytes), which the worker builds in the background on the connector's I/O executor the first time a scan asks for a file column, and keeps in a process-wide cache. Until the sketches of a file exist its row groups are read as before, and the filter above the scan drops the rows in every case, so the rows a query returns do not depend on this setting. Applies to top-level BYTE_ARRAY columns with V1 data pages (PLAIN or dictionary) and to splits that carry the size and the modification time of their file. Sketches are built for scans that read through KvikIO (``cudf.hive.use-buffered-input=false``), from the decompressed column chunks of the KvikIO host cache when it holds them (``cudf.hive.kvikio-host-cache-decompressed``) and from storage otherwise. Counted under ``cudfKeySketch*`` runtime metrics.
+   * - cudf.hive.key-sketch-bits-per-key
+     - cudf.hive.key_sketch_bits_per_key
+     - double
+     - 26.4
+     - Size of a key sketch in bits per value of its row group. 26.4 gives one false answer in about 10,000 tests of a value the row group does not hold, 16.9 one in 1,000. Must be positive. Applies to the sketches a scan asks for; cached ones keep their size.
+   * - cudf.hive.key-sketch-cache-bytes
+     -
+     - integer
+     - 2147483648
+     - Byte bound of the process-wide cache of key sketches: plain heap that no Velox pool accounts for. The least recently used file columns go first. 0 builds and caches nothing.
+   * - cudf.hive.key-sketch-max-values
+     - cudf.hive.key_sketch_max_values
+     - integer
+     - 10000
+     - The longest list of values of one filter term that is tested against key sketches; a longer list is left to the filter alone.
+   * - cudf.hive.key-sketch-max-chunk-bytes
+     - cudf.hive.key_sketch_max_chunk_bytes
+     - integer
+     - 268435456
+     - A column chunk with more uncompressed bytes than this gets no key sketch and is always read: a build holds the chunk's decompressed pages and eight bytes per value on the host.
+   * - cudf.hive.key-sketch-build-threads
+     -
+     - integer
+     - 2
+     - Builds of key sketches that run at once on the connector's I/O executor. 0 builds nothing; sketches that exist are still used.
+   * - cudf.hive.key-sketch-max-pending-builds
+     -
+     - integer
+     - 1024
+     - File columns whose key sketches may wait for a build or be built at once. A request beyond that is dropped and made again by the next scan that misses the sketches.
+   * - cudf.hive.host-row-group-pruning
+     - cudf.hive.host_row_group_pruning
+     - bool
+     - true
+     - Whether the row groups a pushed-down filter rules out are pruned on the host from the Parquet column-chunk statistics, with the same test as the CPU Parquet reader, instead of by cuDF's GPU statistics filter pass (``filter_row_groups_with_stats``), which costs device allocations, an AST kernel and a device synchronization per split. Nested subfields, columns without statistics and types the host test does not cover keep their row groups; the pushed-down filter still runs on the GPU for the rows read.
    * - parquet.reader.use-pandas-metadata
      - parquet.reader.use_pandas_metadata
      - bool

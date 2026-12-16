@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -28,8 +29,18 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/Time.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/device_buffer.hpp>
+#include "velox/experimental/cudf/exec/GpuResources.h"
+#include <fmt/format.h>
 #include <gmock/gmock.h>
+#include <cctype>
+#include <functional>
+#include <chrono>
+#include <thread>
 
 namespace facebook::velox::exec::test {
 
@@ -66,6 +77,27 @@ class ToCudfSelectionTest : public OperatorTestBase {
       vectors.push_back(fuzzer.fuzzInputRow(rowType));
     }
     return vectors;
+  }
+
+  // Patch 170: a task of the query 'queryId' that is created and not
+  // started. Task::numRunningQueries() counts it like a started one.
+  std::shared_ptr<exec::Task> createUnstartedTask(
+      const std::string& taskId,
+      const std::string& queryId) {
+    core::PlanFragment planFragment;
+    planFragment.planNode =
+        PlanBuilder()
+            .values({makeRowVector({makeFlatVector<int64_t>({1, 2, 3})})})
+            .planNode();
+    return exec::Task::create(
+        taskId,
+        std::move(planFragment),
+        0,
+        core::QueryCtx::Builder()
+            .executor(driverExecutor_.get())
+            .queryId(queryId)
+            .build(),
+        exec::Task::ExecutionMode::kParallel);
   }
 
   bool wasCudfAggregationUsed(const std::shared_ptr<exec::Task>& task) {
@@ -236,6 +268,297 @@ TEST_F(ToCudfSelectionTest, timeToVarcharCastFallsBack) {
   EXPECT_FALSE(wasCudfFilterProjectUsed(task));
   EXPECT_TRUE(wasDefaultFilterProjectUsed(task));
   EXPECT_EQ(toOperatorStats(task->taskStats()).count("CudfFromVelox"), 0);
+}
+
+// A projection that gives a TIMESTAMP WITH TIME ZONE runs on the GPU in a UTC
+// session, where its cast matches the CPU's, and CudfToVelox types the column
+// back for the operators that follow; in another session time zone the cast,
+// and with it the projection, stays on the CPU.
+TEST_F(ToCudfSelectionTest, timestampWithTimeZoneProjection) {
+  auto input = makeRowVector(
+      {"ts"},
+      {makeNullableFlatVector<Timestamp>(
+          {Timestamp(0, 0),
+           Timestamp(1'700'000'000, 500'000'000),
+           std::nullopt})});
+  const std::string hongKongProjection =
+      "at_timezone(cast(ts as timestamp with time zone), 'Asia/Hong_Kong') "
+      "AS hkt";
+  auto plan =
+      PlanBuilder().values({input}).project({hongKongProjection}).planNode();
+  const auto hongKong = tz::getTimeZoneID("Asia/Hong_Kong");
+  auto expected = makeNullableFlatVector<int64_t>(
+      {pack(0, hongKong), pack(1'700'000'000'500, hongKong), std::nullopt},
+      TIMESTAMP_WITH_TIME_ZONE());
+
+  std::shared_ptr<Task> task;
+  auto result = AssertQueryBuilder(plan)
+                    .config("cudf.enabled", true)
+                    .copyResults(pool(), task);
+  facebook::velox::test::assertEqualVectors(
+      makeRowVector({"hkt"}, {expected}), result);
+  // The type compares instants alone, so check the zone keys as well.
+  auto* actual = result->childAt(0)->as<SimpleVector<int64_t>>();
+  ASSERT_NE(actual, nullptr);
+  EXPECT_EQ(result->childAt(0)->type()->toString(), "TIMESTAMP WITH TIME ZONE");
+  for (vector_size_t row = 0; row < 2; ++row) {
+    EXPECT_EQ(expected->valueAt(row), actual->valueAt(row));
+  }
+  EXPECT_TRUE(wasCudfFilterProjectUsed(task));
+  EXPECT_FALSE(wasDefaultFilterProjectUsed(task));
+  EXPECT_EQ(toOperatorStats(task->taskStats()).count("CudfToVelox"), 1);
+
+  AssertQueryBuilder(plan)
+      .config("cudf.enabled", true)
+      .config(QueryConfig::kSessionTimezone, "Asia/Kolkata")
+      .copyResults(pool(), task);
+  EXPECT_FALSE(wasCudfFilterProjectUsed(task));
+  EXPECT_TRUE(wasDefaultFilterProjectUsed(task));
+}
+
+// count, min and max over the TIMESTAMP WITH TIME ZONE a GPU projection gives
+// run on the GPU (patch 65: the packed order is the order of the instants);
+// grouping by one stays on the CPU, which groups by the instant alone.
+TEST_F(ToCudfSelectionTest, aggregateOverTimestampWithTimeZone) {
+  auto input = makeRowVector(
+      {"ts"},
+      {makeNullableFlatVector<Timestamp>(
+          {Timestamp(0, 0), Timestamp(0, 0), Timestamp(1, 0), std::nullopt})});
+  const std::string hongKongProjection =
+      "at_timezone(cast(ts as timestamp with time zone), 'Asia/Hong_Kong') "
+      "AS hkt";
+  const auto run = [&](const std::string& aggregate,
+                       const VectorPtr& expected) {
+    auto plan = PlanBuilder()
+                    .values({input})
+                    .project({hongKongProjection})
+                    .singleAggregation({}, {aggregate})
+                    .planNode();
+    return AssertQueryBuilder(plan)
+        .config("cudf.enabled", true)
+        .assertResults(makeRowVector({expected}));
+  };
+
+  auto countTask =
+      run("count(hkt)", makeFlatVector<int64_t>(std::vector<int64_t>{3}));
+  EXPECT_TRUE(wasCudfFilterProjectUsed(countTask));
+  EXPECT_TRUE(wasCudfAggregationUsed(countTask));
+
+  const auto hongKong = tz::getTimeZoneID("Asia/Hong_Kong");
+  auto maxTask =
+      run("max(hkt)",
+          makeFlatVector<int64_t>(
+              std::vector<int64_t>{pack(1'000, hongKong)},
+              TIMESTAMP_WITH_TIME_ZONE()));
+  EXPECT_TRUE(wasCudfFilterProjectUsed(maxTask));
+  EXPECT_TRUE(wasCudfAggregationUsed(maxTask));
+  EXPECT_FALSE(wasDefaultHashAggregationUsed(maxTask));
+
+  auto minTask =
+      run("min(hkt)",
+          makeFlatVector<int64_t>(
+              std::vector<int64_t>{pack(0, hongKong)},
+              TIMESTAMP_WITH_TIME_ZONE()));
+  EXPECT_TRUE(wasCudfAggregationUsed(minTask));
+
+  // Grouping by the zoned timestamp: CPU.
+  auto groupPlan = PlanBuilder()
+                       .values({input})
+                       .project({hongKongProjection})
+                       .singleAggregation({"hkt"}, {"count(1)"})
+                       .planNode();
+  std::shared_ptr<Task> groupTask;
+  auto grouped = AssertQueryBuilder(groupPlan)
+                     .config("cudf.enabled", true)
+                     .copyResults(pool(), groupTask);
+  EXPECT_EQ(grouped->size(), 3);
+  EXPECT_FALSE(wasCudfAggregationUsed(groupTask));
+  EXPECT_TRUE(wasDefaultHashAggregationUsed(groupTask));
+}
+
+// Patch 67: a device allocation that fails is retried after short waits for
+// up to cudf.device_alloc_retry_max_ms. A limit no allocation can meet ends in
+// the out-of-memory after that time; a limit another thread frees up in the
+// meantime lets the retried allocation through.
+TEST_F(ToCudfSelectionTest, deviceAllocationRetryWaitsForMemory) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto savedMaxMs = config.deviceAllocRetryMaxMs;
+  config.deviceAllocRetryMaxMs = 300;
+  SCOPE_EXIT {
+    config.deviceAllocRetryMaxMs = savedMaxMs;
+  };
+  constexpr std::size_t kLimit = 8 << 20;
+  // The adaptor keeps a reference to its upstream: a named one, not a
+  // temporary.
+  rmm::mr::cuda_memory_resource cudaMr;
+  rmm::mr::limiting_resource_adaptor limited(cudaMr, kLimit);
+  auto mr = cudf_velox::withDeviceAllocationRetry(limited);
+  auto stream = cudf_velox::cudfGlobalStreamPool().get_stream();
+
+  // Fills the limit; a second buffer of the same size cannot be made.
+  auto first = std::make_unique<rmm::device_buffer>(kLimit - 1024, stream, mr);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_THROW(rmm::device_buffer(kLimit - 1024, stream, mr), rmm::out_of_memory);
+  const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - start)
+                          .count();
+  EXPECT_GE(waited, 300) << "gave up before cudf.device_alloc_retry_max_ms";
+
+  // Freed while the retries wait: the allocation goes through.
+  std::thread releaser([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    first.reset();
+  });
+  rmm::device_buffer second(kLimit - 1024, stream, mr);
+  releaser.join();
+  EXPECT_EQ(second.size(), kLimit - 1024);
+}
+
+// Patch 69: a regexp_like pattern outside the dialect the GPU shares with Java
+// (a lazy quantifier, a Unicode or POSIX class), and a date_format specifier
+// the GPU does not print (%W, %e), stay on the CPU.
+TEST_F(ToCudfSelectionTest, unsupportedRegexAndDateFormatStayOnTheCpu) {
+  auto input = makeRowVector(
+      {"s", "ts"},
+      {makeFlatVector<std::string>({"abc", "aab"}),
+       makeFlatVector<Timestamp>({Timestamp(0, 0), Timestamp(86'400, 0)})});
+  // Patterns RE2 (the CPU) accepts but the GPU dialect declines: a lazy
+  // quantifier, a Unicode class, a POSIX class.
+  for (const auto* projection :
+       {"regexp_like(s, 'a+?b') AS r",
+        "regexp_like(s, '\\pL') AS r",
+        "regexp_like(s, '[[:alpha:]]b') AS r",
+        "date_format(ts, '%W %Y') AS r",
+        "date_format(ts, '%Y %e') AS r"}) {
+    SCOPED_TRACE(projection);
+    auto plan =
+        PlanBuilder().values({input}).project({projection}).planNode();
+    std::shared_ptr<Task> task;
+    AssertQueryBuilder(plan)
+        .config("cudf.enabled", true)
+        .copyResults(pool(), task);
+    EXPECT_TRUE(wasDefaultFilterProjectUsed(task));
+  }
+}
+
+// Patch 98-datetime: date_parse reads its text in the session time zone, so a
+// session with a zone other than UTC keeps it on the CPU; date_format,
+// format_datetime, date_add over a TIMESTAMP and date_diff in a calendar unit
+// follow the zone under adjust_timestamp_to_session_timezone only, and a time
+// unit of date_diff never does.
+TEST_F(ToCudfSelectionTest, dateTimeFunctionsFollowTheSessionTimeZoneOnTheCpu) {
+  auto input = makeRowVector(
+      {"ts", "s"},
+      {makeFlatVector<Timestamp>(
+           {Timestamp(1'704'412'800, 0), Timestamp(1'704'499'200, 0)}),
+       makeFlatVector<std::string>({"2024-01-05", "2024-01-06"})});
+  struct Case {
+    std::string projection;
+    std::string sessionTimezone;
+    bool adjust;
+    bool gpu;
+  };
+  for (const auto& testCase : std::vector<Case>{
+           {"date_parse(s, '%Y-%m-%d') AS r", "", false, true},
+           {"date_parse(s, '%Y-%m-%d') AS r", "UTC", false, true},
+           {"date_parse(s, '%Y-%m-%d') AS r", "Asia/Kolkata", false, false},
+           {"date_format(ts, '%m-%d-%Y') AS r", "Asia/Kolkata", false, true},
+           {"date_format(ts, '%m-%d-%Y') AS r", "Asia/Kolkata", true, false},
+           {"format_datetime(ts, 'yyyy-MM-dd') AS r", "Asia/Kolkata", true, false},
+           {"format_datetime(ts, 'yyyy-MM-dd') AS r", "", true, true},
+           {"date_add('day', 1, ts) AS r", "Asia/Kolkata", false, true},
+           {"date_add('day', 1, ts) AS r", "Asia/Kolkata", true, false},
+           {"date_diff('second', ts, ts) AS r", "Asia/Kolkata", true, true},
+           {"date_diff('day', ts, ts) AS r", "Asia/Kolkata", true, false},
+       }) {
+    SCOPED_TRACE(fmt::format(
+        "{} zone '{}' adjust {}",
+        testCase.projection,
+        testCase.sessionTimezone,
+        testCase.adjust));
+    auto plan = PlanBuilder()
+                    .values({input})
+                    .project({testCase.projection})
+                    .planNode();
+    AssertQueryBuilder builder(plan);
+    builder.config("cudf.enabled", true);
+    if (!testCase.sessionTimezone.empty()) {
+      builder.config(
+          QueryConfig::kSessionTimezone, testCase.sessionTimezone);
+    }
+    if (testCase.adjust) {
+      builder.config(QueryConfig::kAdjustTimestampToTimezone, "true");
+    }
+    std::shared_ptr<Task> task;
+    builder.copyResults(pool(), task);
+    EXPECT_EQ(wasCudfFilterProjectUsed(task), testCase.gpu);
+    EXPECT_EQ(wasDefaultFilterProjectUsed(task), !testCase.gpu);
+  }
+}
+
+// Patch 66: the numeric cast to VARCHAR takes plain integer types only; a
+// short DECIMAL is of TypeKind::BIGINT too, and it stays on the CPU (the GPU
+// would hand a DECIMAL64 column to cudf::strings::from_integers).
+TEST_F(ToCudfSelectionTest, castDecimalToVarcharStaysOnTheCpu) {
+  auto input = makeRowVector(
+      {"d", "i"},
+      {makeFlatVector<int64_t>({150, -275}, DECIMAL(10, 2)),
+       makeFlatVector<int64_t>({150, -275})});
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .project({"cast(d as varchar) AS ds", "cast(i as varchar) AS is"})
+                  .planNode();
+  std::shared_ptr<Task> task;
+  auto result = AssertQueryBuilder(plan)
+                    .config("cudf.enabled", true)
+                    .copyResults(pool(), task);
+  auto expected = makeRowVector(
+      {"ds", "is"},
+      {makeFlatVector<std::string>({"1.50", "-2.75"}),
+       makeFlatVector<std::string>({"150", "-275"})});
+  facebook::velox::test::assertEqualVectors(expected, result);
+  EXPECT_TRUE(wasDefaultFilterProjectUsed(task));
+}
+
+// Patch 65: a TIMESTAMP WITH TIME ZONE column is a payload the GPU operators
+// carry: a local partition on another key and an order by run on the GPU with
+// it, with no conversion to the host, and give the CPU's rows.
+TEST_F(ToCudfSelectionTest, timestampWithTimeZonePayloadStaysOnTheGpu) {
+  auto input = makeRowVector(
+      {"k", "ts"},
+      {makeFlatVector<int64_t>({3, 1, 2, 1}),
+       makeNullableFlatVector<Timestamp>(
+           {Timestamp(10, 0), Timestamp(0, 0), std::nullopt, Timestamp(5, 0)})});
+  const std::string hongKongProjection =
+      "at_timezone(cast(ts as timestamp with time zone), 'Asia/Hong_Kong') "
+      "AS hkt";
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .project({"k", hongKongProjection})
+                  .localPartition({"k"})
+                  .orderBy({"hkt DESC NULLS LAST"}, false)
+                  .planNode();
+  const auto hongKong = tz::getTimeZoneID("Asia/Hong_Kong");
+  auto expected = makeRowVector(
+      {"k", "hkt"},
+      {makeFlatVector<int64_t>({3, 1, 1, 2}),
+       makeNullableFlatVector<int64_t>(
+           {pack(10'000, hongKong),
+            pack(5'000, hongKong),
+            pack(0, hongKong),
+            std::nullopt},
+           TIMESTAMP_WITH_TIME_ZONE())});
+  std::shared_ptr<Task> task;
+  auto result = AssertQueryBuilder(plan)
+                    .config("cudf.enabled", true)
+                    .maxDrivers(2)
+                    .copyResults(pool(), task);
+  facebook::velox::test::assertEqualVectors(expected, result);
+  // One conversion only: the one in front of the host sink.
+  const auto stats = toOperatorStats(task->taskStats());
+  EXPECT_EQ(stats.count("CudfToVelox"), 1);
+  EXPECT_GT(stats.count("CudfLocalPartition"), 0);
+  EXPECT_GT(stats.count("CudfOrderBy"), 0);
 }
 
 TEST_F(ToCudfSelectionTest, fallbackDoesNotInsertGpuConversion) {
@@ -435,7 +758,12 @@ DEBUG_ONLY_TEST_F(ToCudfSelectionTest, fromVeloxUsesInputTypeForZeroColumns) {
   EXPECT_THAT(fromVeloxTypes, testing::Each(ROW({}, {})->toString()));
 }
 
-TEST_F(ToCudfSelectionTest, prestoDateAddTimestampFallsBack) {
+// Patch 98-datetime: date_add over a TIMESTAMP runs on the GPU in a UTC
+// session (the calendar arithmetic follows the session zone only under
+// adjust_timestamp_to_session_timezone, covered by
+// dateTimeFunctionsFollowTheSessionTimeZoneOnTheCpu); this used to assert the
+// fallback.
+TEST_F(ToCudfSelectionTest, prestoDateAddTimestampRunsOnGpu) {
   auto input = makeRowVector(
       {"amount", "event_ts"},
       {makeFlatVector<int64_t>({1, 2, -1, 13}),
@@ -454,8 +782,8 @@ TEST_F(ToCudfSelectionTest, prestoDateAddTimestampFallsBack) {
   std::shared_ptr<Task> task;
   AssertQueryBuilder(plan).config("cudf.enabled", true).countResults(task);
 
-  ASSERT_FALSE(wasCudfFilterProjectUsed(task));
-  ASSERT_TRUE(wasDefaultFilterProjectUsed(task));
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
 }
 
 TEST_F(ToCudfSelectionTest, prestoDateTruncTimestampAdjustTimezoneFallsBack) {
@@ -1096,10 +1424,11 @@ TEST_F(ToCudfSelectionTest, zeroColumnConstantProjectionsUseCudf) {
   ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
 }
 
-// A filter over a zero-column input has no column to evaluate against and
-// stays on the CPU, whether a projection follows it or not. The filter is one
-// the GPU could otherwise evaluate, so the test fails if the rule is dropped.
-TEST_F(ToCudfSelectionTest, zeroColumnFilterFallsBack) {
+// Patch 98-operators: a filter over a zero-column input has no column to
+// evaluate against; it runs on the GPU when it folds to a constant, which
+// keeps or drops every row, fused with a projection or on its own. One that
+// does not fold (random() is not deterministic) stays on the CPU.
+TEST_F(ToCudfSelectionTest, zeroColumnFilterFoldsOrFallsBack) {
   auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3, 4})});
   createDuckDbTable({data});
 
@@ -1114,7 +1443,8 @@ TEST_F(ToCudfSelectionTest, zeroColumnFilterFallsBack) {
                   .config("cudf.enabled", true)
                   .plan(fusedPlan)
                   .assertResults("SELECT 'x', count(1) FROM tmp");
-  ASSERT_TRUE(wasDefaultFilterProjectUsed(task));
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
 
   auto filterOnlyPlan = PlanBuilder()
                             .values({data})
@@ -1126,27 +1456,107 @@ TEST_F(ToCudfSelectionTest, zeroColumnFilterFallsBack) {
              .config("cudf.enabled", true)
              .plan(filterOnlyPlan)
              .assertResults("SELECT count(1) FROM tmp");
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
+
+  auto droppingPlan = PlanBuilder()
+                          .values({data})
+                          .project({})
+                          .filter("1 > 2")
+                          .singleAggregation({}, {"count(1)"})
+                          .planNode();
+  task = AssertQueryBuilder(duckDbQueryRunner_)
+             .config("cudf.enabled", true)
+             .plan(droppingPlan)
+             .assertResults("SELECT count(1) FROM tmp WHERE 1 > 2");
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
+
+  auto randomPlan = PlanBuilder()
+                        .values({data})
+                        .project({})
+                        .filter("random() < 2.0")
+                        .singleAggregation({}, {"count(1)"})
+                        .planNode();
+  task = AssertQueryBuilder(duckDbQueryRunner_)
+             .config("cudf.enabled", true)
+             .plan(randomPlan)
+             .assertResults("SELECT count(1) FROM tmp");
   ASSERT_TRUE(wasDefaultFilterProjectUsed(task));
 }
 
-// So does a projection over a zero-column input that is not a plain constant
-// in the plan, even one that folds to a constant.
-TEST_F(ToCudfSelectionTest, zeroColumnNonConstantProjectionFallsBack) {
+// Patch 98-operators: a projection over a zero-column input runs on the GPU
+// when it folds to a constant, as every deterministic expression over no
+// column does (before, only a plain constant in the plan did); one that does
+// not fold stays on the CPU.
+TEST_F(ToCudfSelectionTest, zeroColumnFoldedProjectionUsesCudf) {
   auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3, 4})});
   createDuckDbTable({data});
 
-  auto plan = PlanBuilder()
-                  .values({data})
-                  .project({})
-                  .project({"1 + 2 AS n"})
-                  .singleAggregation({"n"}, {"count(1)"})
-                  .planNode();
-
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .project({})
+          .project(
+              {"1 + 2 AS n", "cardinality(array_constructor(1, 2)) AS c"})
+          .singleAggregation({"n", "c"}, {"count(1)"})
+          .planNode();
   auto task = AssertQueryBuilder(duckDbQueryRunner_)
                   .config("cudf.enabled", true)
                   .plan(plan)
-                  .assertResults("SELECT 3, count(1) FROM tmp");
+                  .assertResults("SELECT 3, 2, count(1) FROM tmp");
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
 
+  auto randomPlan = PlanBuilder()
+                        .values({data})
+                        .project({})
+                        .project({"random() AS r"})
+                        .singleAggregation({}, {"count(1)"})
+                        .planNode();
+  task = AssertQueryBuilder(duckDbQueryRunner_)
+             .config("cudf.enabled", true)
+             .plan(randomPlan)
+             .assertResults("SELECT count(1) FROM tmp");
+  ASSERT_TRUE(wasDefaultFilterProjectUsed(task));
+}
+
+// Patch 98-operators: a CAST from VARCHAR in one conjunct of a filter's AND
+// runs on the GPU beside another conjunct: CudfFilterProject evaluates the
+// conjuncts one by one on the rows the others keep when the whole filter
+// raises (patch 91), as the CPU's AND masks a conjunct's error; the string
+// that spells no number sits in a row the other conjunct drops. The same AND
+// as a projection, which has no such retry, stays on the CPU.
+TEST_F(ToCudfSelectionTest, castBesideConjunctInFilterUsesCudf) {
+  auto data = makeRowVector(
+      {"c0", "c1"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4, 5}),
+       makeNullableFlatVector<std::string>({"x", "5", "7", "5", std::nullopt})});
+  createDuckDbTable({data});
+
+  auto filterPlan = PlanBuilder()
+                        .values({data})
+                        .filter("c0 > 1 AND cast(c1 as bigint) = 5")
+                        .project({"c0"})
+                        .planNode();
+  auto task = AssertQueryBuilder(duckDbQueryRunner_)
+                  .config("cudf.enabled", true)
+                  .plan(filterPlan)
+                  .assertResults(
+                      "SELECT c0 FROM tmp WHERE c0 > 1 AND TRY_CAST(c1 AS BIGINT) = 5");
+  ASSERT_TRUE(wasCudfFilterProjectUsed(task));
+  ASSERT_FALSE(wasDefaultFilterProjectUsed(task));
+
+  auto projectPlan =
+      PlanBuilder()
+          .values({data})
+          .project({"c0", "c0 > 1 AND cast(c1 as bigint) = 5 AS b"})
+          .planNode();
+  task = AssertQueryBuilder(duckDbQueryRunner_)
+             .config("cudf.enabled", true)
+             .plan(projectPlan)
+             .assertResults(
+                 "SELECT c0, c0 > 1 AND TRY_CAST(c1 AS BIGINT) = 5 FROM tmp");
   ASSERT_TRUE(wasDefaultFilterProjectUsed(task));
 }
 
@@ -1279,6 +1689,327 @@ TEST_F(ToCudfSelectionTest, cudfDisabledUsesRegularAggregation) {
 
   ASSERT_FALSE(wasCudfAggregationUsed(task));
   ASSERT_TRUE(wasDefaultHashAggregationUsed(task));
+}
+
+// Patch 69b: the Presto server fills the cuDF function registry before it
+// registers its custom types (TIMESTAMP WITH TIME ZONE among them), and
+// FunctionSignatureBuilder::build() throws for a type name it does not find:
+// two from_unixtime signatures returning that type aborted every worker at
+// start on 2026-11-07. A function over a custom type registers without
+// signatures and checks the types in canEvaluate() instead (at_timezone, the
+// zoned comparisons, from_unixtime).
+TEST_F(ToCudfSelectionTest, prestoRegistrySignaturesNameNoCustomTypes) {
+  const auto customTypes = getCustomTypeNames();
+  ASSERT_GT(customTypes.count("TIMESTAMP WITH TIME ZONE"), 0);
+  const auto upper = [](std::string name) {
+    for (auto& c : name) {
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return name;
+  };
+  std::function<void(const exec::TypeSignature&, const std::string&)> check;
+  check = [&](const exec::TypeSignature& type, const std::string& function) {
+    EXPECT_EQ(customTypes.count(upper(type.baseName())), 0)
+        << function << " registers a signature naming the custom type "
+        << type.baseName()
+        << ": the Presto server fills the registry before its custom types "
+           "exist. Leave the signature out and check the types in "
+           "canEvaluate().";
+    for (const auto& parameter : type.parameters()) {
+      check(parameter, function);
+    }
+  };
+  size_t signatures = 0;
+  for (const auto& [name, specs] : cudf_velox::cudfFunctionRegistry()) {
+    for (const auto& spec : specs) {
+      for (const auto& signature : spec.signatures) {
+        ++signatures;
+        check(signature->returnType(), name);
+        for (const auto& argument : signature->argumentTypes()) {
+          check(argument, name);
+        }
+      }
+    }
+  }
+  EXPECT_GT(signatures, 0);
+}
+
+// Patch 76: the memory checks read a snapshot at most 20 ms old instead of
+// asking the driver on every call (the DISTINCT asked per input batch and the
+// scans per chunk, from hundreds of threads at once), and tests can force the
+// answer.
+TEST_F(ToCudfSelectionTest, deviceMemoryLowIsCheapAndOverridable) {
+  cudf_velox::refreshDeviceMemorySnapshot();
+  const auto start = std::chrono::steady_clock::now();
+  int lowCount = 0;
+  for (int i = 0; i < 20'000; ++i) {
+    lowCount += cudf_velox::deviceMemoryLow(0.5) ? 1 : 0;
+  }
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+  EXPECT_LT(ms, 300) << "20,000 checks took " << ms << " ms";
+  EXPECT_TRUE(lowCount == 0 || lowCount == 20'000) << lowCount;
+  EXPECT_GT(cudf_velox::availableDeviceMemoryBytes(), 0);
+  // Nothing is low at a fraction of 0 and everything at a fraction above 1.
+  EXPECT_FALSE(cudf_velox::deviceMemoryLow(0.0));
+  EXPECT_TRUE(cudf_velox::deviceMemoryLow(1.5));
+
+  cudf_velox::setDeviceMemoryLowForTesting(true);
+  EXPECT_TRUE(cudf_velox::deviceMemoryLow(0.0));
+  cudf_velox::setDeviceMemoryLowForTesting(false);
+  EXPECT_FALSE(cudf_velox::deviceMemoryLow(1.5));
+  cudf_velox::setDeviceMemoryLowForTesting(std::nullopt);
+  EXPECT_TRUE(cudf_velox::deviceMemoryLow(1.5));
+}
+
+// Patch 170: the idle limit applies while the number of running queries is
+// at most the threshold and is used as given; 0 switches it off.
+TEST_F(ToCudfSelectionTest, loadAwareDriverLimit) {
+  using cudf_velox::loadAwareDriverLimit;
+  // Off: the normal limit whatever the load, "no limit" (0) included.
+  EXPECT_EQ(loadAwareDriverLimit(8, 0, 1, 0), 8);
+  EXPECT_EQ(loadAwareDriverLimit(8, 0, 1, 1), 8);
+  EXPECT_EQ(loadAwareDriverLimit(8, 0, 1, 5), 8);
+  EXPECT_EQ(loadAwareDriverLimit(0, 0, 1, 1), 0);
+  // Idle: the query of the task being planned is the only one, or no task is
+  // listed yet.
+  EXPECT_EQ(loadAwareDriverLimit(8, 16, 1, 1), 16);
+  EXPECT_EQ(loadAwareDriverLimit(8, 16, 1, 0), 16);
+  EXPECT_EQ(loadAwareDriverLimit(0, 16, 1, 1), 16);
+  // Busy: another query has a running task.
+  EXPECT_EQ(loadAwareDriverLimit(8, 16, 1, 2), 8);
+  EXPECT_EQ(loadAwareDriverLimit(8, 16, 1, 9), 8);
+  EXPECT_EQ(loadAwareDriverLimit(0, 16, 1, 2), 0);
+  // A threshold above 1.
+  EXPECT_EQ(loadAwareDriverLimit(8, 16, 3, 3), 16);
+  EXPECT_EQ(loadAwareDriverLimit(8, 16, 3, 4), 8);
+  // An idle limit below the normal one.
+  EXPECT_EQ(loadAwareDriverLimit(8, 4, 1, 1), 4);
+  EXPECT_EQ(loadAwareDriverLimit(8, 4, 1, 2), 8);
+}
+
+// Patch 170: a task counts from its creation, the tasks of one query count
+// once, and a task that has ended does not count while it still exists.
+TEST_F(ToCudfSelectionTest, numRunningQueries) {
+  ASSERT_EQ(Task::numRunningQueries(), 0);
+  auto first = createUnstartedTask("q1.0", "q1");
+  EXPECT_EQ(Task::numRunningQueries(), 1);
+  auto second = createUnstartedTask("q1.1", "q1");
+  EXPECT_EQ(Task::numRunningQueries(), 1);
+  auto third = createUnstartedTask("q2.0", "q2");
+  EXPECT_EQ(Task::numRunningQueries(), 2);
+
+  third->requestCancel();
+  ASSERT_EQ(Task::numRunningTasks(), 3);
+  EXPECT_EQ(Task::numRunningQueries(), 1);
+  first->requestAbort();
+  EXPECT_EQ(Task::numRunningQueries(), 1);
+  second.reset();
+  EXPECT_EQ(Task::numRunningQueries(), 0);
+}
+
+// Patch 170: with cudf.max_drivers_per_pipeline_idle set, a task planned
+// while no other query has a running task gets that limit for its pipeline
+// and a task planned while another query has one gets
+// cudf.max_drivers_per_pipeline.
+TEST_F(ToCudfSelectionTest, loadAwareDriverLimitFollowsRunningQueries) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto savedLimit = config.maxDriversPerPipeline;
+  const auto savedIdleLimit = config.maxDriversPerPipelineIdle;
+  const auto savedIdleQueries = config.maxDriversIdleQueries;
+  SCOPE_EXIT {
+    config.maxDriversPerPipeline = savedLimit;
+    config.maxDriversPerPipelineIdle = savedIdleLimit;
+    config.maxDriversIdleQueries = savedIdleQueries;
+  };
+  config.maxDriversPerPipeline = 2;
+  config.maxDriversPerPipelineIdle = 0;
+  config.maxDriversIdleQueries = 1;
+
+  const auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  const auto plan = PlanBuilder()
+                        .values({data}, /*parallelizable=*/true)
+                        .project({"c0 + 1"})
+                        .planNode();
+  // The tasks that ran 'plan'. They have ended and still exist: none of them
+  // may count as running.
+  std::vector<std::shared_ptr<Task>> endedTasks;
+  // Runs 'plan', which has one pipeline, in a task of a query of its own
+  // that may use up to 8 drivers, and returns the drivers of the task.
+  const auto numDrivers = [&]() {
+    std::shared_ptr<Task> task;
+    AssertQueryBuilder(plan).maxDrivers(8).copyResults(pool(), task);
+    endedTasks.push_back(task);
+    return static_cast<int32_t>(task->numTotalDrivers());
+  };
+
+  // Off: the normal limit.
+  EXPECT_EQ(numDrivers(), 2);
+
+  // On, and no other query runs.
+  config.maxDriversPerPipelineIdle = 5;
+  EXPECT_EQ(numDrivers(), 5);
+
+  // The limit chosen for 'plan' on this thread does not reach a node of
+  // another plan, for which no task was planned.
+  const auto otherPlan = PlanBuilder()
+                             .values({data}, /*parallelizable=*/true)
+                             .project({"c0 + 2"})
+                             .planNode();
+  EXPECT_EQ(exec::Operator::maxDrivers(otherPlan).value_or(0), 2);
+
+  // Another query has a running task.
+  auto other = createUnstartedTask("other.0", "other");
+  EXPECT_EQ(numDrivers(), 2);
+
+  // Two running queries still count as idle.
+  config.maxDriversIdleQueries = 2;
+  EXPECT_EQ(numDrivers(), 5);
+  config.maxDriversIdleQueries = 1;
+  EXPECT_EQ(numDrivers(), 2);
+
+  // The other query's task has ended and still exists.
+  other->requestCancel();
+  EXPECT_EQ(numDrivers(), 5);
+
+  // An idle limit below the normal one is used as given.
+  config.maxDriversPerPipeline = 4;
+  config.maxDriversPerPipelineIdle = 3;
+  EXPECT_EQ(numDrivers(), 3);
+
+  // The limit of the task itself still applies.
+  config.maxDriversPerPipelineIdle = 16;
+  EXPECT_EQ(numDrivers(), 8);
+}
+
+// Patch 72: Presto spells a named tuple as CAST(ROW(a, b) AS ROW(x T, y T))
+// and reads its fields with dereferences; CastFunction takes no ROW, so such
+// expressions (29 of 500 sampled telemetry queries, 202k production runs)
+// kept their FilterProjects and Hive remaining filters on the CPU.
+// simplifyForCudf() casts the fields instead, reads a field of a row
+// constructor as the field itself, and drops a cast to the input's own type.
+TEST_F(ToCudfSelectionTest, simplifyForCudfRewritesRowConstructorCasts) {
+  auto c0 = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "c0");
+  auto c1 = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "c1");
+  auto c2 = std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "c2");
+  // CAST(c1 AS VARCHAR): Presto's varchar(n) to varchar.
+  auto c1AsVarchar = std::make_shared<core::CastTypedExpr>(VARCHAR(), c1, false);
+  auto rowConstructor = std::make_shared<core::CallTypedExpr>(
+      ROW({VARCHAR(), VARCHAR(), INTEGER()}),
+      std::vector<core::TypedExprPtr>{c0, c1AsVarchar, c2},
+      "row_constructor");
+  const auto rowType =
+      ROW({"triage_status", "assignee", "n"}, {VARCHAR(), VARCHAR(), BIGINT()});
+  auto cast = std::make_shared<core::CastTypedExpr>(rowType, rowConstructor, false);
+  auto field0 = std::make_shared<core::DereferenceTypedExpr>(VARCHAR(), cast, 0);
+  auto field2 = std::make_shared<core::DereferenceTypedExpr>(BIGINT(), cast, 2);
+
+  const auto simplifiedCast = cudf_velox::simplifyForCudf(cast);
+  ASSERT_TRUE(simplifiedCast->isCallKind());
+  EXPECT_EQ(
+      simplifiedCast->asUnchecked<core::CallTypedExpr>()->name(),
+      "row_constructor");
+  EXPECT_TRUE(simplifiedCast->type()->equivalent(*rowType));
+  ASSERT_EQ(simplifiedCast->inputs().size(), 3);
+  EXPECT_EQ(simplifiedCast->inputs()[0], c0);
+  EXPECT_EQ(simplifiedCast->inputs()[1], c1) << "the VARCHAR to VARCHAR cast";
+  ASSERT_TRUE(simplifiedCast->inputs()[2]->isCastKind());
+  EXPECT_TRUE(simplifiedCast->inputs()[2]->type()->isBigint());
+  EXPECT_EQ(simplifiedCast->inputs()[2]->inputs()[0], c2);
+
+  EXPECT_EQ(cudf_velox::simplifyForCudf(field0), c0);
+  const auto simplifiedField2 = cudf_velox::simplifyForCudf(field2);
+  ASSERT_TRUE(simplifiedField2->isCastKind());
+  EXPECT_EQ(simplifiedField2->inputs()[0], c2);
+
+  // A comparison over the field: the rewrite reaches into the tree.
+  auto kpi = std::make_shared<core::ConstantTypedExpr>(VARCHAR(), variant("kpi"));
+  auto eq = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), std::vector<core::TypedExprPtr>{field0, kpi}, "eq");
+  const auto simplifiedEq = cudf_velox::simplifyForCudf(eq);
+  // A VARCHAR constant prints without quotes.
+  EXPECT_EQ(simplifiedEq->toString(), "eq(\"c0\",kpi)");
+
+  // Nothing to do: the same expression comes back.
+  EXPECT_EQ(cudf_velox::simplifyForCudf(c0), c0);
+
+  // Patch 75: a constant the simplification exposes is folded afterwards, so
+  // that the eligibility checks and the compile see the same tree:
+  // json_extract_scalar(CAST(ROW(c0, '{"id":1}') AS ROW(a, d)).d, '$.id') =
+  // '1' is TRUE, not a json_extract_scalar call no evaluator handles.
+  {
+    auto json = std::make_shared<core::ConstantTypedExpr>(
+        VARCHAR(), variant("{\"id\":1}"));
+    auto rowCast = std::make_shared<core::CastTypedExpr>(
+        ROW({"a", "d"}, {VARCHAR(), VARCHAR()}),
+        std::make_shared<core::CallTypedExpr>(
+            ROW({VARCHAR(), VARCHAR()}),
+            std::vector<core::TypedExprPtr>{c0, json},
+            "row_constructor"),
+        false);
+    auto extracted = std::make_shared<core::CallTypedExpr>(
+        VARCHAR(),
+        std::vector<core::TypedExprPtr>{
+            std::make_shared<core::DereferenceTypedExpr>(VARCHAR(), rowCast, 1),
+            std::make_shared<core::ConstantTypedExpr>(
+                VARCHAR(), variant("$.id"))},
+        "json_extract_scalar");
+    auto isOne = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(),
+        std::vector<core::TypedExprPtr>{
+            extracted,
+            std::make_shared<core::ConstantTypedExpr>(VARCHAR(), variant("1"))},
+        "eq");
+    auto queryCtx = core::QueryCtx::create();
+    const auto folded =
+        cudf_velox::optimizeForCudf(isOne, queryCtx.get(), pool());
+    ASSERT_TRUE(folded->isConstantKind()) << folded->toString();
+    EXPECT_EQ(folded->toString(), "true");
+  }
+  // Patch 73: the token-membership idiom becomes contains_trimmed_token.
+  {
+    auto s = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "s");
+    auto v = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "v");
+    auto comma =
+        std::make_shared<core::ConstantTypedExpr>(VARCHAR(), variant(","));
+    auto empty =
+        std::make_shared<core::ConstantTypedExpr>(VARCHAR(), variant(""));
+    auto x = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "x");
+    auto split = std::make_shared<core::CallTypedExpr>(
+        ARRAY(VARCHAR()), std::vector<core::TypedExprPtr>{s, comma}, "split");
+    auto trimLambda = std::make_shared<core::LambdaTypedExpr>(
+        ROW({"x"}, {VARCHAR()}),
+        std::make_shared<core::CallTypedExpr>(
+            VARCHAR(), std::vector<core::TypedExprPtr>{x}, "trim"));
+    auto transform = std::make_shared<core::CallTypedExpr>(
+        ARRAY(VARCHAR()),
+        std::vector<core::TypedExprPtr>{split, trimLambda},
+        "transform");
+    auto nonEmptyLambda = std::make_shared<core::LambdaTypedExpr>(
+        ROW({"x"}, {VARCHAR()}),
+        std::make_shared<core::CallTypedExpr>(
+            BOOLEAN(), std::vector<core::TypedExprPtr>{x, empty}, "neq"));
+    auto filter = std::make_shared<core::CallTypedExpr>(
+        ARRAY(VARCHAR()),
+        std::vector<core::TypedExprPtr>{transform, nonEmptyLambda},
+        "filter");
+    auto contains = std::make_shared<core::CallTypedExpr>(
+        BOOLEAN(), std::vector<core::TypedExprPtr>{filter, v}, "contains");
+    const auto rewritten = cudf_velox::simplifyForCudf(contains);
+    ASSERT_TRUE(rewritten->isCallKind());
+    EXPECT_EQ(
+        rewritten->asUnchecked<core::CallTypedExpr>()->name(),
+        cudf_velox::CudfConfig::getInstance().functionNamePrefix +
+            "contains_trimmed_token");
+    ASSERT_EQ(rewritten->inputs().size(), 3);
+    EXPECT_EQ(rewritten->inputs()[0], s);
+    EXPECT_EQ(rewritten->inputs()[1], comma);
+    EXPECT_EQ(rewritten->inputs()[2], v);
+  }
+  auto plain = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), std::vector<core::TypedExprPtr>{c0, kpi}, "eq");
+  EXPECT_EQ(cudf_velox::simplifyForCudf(plain), plain);
 }
 
 } // namespace facebook::velox::exec::test

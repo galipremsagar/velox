@@ -138,6 +138,17 @@ class CudfWindow : public CudfOperatorBase {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const;
 
+  // Patch 98-operators: the dense rank of each row's sort keys within its
+  // partition (over all rows without partition keys), as an INT32 column that
+  // rises with the sorted order and ties exactly on the peers of a
+  // multi-column ORDER BY: the orderby column of its RANGE frames, which
+  // reach to the current row's last peer (see rankOrderByColumn()).
+  std::unique_ptr<cudf::column> denseRankOfSortKeys(
+      const cudf::table_view& sortedInput,
+      cudf::groupby::groupby* rankGrouper,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) const;
+
   // Dispatch ROWS window frames to grouped_rolling_window. RANGE frames are
   // handled separately by the batched grouped_range_rolling_window path.
   std::unique_ptr<cudf::column> invokeGroupedRollingWindow(

@@ -16,6 +16,8 @@
 #include "velox/exec/DefaultOutputBufferManager.h"
 #include <folly/system/HardwareConcurrency.h>
 #include <gtest/gtest.h>
+#include <barrier>
+#include <thread>
 #include "folly/synchronization/EventCount.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
@@ -1414,6 +1416,99 @@ TEST_P(AllDefaultOutputBufferManagerTest, outputBufferStats) {
   ASSERT_FALSE(bufferManager_->stats(taskId).has_value());
   ASSERT_FALSE(bufferManager_->getUtilization(taskId).has_value());
   ASSERT_FALSE(bufferManager_->isOverutilized(taskId).has_value());
+}
+
+// Every destination of a broadcast buffer acknowledges the same page at the
+// same time. A page must leave the buffer's accounting with its last
+// acknowledgement, whatever the interleaving; a page left counted as buffered
+// blocks the producers for good once such pages reach the buffer's limit.
+TEST_F(DefaultOutputBufferManagerTest, broadcastConcurrentAcknowledges) {
+  const int numDestinations = 16;
+  const int numPages = 2'000;
+  // Small pages: all of them stay below the buffer's limit, so that no
+  // enqueue blocks.
+  const vector_size_t vectorSize = 10;
+
+  // Runs one thread per destination; the threads acknowledge page after page
+  // in step. 'atPage' runs on one more thread, in step with the others.
+  const auto acknowledgeInStep = [&](const std::string& taskId,
+                                     std::function<void(int)> atPage) {
+    std::barrier sync(numDestinations + 1);
+    std::vector<std::thread> threads;
+    threads.reserve(numDestinations + 1);
+    for (int destination = 0; destination < numDestinations; ++destination) {
+      threads.emplace_back([&, destination]() {
+        for (int page = 0; page < numPages; ++page) {
+          sync.arrive_and_wait();
+          bufferManager_->acknowledge(taskId, destination, page + 1);
+        }
+      });
+    }
+    threads.emplace_back([&]() {
+      for (int page = 0; page < numPages; ++page) {
+        sync.arrive_and_wait();
+        atPage(page);
+      }
+    });
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  };
+
+  {
+    SCOPED_TRACE("The set of destinations is final before the pages");
+    const std::string taskId = std::to_string(folly::Random::rand32());
+    auto task = initializeTask(
+        taskId,
+        rowType_,
+        PartitionedOutputNode::Kind::kBroadcast,
+        numDestinations,
+        1);
+    bufferManager_->updateOutputBuffers(taskId, numDestinations, true);
+    for (int page = 0; page < numPages; ++page) {
+      enqueue(taskId, rowType_, vectorSize);
+    }
+    ASSERT_EQ(getStats(taskId).bufferedPages, numPages);
+
+    acknowledgeInStep(taskId, [](int /*page*/) {});
+
+    const auto stats = getStats(taskId);
+    ASSERT_EQ(stats.bufferedPages, 0);
+    ASSERT_EQ(stats.bufferedBytes, 0);
+    task->requestCancel();
+    bufferManager_->removeTask(taskId);
+  }
+
+  {
+    SCOPED_TRACE("The set of destinations becomes final among the acks");
+    const std::string taskId = std::to_string(folly::Random::rand32());
+    auto task = initializeTask(
+        taskId,
+        rowType_,
+        PartitionedOutputNode::Kind::kBroadcast,
+        numDestinations,
+        1);
+    for (int page = 0; page < numPages; ++page) {
+      enqueue(taskId, rowType_, vectorSize);
+    }
+    ASSERT_EQ(getStats(taskId).bufferedPages, numPages);
+
+    // The pages acknowledged by every destination stay buffered for a late
+    // destination until the set is final; the update is repeated, as a task
+    // receives it with every later task update.
+    acknowledgeInStep(taskId, [&](int page) {
+      if (page >= numPages / 2) {
+        bufferManager_->updateOutputBuffers(taskId, numDestinations, true);
+      }
+    });
+
+    const auto stats = getStats(taskId);
+    ASSERT_TRUE(stats.noMoreBuffers);
+    ASSERT_EQ(stats.bufferedPages, 0);
+    ASSERT_EQ(stats.bufferedBytes, 0);
+    task->requestCancel();
+    bufferManager_->removeTask(taskId);
+  }
 }
 
 TEST_P(DefaultOutputBufferManagerSerdeTest, outOfOrderAcks) {

@@ -59,11 +59,14 @@ std::pair<uint64_t, std::unique_ptr<cudf::column>> getColumnSize(
   }
 
   // Reassemble the column with the original metadata.
+  // Patch 94: move from the owned buffer objects rather than from released
+  // ones: release() orphaned the heap objects, a host leak of two per column
+  // of every vector built from a table (the device memory moved on).
   auto reconstitutedColumn = std::make_unique<cudf::column>(
       type,
       size,
-      std::move(*contents.data.release()),
-      std::move(*contents.null_mask.release()),
+      std::move(*contents.data),
+      std::move(*contents.null_mask),
       nullCount,
       std::move(children));
 
@@ -152,6 +155,13 @@ CudfVector::CudfVector(
   auto& packedPtr =
       std::get<std::unique_ptr<cudf::packed_table>>(tableStorage_);
   tabView_ = packedPtr->table;
+  // The packed buffer is complete on construction (class contract), but its
+  // rmm::device_buffer still deallocates on the stream it was allocated on,
+  // which is the producer's stream for a same-process exchange page. Consumers
+  // compute on stream() and drop the vector without a host wait, which is
+  // safe only when the buffer is freed on stream() too, behind their kernels:
+  // bind its deallocation stream here, as release() and rebindStream() do.
+  packedPtr->data.gpu_data->set_stream(stream_);
   // For packed table, flatSize is the size of the GPU data buffer
   flatSize_ = packedPtr->data.gpu_data->size();
 }

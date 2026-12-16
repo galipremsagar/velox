@@ -22,7 +22,11 @@
 
 #include "velox/core/PlanNode.h"
 
+#include <cudf/detail/utilities/stream_pool.hpp>
+#include <cudf/merge.hpp>
 #include <cudf/sorting.hpp>
+
+#include <folly/ScopeGuard.h>
 
 namespace facebook::velox::cudf_velox {
 
@@ -61,6 +65,7 @@ CudfOrderBy::CudfOrderBy(
       planNodeBoundary_{core::PlanNode::Boundary::kOutput} {
   initializeSortKeys(
       mergeExchangeNode->sortingKeys(), mergeExchangeNode->sortingOrders());
+  mergeInputs_ = true;
 }
 
 void CudfOrderBy::initializeSortKeys(
@@ -102,6 +107,51 @@ void CudfOrderBy::doNoMoreInput() {
     return;
   }
 
+  if (mergeInputs_) {
+    // Every input of a merge exchange is a contiguous slice of one upstream
+    // sorted stream (UcxExchange hands each received page on as one
+    // CudfVector), so a k-way merge on the sort keys replaces the
+    // concatenate + full sort. A single input is already the answer and
+    // passes through on its own stream.
+    if (inputs_.size() == 1) {
+      outputTable_ = std::move(inputs_.front());
+      inputs_.clear();
+      return;
+    }
+    auto stream = cudfGlobalStreamPool().get_stream();
+    std::vector<cuda::stream_ref> inputStreams;
+    std::vector<cudf::table_view> views;
+    inputStreams.reserve(inputs_.size());
+    views.reserve(inputs_.size());
+    for (const auto& input : inputs_) {
+      inputStreams.push_back(input->stream());
+      views.push_back(input->getTableView());
+    }
+    cudf::detail::join_streams(inputStreams, stream);
+    // Patch 94: rebind the inputs' deallocation to 'stream' before the merge
+    // (host-only; 'stream' waits on their streams already) so that it holds
+    // when the merge throws and doClose() frees them; the inputs that could
+    // not be rebound are ordered by the guard's event wait, on unwind too.
+    const bool allRebound =
+        rebindCudfVectorDeallocationsToStream(inputs_, stream);
+    std::unique_ptr<cudf::table> merged;
+    {
+      auto orderUnbound = folly::makeGuard([&]() noexcept {
+        if (!allRebound) {
+          orderStreamsAfterStreamNoThrow(inputStreams, stream);
+        }
+      });
+      // Using the output memory resource to allow spilling to CPU memory.
+      merged = cudf::merge(
+          views, sortKeys_, columnOrder_, nullOrder_, stream, get_output_mr());
+    }
+    inputs_.clear();
+    auto const numRows = merged->num_rows();
+    outputTable_ = std::make_shared<CudfVector>(
+        pool(), outputType_, numRows, std::move(merged), stream);
+    return;
+  }
+
   auto stream = cudfGlobalStreamPool().get_stream();
   // Using the output memory resource to allow spilling to CPU memory.
   auto tbl = getConcatenatedTable(
@@ -131,11 +181,13 @@ void CudfOrderBy::doClose() {
   // Release stored inputs. close() can run before noMoreInput() (task
   // cancellation), in which case inputs_ still holds CudfVectors and this
   // clear is real work. After noMoreInput(), inputs_ was std::exchange'd
-  // away and this is a no-op.
+  // away or cleared and this is a no-op.
   //
-  // outputTable_ is allocated by sort_by_key on the same stream its kernels
-  // run on; rmm frees on the allocation stream, so the drop is already
-  // ordered behind the sort. No host sync.
+  // outputTable_ is allocated by sort_by_key or cudf::merge on the same
+  // stream its kernels run on; rmm frees on the allocation stream, so the
+  // drop is already ordered behind that work. The merge variant's
+  // single-input pass-through hands on the input vector itself, whose data
+  // was ready on its own stream before it arrived. No host sync.
   inputs_.clear();
   outputTable_.reset();
 }

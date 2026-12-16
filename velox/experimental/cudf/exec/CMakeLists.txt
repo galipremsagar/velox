@@ -22,33 +22,45 @@ add_library(
   CudfDistinct.cpp
   CudfEnforceSingleRow.cpp
   CudfFilterProject.cpp
+  CudfConjunctMask.cpp
   CudfGroupId.cpp
   CudfGroupby.cpp
   CudfHashJoin.cpp
   CudfJoin.cpp
   CudfJoinBuild.cpp
   CudfLimit.cpp
+  CudfValues.cpp
   CudfLocalMerge.cpp
   CudfLocalPartition.cpp
   CudfMarkDistinct.cpp
   CudfNestedLoopJoin.cpp
   CudfOrderBy.cpp
+  CudfPrestoExchange.cpp
+  CudfPrestoOutput.cpp
   CudfReduce.cpp
   CudfTopN.cpp
   CudfTopNRowNumber.cpp
+  CudfUnnest.cpp
   CudfWindow.cpp
   DebugUtil.cpp
   DecimalAggregationDevice.cu
   DecimalAggregationHostOps.cpp
   DecimalAggregationState.cpp
+  DeviceAllocationCache.cpp
+  ExchangeStagingArena.cpp
+  GlobalGroupingSetDefaults.cpp
   GpuCapabilities.cpp
   GpuResources.cpp
   OperatorAdapters.cpp
   PrestoAggregateFunctions.cpp
+  PrestoPageDecoder.cpp
   SparkAggregateFunctions.cpp
+  StreamWait.cpp
   ToCudf.cpp
   Utilities.cpp
   VeloxCudfInterop.cpp
+  VeloxHashPartition.cpp
+  VeloxHashPartition.cu
 )
 
 target_link_libraries(
@@ -61,6 +73,7 @@ target_link_libraries(
     velox_cudf_expression
     velox_cudf_hive_connector
     velox_cudf_iceberg_connector
+    velox_cudf_presto_serializer
     velox_cudf_vector
     velox_exception
     velox_exec
@@ -79,3 +92,12 @@ if(VELOX_ENABLE_UCX_EXCHANGE)
 endif()
 
 target_compile_options(velox_cudf_exec PRIVATE -Wno-missing-field-initializers)
+
+# CudfPrestoOutput compresses its pages with nvcomp's batched LZ4. The cuDF
+# build provides the nvcomp::nvcomp target (cpp/cmake/thirdparty/get_nvcomp.cmake)
+# and links libcudf to the same shared library; a prebuilt cuDF needs nvcomp's
+# own CMake package.
+if(NOT TARGET nvcomp::nvcomp)
+  find_package(nvcomp REQUIRED)
+endif()
+target_link_libraries(velox_cudf_exec PRIVATE nvcomp::nvcomp)

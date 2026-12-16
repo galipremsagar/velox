@@ -103,6 +103,13 @@ void UcxDestinationQueue::deleteResults() {
     }
   }
   queue_.clear();
+  // Nothing is queued any more: keep the counters in step with the queue, so
+  // that the bytes freed here are not freed a second time by a caller that
+  // reads them later (UcxOutputQueue::terminate() drops the pages of a
+  // producer that did not finish before deleteResults(destination) may run
+  // for the same destination).
+  stats_.bytesQueued = 0;
+  stats_.packedColumnsQueued = 0;
 }
 
 UcxDataAvailable UcxDestinationQueue::getAndClearNotify() {
@@ -167,25 +174,58 @@ bool UcxOutputQueue::initialize(
     uint32_t numDrivers,
     core::PartitionedOutputNode::Kind kind,
     std::vector<UcxDataAvailable>& notifications) {
-  std::lock_guard<std::mutex> l(mutex_);
-  if (task_) {
-    // already initialized!
-    return false;
+  std::vector<UcxIntraNodeEligibilityCallback> eligibilityCallbacks;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    if (task_) {
+      // already initialized!
+      return false;
+    }
+    kind_ = kind;
+    numDrivers_ = numDrivers;
+    task_ = task;
+    maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
+    continueSize_ = (maxSize_ * kContinuePct) / 100;
+    // Publish task metadata before destination queue expansion. Acceptor only
+    // needs task/kind to choose the intra-node path; getData() takes mutex_ and
+    // waits for any queue expansion in this function to finish.
+    initialized_.store(true, std::memory_order_release);
+    addDestinationQueuesLocked(numDestinations, notifications);
+    if (kind_ == core::PartitionedOutputNode::Kind::kPartitioned) {
+      clearPendingReadersLocked(notifications);
+    }
+    eligibilityCallbacks = std::move(intraNodeEligibilityCallbacks_);
   }
-  kind_ = kind;
-  numDrivers_ = numDrivers;
-  task_ = task;
-  maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
-  continueSize_ = (maxSize_ * kContinuePct) / 100;
-  // Publish task metadata before destination queue expansion. Acceptor only
-  // needs task/kind to choose the intra-node path; getData() takes mutex_ and
-  // waits for any queue expansion in this function to finish.
-  initialized_.store(true, std::memory_order_release);
-  addDestinationQueuesLocked(numDestinations, notifications);
-  if (kind_ == core::PartitionedOutputNode::Kind::kPartitioned) {
-    clearPendingReadersLocked(notifications);
+
+  const bool canUseIntraNode =
+      kind != core::PartitionedOutputNode::Kind::kBroadcast;
+  for (auto& callback : eligibilityCallbacks) {
+    callback(canUseIntraNode);
   }
   return true;
+}
+
+void UcxOutputQueue::notifyOnIntraNodeEligibility(
+    UcxIntraNodeEligibilityCallback callback) {
+  VELOX_CHECK(callback, "Intra-node eligibility callback must be set");
+
+  bool invokeNow = false;
+  bool canUseIntraNode = false;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    if (terminated_) {
+      invokeNow = true;
+    } else if (initialized_.load(std::memory_order_acquire)) {
+      invokeNow = true;
+      canUseIntraNode = kind_ != core::PartitionedOutputNode::Kind::kBroadcast;
+    } else {
+      intraNodeEligibilityCallbacks_.push_back(std::move(callback));
+    }
+  }
+
+  if (invokeNow) {
+    callback(canUseIntraNode);
+  }
 }
 
 void UcxOutputQueue::updateNumDrivers(uint32_t newNumDrivers) {
@@ -238,6 +278,20 @@ void UcxOutputQueue::enqueue(
       totalRowsSent_ += numRows;
       totalPackedColumnsSent_++;
       success = true;
+    } else if (kind_ == core::PartitionedOutputNode::Kind::kArbitrary) {
+      // The producer (numPartitions == 1) always names destination
+      // 0; spread the batches over the live destinations in round-robin
+      // order. A batch is dropped only when every destination has already
+      // been deleted, mirroring the partitioned path for a deleted queue.
+      VELOX_CHECK_EQ(destination, 0, "Arbitrary output uses destination 0");
+      const int32_t target = nextArbitraryDestinationLocked();
+      if (target >= 0) {
+        success = enqueuePartitionedOutputLocked(
+            target, std::move(sharedData), numRows, dataAvailableCallbacks);
+        if (success) {
+          updateStatsWithEnqueuedLocked(numBytes, numRows);
+        }
+      }
     } else {
       VELOX_CHECK_LT(destination, queues_.size());
       success = enqueuePartitionedOutputLocked(
@@ -278,6 +332,12 @@ void UcxOutputQueue::getData(int destination, UcxDataAvailableCallback notify) {
   {
     std::unique_lock<std::mutex> l(mutex_);
     if (terminated_) {
+      // The task is gone (see terminate()): the fetch completes right away
+      // instead of waiting for data that never comes. For a task that finished
+      // or was aborted this is the end of the stream; the destinations of a
+      // producer that did not finish hold no end marker, and the exchange
+      // server reports the failure UcxOutputQueueManager::producerFailure()
+      // records for the task.
       l.unlock();
       notify(nullptr, /*numRows=*/0, {});
       return;
@@ -408,6 +468,18 @@ void UcxOutputQueue::checkIfDone(bool oneDriverFinished) {
   }
 }
 
+int32_t UcxOutputQueue::nextArbitraryDestinationLocked() {
+  const int32_t numQueues = static_cast<int32_t>(queues_.size());
+  for (int32_t i = 0; i < numQueues; ++i) {
+    const int32_t candidate = (arbitraryNext_ + i) % numQueues;
+    if (queues_[candidate] != nullptr) {
+      arbitraryNext_ = (candidate + 1) % numQueues;
+      return candidate;
+    }
+  }
+  return -1;
+}
+
 bool UcxOutputQueue::enqueuePartitionedOutputLocked(
     int destination,
     std::shared_ptr<cudf::packed_columns> data,
@@ -476,11 +548,16 @@ void UcxOutputQueue::addDestinationQueuesLocked(
     return;
   }
 
+  // Broadcast and arbitrary destinations register while the task runs;
+  // partitioned output only gets here from initialize() with its fixed count.
   const bool isBroadcast =
       kind_ == core::PartitionedOutputNode::Kind::kBroadcast;
+  const bool isArbitrary =
+      kind_ == core::PartitionedOutputNode::Kind::kArbitrary;
   VELOX_CHECK(
-      !isBroadcast || !noMoreQueues_,
-      "Cannot add broadcast destinations after no more output buffers");
+      !(isBroadcast || isArbitrary) || !noMoreQueues_,
+      "Cannot add {} destinations after no more output buffers",
+      isBroadcast ? "broadcast" : "arbitrary");
 
   if (isBroadcast && !dataToBroadcast_.empty()) {
     updateTotalQueuedBytesMsLocked();
@@ -495,17 +572,23 @@ void UcxOutputQueue::addDestinationQueuesLocked(
     } else {
       queue = std::make_unique<UcxDestinationQueue>();
     }
-    if (queue && isBroadcast) {
-      for (const auto& [data, numRows] : dataToBroadcast_) {
-        queue->enqueueBack(data, numRows);
-        // Each destination's dequeue must free the bytes counted by backfill.
-        queuedBytes_ += data->gpu_data->size();
-        ++queuedPackedColumns_;
+    if (queue && (isBroadcast || isArbitrary)) {
+      // Broadcast backfills the new queue with everything sent so far; an
+      // arbitrary queue starts empty and takes part in the round-robin from
+      // the next batch on. Either kind gets the end marker right away when
+      // the producers have already finished.
+      if (isBroadcast) {
+        for (const auto& [data, numRows] : dataToBroadcast_) {
+          queue->enqueueBack(data, numRows);
+          // Each destination's dequeue must free the bytes counted by backfill.
+          queuedBytes_ += data->gpu_data->size();
+          ++queuedPackedColumns_;
+        }
       }
       if (atEnd_) {
         queue->enqueueBack(nullptr, /*numRows=*/0);
       }
-      if (!dataToBroadcast_.empty() || atEnd_) {
+      if ((isBroadcast && !dataToBroadcast_.empty()) || atEnd_) {
         notifications.push_back(queue->getAndClearNotify());
       }
     }
@@ -541,7 +624,15 @@ void UcxOutputQueue::updateOutputBuffers(int numBuffers, bool noMoreBuffers) {
       return;
     }
 
-    VELOX_CHECK_EQ(kind_, Kind::kBroadcast);
+    // Broadcast and arbitrary output: destinations register while the task
+    // runs. Broadcast backfills new queues with everything sent so far;
+    // arbitrary queues start empty and take part in the round-robin from the
+    // next batch on. Either way a queue added after the producers finished
+    // gets the end marker right away.
+    VELOX_CHECK(
+        kind_ == Kind::kBroadcast || kind_ == Kind::kArbitrary,
+        "Unexpected output kind {}",
+        core::PartitionedOutputNode::toName(kind_));
     addDestinationQueuesLocked(numBuffers, notifications);
 
     if (noMoreBuffers) {
@@ -631,33 +722,65 @@ void UcxOutputQueue::deleteResults(int destination) {
   }
 }
 
-void UcxOutputQueue::terminate() {
+void UcxOutputQueue::terminate(bool producerFailed) {
   std::vector<UcxDataAvailable> pendingCallbacks;
+  std::vector<UcxIntraNodeEligibilityCallback> eligibilityCallbacks;
   std::vector<ContinuePromise> promises;
+  std::shared_ptr<exec::Task> task;
   {
     std::lock_guard<std::mutex> l(mutex_);
-    if (task_ && task_->isRunning()) {
-      LOG(WARNING) << "UcxOutputQueue::terminate() called while task "
-                   << task_->taskId() << " is still running";
-    }
     terminated_ = true;
+    task = task_;
+    // No destination can be published any more: the readers still waiting for
+    // theirs complete with nullptr, like the pending fetches below.
     clearPendingReadersLocked(pendingCallbacks);
-    // Fire all pending getData callbacks with nullptr to signal end-of-stream.
-    // This handles the case where a producer task fails or is cancelled before
-    // noMoreData() is called, preventing consumers from being orphaned.
+    // Complete all pending getData callbacks. For a task that finished, or
+    // that the coordinator aborted, that is the end-of-stream marker, so that
+    // a consumer still fetching when noMoreData() was never called is not
+    // orphaned. A task that did not finish (it failed or was cancelled) left
+    // its output incomplete: its destinations get no end marker, which a
+    // consumer would take for a complete stream and finish on with a partial
+    // result, the pages they still hold are dropped, and the pending fetches
+    // complete with nullptr, which the exchange server answers with the
+    // failure recorded by UcxOutputQueueManager::producerFailure().
     for (auto& queue : queues_) {
       if (queue != nullptr) {
-        queue->enqueueBack(nullptr, /*numRows=*/0);
+        if (producerFailed) {
+          const auto queueStats = queue->stats();
+          queue->deleteResults();
+          updateStatsWithFreedLocked(
+              queueStats.bytesQueued, queueStats.packedColumnsQueued, promises);
+        } else {
+          queue->enqueueBack(nullptr, /*numRows=*/0);
+        }
         pendingCallbacks.push_back(queue->getAndClearNotify());
       }
     }
-    // Release any outstanding producer-side promises (blocked on queue-full).
-    promises = std::move(promises_);
+    // Release any outstanding producer-side promises (blocked on queue-full),
+    // beside those updateStatsWithFreedLocked() may already have collected.
+    for (auto& promise : promises_) {
+      promises.push_back(std::move(promise));
+    }
+    promises_.clear();
+    eligibilityCallbacks = std::move(intraNodeEligibilityCallbacks_);
+  }
+
+  // Outside of mutex_: Task::isRunning() takes the task's mutex, which
+  // Task::taskStats() holds while it reads this queue's utilization under
+  // mutex_.
+  if (task != nullptr && task->isRunning()) {
+    LOG(WARNING) << "UcxOutputQueue::terminate() called while task "
+                 << task->taskId() << " is still running";
   }
 
   // Fire callbacks outside of mutex to avoid potential deadlocks.
   for (auto& callback : pendingCallbacks) {
     callback.notify();
+  }
+  // A task removed before initialization cannot use the process-local path.
+  // Resolving these callbacks lets waiting handshakes terminate cleanly.
+  for (auto& callback : eligibilityCallbacks) {
+    callback(false);
   }
   // Unblock any blocked producers.
   for (auto& promise : promises) {

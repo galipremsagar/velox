@@ -21,6 +21,8 @@
 #include <memory>
 #include <string>
 
+#include "velox/type/Type.h"
+
 namespace folly {
 class Executor;
 } // namespace folly
@@ -39,6 +41,15 @@ namespace facebook::velox::exec {
 struct DriverCtx;
 class Operator;
 class ExchangeClient;
+
+/// Says whether a transport can carry rows of 'rowType' across an exchange
+/// edge. A transport whose pages are not plain Velox vectors (the cuDF UCX
+/// exchange ships device tables) cannot carry every type. The transport
+/// registries expose the predicate so that a planner can keep such an edge on
+/// a transport that carries it, and so that Task rejects a plan naming one
+/// that cannot.
+using TransportRowTypePredicate =
+    std::function<bool(const RowTypePtr& rowType)>;
 
 /// Builds an exchange operator using its transport's Task-level client. Merge
 /// operators may additionally create a client for each source.

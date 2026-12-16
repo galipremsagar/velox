@@ -207,6 +207,21 @@ TEST_F(InteropTest, varbinaryExportedFormat) {
   EXPECT_EQ(exportedArrowFormat(table->view()), "u");
 }
 
+// cuDF has no binary type, so VARBINARY travels as a STRING column and must be
+// restored on the way back, including inside arrays and structs.
+TEST_F(InteropTest, nestedVarbinary) {
+  auto elements = makeFlatVector<StringView>(
+      {"binary\x00data"_sv, "more"_sv, ""_sv, "x"_sv}, VARBINARY());
+  auto input = makeRowVector(
+      {"c0", "c1"},
+      {makeArrayVector({0, 2, 3}, elements),
+       makeRowVector(
+           {"f0"},
+           {makeFlatVector<StringView>(
+               {"a"_sv, "b\x00"_sv, ""_sv}, VARBINARY())})});
+  roundTrip(input);
+}
+
 // ========== With nulls ==========
 
 TEST_F(InteropTest, integerWithNulls) {
@@ -534,10 +549,115 @@ TEST_F(InteropTest, dictionary) {
   roundTrip(input);
 }
 
+// Encodings the Arrow bridge refuses are materialised by toCudfTable: a
+// dictionary over an ARRAY (Unnest, DISTINCT and filtering CPU operators wrap
+// complex columns this way), a complex constant over a base row, a null
+// complex constant and a dictionary with nulls over a scalar constant.
+TEST_F(InteropTest, dictionaryOverArray) {
+  constexpr int kSize = 9;
+  auto base = makeArrayVector<int64_t>({{1, 2}, {3}, {}, {4, 5, 6}});
+  auto indices = makeIndices(kSize, [](auto i) { return i % 4; });
+  auto input = makeRowVector(
+      {BaseVector::wrapInDictionary(nullptr, indices, kSize, base),
+       makeFlatVector<int64_t>(kSize, folly::identity)});
+  roundTrip(input);
+}
+
+TEST_F(InteropTest, dictionaryWithNullsOverRow) {
+  constexpr int kSize = 7;
+  auto base = makeRowVector(
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<StringView>({"a", "bb", "ccc"})});
+  auto indices = makeIndices(kSize, [](auto i) { return i % 3; });
+  auto nulls = makeNulls(kSize, [](auto i) { return i % 3 == 1; });
+  auto input = makeRowVector(
+      {BaseVector::wrapInDictionary(nulls, indices, kSize, base)});
+  roundTrip(input);
+}
+
+TEST_F(InteropTest, constantArrayOverBase) {
+  auto base = makeArrayVector<StringView>({{"x", "y"}, {"z"}});
+  auto input = makeRowVector(
+      {BaseVector::wrapInConstant(5, 1, base),
+       BaseVector::wrapInConstant(5, 0, base)});
+  roundTrip(input);
+}
+
+TEST_F(InteropTest, nullConstantArray) {
+  // presto_cpp builds CAST(NULL AS ARRAY(VARCHAR)) as a constant over a
+  // one-row null base; a constant without a base is the other form.
+  auto base = makeNullableArrayVector<StringView>(
+      std::vector<std::optional<std::vector<std::optional<StringView>>>>{
+          std::nullopt});
+  auto input = makeRowVector(
+      {BaseVector::wrapInConstant(4, 0, base),
+       BaseVector::createNullConstant(ARRAY(BIGINT()), 4, pool())});
+  roundTrip(input);
+}
+
+TEST_F(InteropTest, dictionaryWithNullsOverScalarConstant) {
+  constexpr int kSize = 6;
+  auto indices = makeIndices(kSize, [](auto) { return 0; });
+  auto nulls = makeNulls(kSize, [](auto i) { return i % 2 == 1; });
+  auto input = makeRowVector({BaseVector::wrapInDictionary(
+      nulls, indices, kSize, makeConstant<int64_t>(42, 1))});
+  roundTrip(input);
+}
+
+// The children of a null ROW are not exported: Velox aggregates leave them
+// unwritten (max_by/min_by intermediate states), so a TIMESTAMP child under a
+// null parent may hold a value that cannot be converted to nanoseconds.
+TEST_F(InteropTest, nullRowChildrenAreNotExported) {
+  auto child = makeFlatVector<Timestamp>(
+      {Timestamp(1, 0),
+       Timestamp(7292516587825791012LL, 139395379855424ULL),
+       Timestamp(2, 0)});
+  auto values = makeFlatVector<StringView>({"a", "garbage", "c"});
+  auto row = makeRowVector(
+      {values, child}, [](auto i) { return i == 1; }); // row 1 is null
+  auto input = makeRowVector({row, makeFlatVector<int64_t>({1, 2, 3})});
+  roundTrip(input);
+}
+
 TEST_F(InteropTest, constant) {
   auto child = makeConstant<int64_t>(10, 5);
   auto input = makeRowVector({child});
   roundTrip(input);
+}
+
+// cudf::from_arrow rejects MAP columns ("Unsupported type_id conversion to
+// cudf"). The exported Arrow structures must still be released: their release
+// callbacks hold the Velox vector and the buffers exportToArrow allocated from
+// the conversion pool, and a pool that still has bytes reserved when its task
+// is destroyed fails the arbitrator's reservation check.
+TEST_F(InteropTest, releasesArrowOnConversionFailure) {
+  auto stream = cudf::get_default_stream();
+  auto mr = cudf::get_current_device_resource_ref();
+
+  auto vectorPool = rootPool_->addLeafChild("conversionFailureVectors");
+  auto conversionPool = rootPool_->addLeafChild("conversionFailureExport");
+  test::VectorMaker maker(vectorPool.get());
+
+  const std::vector<std::vector<std::pair<int64_t, std::optional<int64_t>>>>
+      maps = {{{1, 10}, {2, 20}}, {}, {{3, 30}}};
+  RowVectorPtr input =
+      maker.rowVector({"c0"}, {maker.mapVector<int64_t, int64_t>(maps)});
+  ASSERT_GT(vectorPool->usedBytes(), 0);
+
+  EXPECT_THROW(
+      cudf_velox::with_arrow::toCudfTable(
+          input, conversionPool.get(), stream, mr),
+      std::exception);
+
+  // The export's own allocations were released together with the Arrow array.
+  EXPECT_EQ(conversionPool->usedBytes(), 0);
+  EXPECT_EQ(conversionPool->reservedBytes(), 0);
+
+  // Dropping the last reference frees the input vector: the Arrow array no
+  // longer pins it.
+  input.reset();
+  EXPECT_EQ(vectorPool->usedBytes(), 0);
+  EXPECT_EQ(vectorPool->reservedBytes(), 0);
 }
 
 TEST_F(InteropTest, unsupportedLogicalTypes) {

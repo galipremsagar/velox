@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/common/testutil/TestValue.h"
@@ -24,11 +25,18 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda_runtime_api.h>
+
+#include <folly/ScopeGuard.h>
+#include <glog/logging.h>
 
 #include <algorithm>
 #include <limits>
@@ -64,18 +72,6 @@ CudaEvent& eventForThread() {
   return *events[deviceIndex];
 }
 
-size_t maxBatchRows() {
-  const auto& cudfConfig = CudfConfig::getInstance();
-  if (cudfConfig.batchSizeMaxThreshold) {
-    VELOX_CHECK_GT(
-        cudfConfig.batchSizeMaxThreshold.value(),
-        0,
-        "cuDF max batch size must be positive");
-    return static_cast<size_t>(cudfConfig.batchSizeMaxThreshold.value());
-  }
-  return static_cast<size_t>(std::numeric_limits<cudf::size_type>::max());
-}
-
 vector_size_t checkedVectorSize(size_t rowCount) {
   VELOX_CHECK_LE(
       rowCount,
@@ -84,6 +80,155 @@ vector_size_t checkedVectorSize(size_t rowCount) {
   return static_cast<vector_size_t>(rowCount);
 }
 } // namespace
+
+namespace {
+// The largest row count a cuDF column with an offsets child can be gathered
+// to: libcudf sizes the offsets column as rows + 1 in cudf::size_type.
+constexpr size_t kMaxGatherRows =
+    static_cast<size_t>(std::numeric_limits<cudf::size_type>::max()) - 1;
+} // namespace
+
+size_t maxBatchRows() {
+  const auto& cudfConfig = CudfConfig::getInstance();
+  if (cudfConfig.batchSizeMaxThreshold) {
+    VELOX_CHECK_GT(
+        cudfConfig.batchSizeMaxThreshold.value(),
+        0,
+        "cuDF max batch size must be positive");
+    return std::min(
+        static_cast<size_t>(cudfConfig.batchSizeMaxThreshold.value()),
+        kMaxGatherRows);
+  }
+  return kMaxGatherRows;
+}
+
+size_t joinMaxPairsPerBatch() {
+  const auto& cudfConfig = CudfConfig::getInstance();
+  VELOX_CHECK_GT(
+      cudfConfig.joinMaxPairsPerBatch,
+      0,
+      "cuDF join pairs budget per batch must be positive");
+  return std::min(
+      static_cast<size_t>(cudfConfig.joinMaxPairsPerBatch), kMaxGatherRows);
+}
+
+size_t joinOutputBatchBytes() {
+  const auto& cudfConfig = CudfConfig::getInstance();
+  VELOX_CHECK_GT(
+      cudfConfig.joinOutputBatchBytes,
+      0,
+      "cuDF join output batch bytes must be positive");
+  return static_cast<size_t>(cudfConfig.joinOutputBatchBytes);
+}
+
+namespace {
+int64_t estimateColumnRowBytes(
+    const cudf::column_view& column,
+    cuda::stream_ref stream) {
+  // Average over the rows present; an empty column is estimated by type.
+  const auto numRows = std::max<int64_t>(column.size(), 1);
+  const auto type = column.type();
+  if (cudf::is_fixed_width(type)) {
+    return static_cast<int64_t>(cudf::size_of(type));
+  }
+  constexpr int64_t kOffsetBytes = sizeof(cudf::size_type);
+  constexpr int64_t kMinVariableRowBytes = 8;
+  switch (type.id()) {
+    case cudf::type_id::STRING: {
+      const int64_t chars = column.size() == 0
+          ? 0
+          : cudf::strings_column_view(column).chars_size(stream);
+      return std::max(kMinVariableRowBytes, kOffsetBytes + chars / numRows);
+    }
+    case cudf::type_id::LIST: {
+      // The unsliced child over-estimates a sliced column's lists, which only
+      // makes the batches smaller.
+      auto child = cudf::lists_column_view(column).child();
+      const int64_t childRows = child.size();
+      const int64_t childBytes = childRows == 0
+          ? 0
+          : (childRows * estimateColumnRowBytes(child, stream)) / numRows;
+      return kOffsetBytes + childBytes;
+    }
+    case cudf::type_id::STRUCT: {
+      int64_t bytes = 1;
+      for (cudf::size_type i = 0; i < column.num_children(); ++i) {
+        bytes += estimateColumnRowBytes(column.child(i), stream);
+      }
+      return bytes;
+    }
+    default:
+      return kMinVariableRowBytes;
+  }
+}
+} // namespace
+
+int64_t estimateRowBytes(
+    const cudf::table_view& table,
+    cuda::stream_ref stream) {
+  int64_t bytes = 1;
+  for (cudf::size_type i = 0; i < table.num_columns(); ++i) {
+    bytes += estimateColumnRowBytes(table.column(i), stream);
+  }
+  return bytes;
+}
+
+namespace {
+
+// Patch 140: the most inputs one cudf::concatenate call gets. cuDF 26.12
+// before 3b8bc1a copies the characters of a strings column with a kernel that
+// takes their total as a 32-bit value whenever the inputs average under
+// 1'572'864 bytes, so thousands of small batches totalling 2 GiB or more came
+// out with the right offsets and the wrong characters. 1'024 inputs cannot
+// reach 2^31 bytes on that path.
+constexpr size_t kMaxConcatenateInputs = 1'024;
+
+} // namespace
+
+namespace {
+
+// True when 'column' is, or contains, a strings column.
+bool holdsStrings(const cudf::column_view& column) {
+  if (column.type().id() == cudf::type_id::STRING) {
+    return true;
+  }
+  for (cudf::size_type i = 0; i < column.num_children(); ++i) {
+    if (holdsStrings(column.child(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+std::unique_ptr<cudf::table> concatenateBounded(
+    const std::vector<cudf::table_view>& views,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  // Only strings are copied by the kernel in question; everything else keeps
+  // the single call and its single copy.
+  if (views.size() <= kMaxConcatenateInputs ||
+      std::ranges::none_of(views.front(), holdsStrings)) {
+    return cudf::concatenate(views, stream, mr);
+  }
+  // Two levels: groups of at most kMaxConcatenateInputs inputs, then the
+  // groups. A group of small inputs is far below 2 GiB, and the second level
+  // has few inputs.
+  std::vector<std::unique_ptr<cudf::table>> groups;
+  std::vector<cudf::table_view> groupViews;
+  groups.reserve(views.size() / kMaxConcatenateInputs + 1);
+  groupViews.reserve(views.size() / kMaxConcatenateInputs + 1);
+  for (size_t begin = 0; begin < views.size();
+       begin += kMaxConcatenateInputs) {
+    const auto end = std::min(views.size(), begin + kMaxConcatenateInputs);
+    const std::vector<cudf::table_view> group(
+        views.begin() + begin, views.begin() + end);
+    groups.push_back(cudf::concatenate(group, stream, get_temp_mr()));
+    groupViews.push_back(groups.back()->view());
+  }
+  return concatenateBounded(groupViews, stream, mr);
+}
 
 std::unique_ptr<cudf::table> concatenateTables(
     std::vector<std::unique_ptr<cudf::table>> tables,
@@ -102,7 +247,53 @@ std::unique_ptr<cudf::table> concatenateTables(
       tables.end(),
       std::back_inserter(tableViews),
       [&](const auto& tbl) { return tbl->view(); });
-  return cudf::concatenate(tableViews, stream, mr);
+  return concatenateBounded(tableViews, stream, mr);
+}
+
+std::vector<std::unique_ptr<cudf::table>> concatenateTablesBatched(
+    std::vector<std::unique_ptr<cudf::table>> tables,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  VELOX_CHECK_GT(tables.size(), 0);
+
+  std::vector<std::unique_ptr<cudf::table>> outputTables;
+  if (tables.size() == 1) {
+    outputTables.push_back(std::move(tables[0]));
+    return outputTables;
+  }
+
+  // Group consecutive tables into batches of at most maxRows rows. A batch
+  // always holds at least one table, so a single oversized table is emitted
+  // as-is rather than split.
+  auto const maxRows = maxBatchRows();
+  size_t start = 0;
+  while (start < tables.size()) {
+    size_t end = start;
+    size_t runningRows = 0;
+    std::vector<cudf::table_view> tableViews;
+    while (end < tables.size()) {
+      VELOX_CHECK_NOT_NULL(tables[end]);
+      auto const numRows = static_cast<size_t>(tables[end]->num_rows());
+      if (runningRows > 0 && runningRows + numRows > maxRows) {
+        break;
+      }
+      runningRows += numRows;
+      tableViews.push_back(tables[end]->view());
+      ++end;
+    }
+    if (tableViews.size() == 1) {
+      outputTables.push_back(std::move(tables[start]));
+    } else {
+      outputTables.push_back(concatenateBounded(tableViews, stream, mr));
+      // Release this batch's inputs before concatenating the next one so the
+      // peak footprint is the inputs plus one output batch.
+      for (size_t i = start; i < end; ++i) {
+        tables[i].reset();
+      }
+    }
+    start = end;
+  }
+  return outputTables;
 }
 
 namespace {
@@ -145,13 +336,24 @@ std::unique_ptr<cudf::table> getConcatenatedTable(
 
   cudf::detail::join_streams(inputStreams, stream);
 
+  // Patch 94: bind the inputs' deallocation to 'stream' before the copy is
+  // enqueued (host-only; 'stream' already waits on every input stream), so
+  // that a concatenate that throws cannot leave the inputs to be freed on
+  // their producer streams under its queued kernels; the inputs that could
+  // not be rebound are ordered by the guard's event wait, on unwind too.
+  const bool allRebound = rebindCudfVectorDeallocationsToStream(tables, stream);
+  auto orderUnbound = folly::makeGuard([&]() noexcept {
+    if (!allRebound) {
+      orderStreamsAfterStreamNoThrow(inputStreams, stream);
+    }
+  });
+
   // Even for a single input table we must concatenate (copy) rather than
   // release in-place: the output is owned by `stream` but the input buffer was
   // allocated on a different stream, so releasing it would bind deallocation to
   // the wrong stream.
-  auto output = cudf::concatenate(tableViews, stream, mr);
+  auto output = concatenateBounded(tableViews, stream, mr);
 
-  orderCudfVectorDeallocationsAfterStream(tables, inputStreams, stream);
   // Input tables are deallocated here when 'tables' goes out of scope.
   return output;
 }
@@ -198,13 +400,24 @@ std::vector<std::unique_ptr<cudf::table>> getConcatenatedTableBatched(
     }
 
     cudf::detail::join_streams(inputStreams, stream);
-    outputTables.push_back(cudf::concatenate(tableViews, stream, mr));
+    // Patch 94: rebind before the copy, as in getConcatenatedTable(), so that
+    // the inputs' frees follow it also when it throws; the guard orders the
+    // inputs that could not be rebound before 'batch' releases them.
+    const bool allRebound =
+        rebindCudfVectorDeallocationsToStream(batch, stream);
+    {
+      auto orderUnbound = folly::makeGuard([&]() noexcept {
+        if (!allRebound) {
+          orderStreamsAfterStreamNoThrow(inputStreams, stream);
+        }
+      });
+      outputTables.push_back(concatenateBounded(tableViews, stream, mr));
+    }
 
-    // Rebind deallocation to the output stream where possible, then release
-    // this group's inputs. Each completed output replaces its source inputs,
-    // so peak memory is approximately the original input footprint plus the
-    // largest output batch instead of the full input and output footprints.
-    orderCudfVectorDeallocationsAfterStream(batch, inputStreams, stream);
+    // Release this group's inputs. Each completed output replaces its source
+    // inputs, so peak memory is approximately the original input footprint
+    // plus the largest output batch instead of the full input and output
+    // footprints.
     batch.clear();
 
     size_t retainedInputBatches =
@@ -332,14 +545,35 @@ void orderCudfVectorDeallocationsAfterStream(
     std::span<const CudfVectorPtr> vectors,
     std::span<const cuda::stream_ref> inputStreams,
     cuda::stream_ref stream) {
+  // Patch 94: in two halves, so that a consumer whose work may throw rebinds
+  // before it and orders the rest from a scope guard.
+  if (!rebindCudfVectorDeallocationsToStream(vectors, stream)) {
+    streamsWaitForStream(eventForThread(), inputStreams, stream);
+  }
+}
+
+bool rebindCudfVectorDeallocationsToStream(
+    std::span<const CudfVectorPtr> vectors,
+    cuda::stream_ref stream) {
   bool allRebound = true;
   for (const auto& vector : vectors) {
     VELOX_CHECK_NOT_NULL(vector);
     allRebound &= vector->rebindStream(stream);
   }
+  return allRebound;
+}
 
-  if (!allRebound) {
-    streamsWaitForStream(eventForThread(), inputStreams, stream);
+void orderStreamsAfterStreamNoThrow(
+    std::span<const cuda::stream_ref> streams,
+    cuda::stream_ref stream) noexcept {
+  try {
+    streamsWaitForStream(eventForThread(), streams, stream);
+  } catch (const std::exception& e) {
+    // Patch 94: runs from scope guards, on unwind too; a host wait orders the
+    // frees as well, and its own failure is left in the CUDA error state.
+    LOG(WARNING) << "Ordering the input streams after the consumer stream "
+                 << "failed, waiting for the stream instead: " << e.what();
+    (void)cudaStreamSynchronize(stream.get());
   }
 }
 
@@ -389,8 +623,11 @@ std::unique_ptr<cudf::column> makeAllNullColumn(
           mr);
     }
     default: {
-      // Flat types (including STRING): use the scalar approach.
-      auto cudfType = tryVeloxToCudfDataType(type);
+      // Flat types (including STRING): use the scalar approach. Patch 66: a
+      // TIMESTAMP WITH TIME ZONE is held as INT64 (see veloxToCudfDataType).
+      auto cudfType = isTimestampWithTimeZoneType(type)
+          ? std::optional<cudf::data_type>{cudf::data_type{cudf::type_id::INT64}}
+          : tryVeloxToCudfDataType(type);
       VELOX_NYI_CHECK(
           cudfType,
           "All-null column creation is not implemented for type {}",

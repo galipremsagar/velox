@@ -50,13 +50,17 @@ struct ReduceAggregator {
         maskIndex(maskIndex) {}
 };
 
-// 'maskChannels' carries the post-permutation mask column index per aggregate;
-// pass the raw-input mask channels for raw steps and an empty vector otherwise.
+// 'inputIndices' carries the post-permutation indices of each aggregate's
+// input columns (AggregationInputChannels::inputIndices); an empty vector
+// derives the index of aggregate i as i. 'maskChannels' carries the
+// post-permutation mask column index per aggregate; pass the raw-input mask
+// channels for raw steps and an empty vector otherwise.
 std::vector<std::unique_ptr<ReduceAggregator>> toReduceAggregators(
     core::AggregationNode const& aggregationNode,
     core::AggregationNode::Step step,
     TypePtr const& outputType,
     std::vector<VectorPtr> const& constants,
+    std::vector<std::vector<uint32_t>> const& inputIndices,
     std::vector<std::optional<uint32_t>> const& maskChannels);
 
 bool canReduceBeEvaluatedByCudf(

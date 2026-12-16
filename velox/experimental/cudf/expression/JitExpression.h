@@ -45,6 +45,9 @@ class JitExpression : public CudfExpression {
 
   void close() override;
 
+  // Patch 39: over the functions precomputed under the AST tree.
+  void checkDeviceErrors(bool wait) override;
+
   // Check if this specific operation (not its children) can be evaluated by
   // JitExpression
   static bool canEvaluate(const core::TypedExprPtr& expr);

@@ -75,3 +75,8 @@ SILO_VERSION="RELEASE.2026-09-03T13-18-01Z"
 SILO_BUILD="20260903131801.0.0"
 SILO_BINARY_NAME="silo"
 AWS_SDK_VERSION="1.11.806"
+# Patched curl and AWS SDK revisions (heads of the kjmph research/s3_perf
+# branches) used only by install_s3_direct_receive_deps for the opt-in
+# VELOX_ENABLE_S3_DIRECT_RECEIVE build. Ordinary builds never fetch them.
+S3_DIRECT_RECEIVE_AWS_SDK_COMMIT="63fe4e40d72462dd109c0c4b54965320b2d0d590"
+S3_DIRECT_RECEIVE_CURL_COMMIT="1c7a9684406103c9ab226ad7671f46322799653f"

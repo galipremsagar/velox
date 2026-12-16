@@ -182,6 +182,25 @@ void TableWriter::addInput(RowVectorPtr input) {
     return;
   }
 
+  // Patch 31: a device-resident row vector (cudf_velox::CudfVector) has no
+  // Velox children, so it can neither be checked nor re-mapped here. The GPU
+  // operator adapter only lets such input through when the connector's data
+  // sink understands it and there are no NOT NULL constraints or column
+  // statistics to collect; the sink applies the input mapping itself
+  // (patch 31e).
+  if (input->childrenSize() == 0 && input->type()->size() > 0) {
+    VELOX_CHECK(
+        notNullChannels_.empty(),
+        "Device-resident input cannot be checked for NOT NULL constraints");
+    VELOX_CHECK_NULL(
+        statsCollector_,
+        "Device-resident input cannot feed the column statistics collector");
+    dataSink_->appendDeviceData(input, inputMapping_);
+    numWrittenRows_ += dataSink_->numChangedRows(*input);
+    updateStats(dataSink_->stats());
+    return;
+  }
+
   checkNotNullConstraints(input);
 
   std::vector<VectorPtr> mappedChildren;

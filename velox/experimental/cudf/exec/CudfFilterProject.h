@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/experimental/cudf/exec/CudfConjunctMask.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 
@@ -43,7 +44,12 @@ class CudfFilterProject : public CudfOperatorBase {
     return !input_;
   }
 
-  void filter(
+  /// Evaluates the filter over 'inputTableColumns' and leaves in them the
+  /// rows it keeps: untouched when it keeps every row, copied otherwise.
+  /// Returns the number of rows kept; when that is 0 the columns are either
+  /// cleared (Patch 145: a mask without NULLs is counted, not copied) or
+  /// empty.
+  cudf::size_type filter(
       std::vector<std::unique_ptr<cudf::column>>& inputTableColumns,
       cuda::stream_ref stream);
 
@@ -64,6 +70,7 @@ class CudfFilterProject : public CudfOperatorBase {
  protected:
   void doAddInput(RowVectorPtr input) override;
   RowVectorPtr doGetOutput() override;
+  void doNoMoreInput() override;
 
   void doClose() override {
     Operator::close();
@@ -74,6 +81,16 @@ class CudfFilterProject : public CudfOperatorBase {
 
  private:
   bool allInputProcessed();
+
+  // Patch 39: raises the error a precompiled kernel of the filter or of a
+  // projection recorded in its device flag (CudfExpression::checkDeviceErrors)
+  // for the batches evaluated so far. doGetOutput() calls it after each batch
+  // without waiting, so the host never blocks on the stream, and the last call
+  // waits: on the batch produced after noMoreInput(), or in doNoMoreInput()
+  // when no batch is pending. An error thus surfaces at the latest at the end
+  // of this operator's input, as the VELOX_USER_FAIL the per-call check of the
+  // replaced UDFs raised.
+  void checkDeviceErrors(bool wait);
 
   // If true exprs_[0] is a filter and the other expressions are projections
   const bool hasFilter_{false};
@@ -89,17 +106,33 @@ class CudfFilterProject : public CudfOperatorBase {
   // the row count of the batch.
   std::vector<std::pair<column_index_t, std::unique_ptr<cudf::scalar>>>
       constantProjections_;
+  // Patch 98-operators: a filter over a zero-column input has no column to
+  // evaluate against and folds to a constant (FilterProjectAdapter admits no
+  // other); initialize() folds it and doGetOutput() keeps or drops every row
+  // of a batch by the result.
+  bool zeroColumnConstantFilter_{false};
+  bool constantFilterKeepsRows_{true};
   CudfExpressionPtr filterEvaluator_;
+  // Patch 91: the filter with per-row conjunct error masking on a retry.
+  std::unique_ptr<ConjunctMaskedFilter> maskedFilter_;
 
   std::vector<velox::exec::IdentityProjection> resultProjections_;
   std::vector<velox::exec::IdentityProjection> identityProjections_;
 };
 
-/// True when 'projection' is a plan constant over a zero-column 'inputType'.
-/// Shared by FilterProjectAdapter::canRunOnGPU and
-/// CudfFilterProject::initialize() so the two checks cannot drift.
-bool isConstantProjectionOverZeroColumns(
-    const RowTypePtr& inputType,
-    const core::TypedExprPtr& projection);
+/// Patch 98-operators: a constant projection CudfFilterProject fills to the
+/// row count of each batch, over any input: a scalar constant (patch 72) or
+/// an ARRAY/ROW constant of a type cuDF holds, which becomes a cudf list or
+/// struct scalar through the Arrow bridge (Presto folds the projections over
+/// a column its WHERE clause pins to a literal, ARRAY[ROW(..)] among them:
+/// G00018). A MAP has no cuDF type. Shared by FilterProjectAdapter::canRunOnGPU
+/// and CudfFilterProject::initialize(), both over the optimized expression, so
+/// the two checks cannot drift.
+bool isFillableConstantProjection(const core::TypedExprPtr& projection);
+
+/// Patch 72: a constant projection with a cuDF scalar (a constant TIMESTAMP,
+/// which the AST declines, among them). CudfFilterProject fills it to the row
+/// count of each batch, over any input.
+bool isScalarConstantProjection(const core::TypedExprPtr& projection);
 
 } // namespace facebook::velox::cudf_velox

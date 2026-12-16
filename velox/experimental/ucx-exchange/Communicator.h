@@ -18,6 +18,7 @@
 #include <ucxx/api.h>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -85,9 +86,24 @@ class Communicator {
   /// @param comms The element to be added to the work queue.
   void addToWorkQueue(std::shared_ptr<CommElement> comms);
 
+  /// @brief Schedules an action to run on the Communicator thread.
+  ///
+  /// UCXX endpoint operations must run on the thread that progresses the UCX
+  /// worker. This is used when another thread resolves state needed by a
+  /// communication operation, such as output-queue initialization completing
+  /// after an exchange handshake arrives.
+  void deferAction(std::function<void()> action);
+
   /// @brief Unregisters a communication element
   /// @brief comms The communication element.
   void unregister(std::shared_ptr<CommElement> comms);
+
+  /// The number of registered elements (exchange servers and sources). An
+  /// element is unregistered once its stream has ended, so a count that does
+  /// not return to its baseline after a query is a transfer that never
+  /// completed. The tests read it to see that a closed consumer completed the
+  /// send its producer had in flight.
+  size_t numRegisteredElements();
 
   /// @brief Associates a CommElement with an endpoint that connects to the
   /// given host and port. If no endpoint exists, then a new connected endpoint
@@ -198,6 +214,17 @@ class Communicator {
   // the communicator thread.
   WorkQueue<CommElement> workQueue_;
 
+  struct DeferredAction {
+    explicit DeferredAction(std::function<void()> action)
+        : action(std::move(action)) {}
+
+    std::function<void()> action;
+  };
+
+  // Actions submitted from non-Communicator threads for execution by the main
+  // UCX progress loop.
+  WorkQueue<DeferredAction> deferredActions_;
+
   // Protects endpoints_. Must be recursive because removeEndpointRef() holds
   // the lock and calls closeBlocking(), which progresses the worker and can
   // fire listenerCallback() re-entrantly — that callback also locks this mutex.
@@ -227,8 +254,19 @@ class Communicator {
   // are not freed prematurely.
   std::vector<std::shared_ptr<ucxx::Request>> deferredRequests_;
 
+  // Logs, at WARNING, every registered element that has been in one
+  // non-terminal state for kStallReportThreshold or longer. Called from the
+  // heartbeat every kStallReportInterval with elemMutex_ held. A transfer that
+  // never completes shows up here as a server or source stuck in one of its
+  // WaitingFor... states, which is otherwise invisible: no error, no log.
+  void reportStalledElementsLocked(std::chrono::steady_clock::time_point now);
+  static constexpr std::chrono::seconds kStallReportInterval{60};
+  static constexpr std::chrono::seconds kStallReportThreshold{60};
+
   // Heartbeat state for diagnostic logging.
   std::chrono::steady_clock::time_point lastHeartbeat_{
+      std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::time_point lastStallReport_{
       std::chrono::steady_clock::now()};
   uint64_t workItemsProcessed_{0};
 };

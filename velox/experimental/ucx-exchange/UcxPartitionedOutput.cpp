@@ -21,10 +21,12 @@
 #include "velox/core/PlanNode.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
+#include "velox/exec/HashPartitionFunction.h"
 #include "velox/exec/Operator.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/cudf/exec/VeloxHashPartition.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include <cudf/binaryop.hpp>
@@ -88,6 +90,13 @@ UcxPartitionedOutput::UcxPartitionedOutput(
       targetRowsPerChunk_(ctx->queryConfig().get<int64_t>(
           CudfConfig::kUcxPartitionedOutputBatchRows,
           CudfConfig::getInstance().partitionedOutputBatchRows)),
+      // Patch 99-batching: session override, else the process default.
+      targetBytesPerChunk_(ctx->queryConfig().get<int64_t>(
+          CudfConfig::kUcxPartitionedOutputBatchBytes,
+          CudfConfig::getInstance().partitionedOutputBatchBytes)),
+      flushFreeFraction_(ctx->queryConfig().get<double>(
+          CudfConfig::kCudfBatchFlushFreeFraction,
+          CudfConfig::getInstance().batchFlushFreeFraction)),
       eagerFlush_(
           eagerFlush || ctx->queryConfig().partitionedOutputEagerFlush()) {
   VELOX_CHECK_NOT_NULL(
@@ -130,12 +139,36 @@ void UcxPartitionedOutput::addInput(RowVectorPtr input) {
   // CudfVector::size(), not the table view: a table with no columns derives
   // num_rows() from them and so reports 0 however many rows it holds.
   pendingRows_ += cudfVector->size();
+  // Patch 99-batching: the device bytes the pending inputs hold.
+  pendingBytes_ += static_cast<int64_t>(cudfVector->estimateFlatSize());
   pendingInputs_.push_back(std::move(cudfVector));
 
-  if (eagerFlush_ || targetRowsPerChunk_ <= 0 ||
-      pendingRows_ >= targetRowsPerChunk_) {
+  if (shouldFlushPending()) {
     flushPending();
   }
+}
+
+bool UcxPartitionedOutput::shouldFlushPending() const {
+  if (eagerFlush_ || targetRowsPerChunk_ <= 0 ||
+      pendingRows_ >= targetRowsPerChunk_) {
+    return true;
+  }
+  // Patch 99-batching: the row target alone let 10M rows of long strings, 5
+  // to 20 GB of device memory, pend per driver, and flushPending() then needed
+  // about three times that: the concatenate, the hash partition's copy and
+  // the packs. Flush at the byte cap as well, and at once while the device is
+  // low on memory: a single pending input is partitioned from its own view,
+  // so that flush costs the partition's copy and the packs (about twice the
+  // input), not the concatenate as well, and the input is released right
+  // after. Inputs without columns (flat size 0) never flush early; inputs
+  // whose columns the layout prunes (flushPending ships only their row count)
+  // do, which releases the columns they hold at the price of a row-count page
+  // per destination per input.
+  if (targetBytesPerChunk_ > 0 && pendingBytes_ >= targetBytesPerChunk_) {
+    return true;
+  }
+  return pendingBytes_ > 0 && flushFreeFraction_ > 0 &&
+      cudf_velox::deviceMemoryLow(flushFreeFraction_);
 }
 
 void UcxPartitionedOutput::flushPending() {
@@ -171,16 +204,24 @@ void UcxPartitionedOutput::flushPending() {
         CudfConfig::kUcxPartitionedOutputBatchRows);
     const auto numRows = static_cast<vector_size_t>(totalRows);
 
-    // An empty output layout means there is no GPU data at all, only rows to
+    // An empty output layout means there is no GPU data to ship, only rows to
     // account for. Nothing below can be asked to concatenate, hash, slice or
     // split such a table: cudf::concatenate collapses it to 0 rows and
     // cudf::contiguous_split returns no partitions at all, which
     // splitAndEnqueue would then index out of bounds.
     const bool hasColumns = outputType_->size() > 0;
 
-    if (pendingInputs_.size() == 1 || !hasColumns) {
-      // Fast path: use the single input's view directly (no GPU alloc). With no
-      // columns there is nothing to merge either, so any input's view will do.
+    if (!hasColumns) {
+      // Only the row count travels. The inputs may still carry columns: the
+      // planner prunes an exchange's layout to what its consumer reads (a
+      // count(*) over a LIMIT reads nothing) without projecting the source,
+      // and the CPU exec::PartitionedOutput drops those columns the same way.
+      // Shipping an input's own view instead would pair the first batch's
+      // table with the total row count, and the consumer would refuse the
+      // page or, worse, keep only the first batch's rows.
+      tableView = cudf::table_view{};
+    } else if (pendingInputs_.size() == 1) {
+      // Fast path: use the single input's view directly (no GPU alloc).
       auto& cv = pendingInputs_[0];
       stream = cv->stream();
       tableView = remap_.empty()
@@ -227,6 +268,14 @@ void UcxPartitionedOutput::flushPending() {
         partitionAndEnqueue(tableView, numRows, stream);
       }
     } else if (numRows > 0) {
+      // The page's table and its row count are read together on the consumer
+      // (UcxExchange checks them against each other), so they must agree here.
+      VELOX_DCHECK(
+          !hasColumns || tableView.num_rows() == numRows,
+          "@{} UCX exchange page of {} rows carries a table of {} rows",
+          taskId(),
+          numRows,
+          tableView.num_rows());
       auto packedCols = cudf::pack(tableView, stream, get_output_mr());
       stream.sync();
       auto packedColsPtr = std::make_unique<cudf::packed_columns>(
@@ -246,6 +295,7 @@ void UcxPartitionedOutput::flushPending() {
 
     pendingInputs_.clear();
     pendingRows_ = 0;
+    pendingBytes_ = 0; // Patch 99-batching
 
   } catch (const rmm::bad_alloc& e) {
     VLOG(1)
@@ -253,6 +303,7 @@ void UcxPartitionedOutput::flushPending() {
         << " caught memory alloc error, removing all memory in output queues";
     pendingInputs_.clear();
     pendingRows_ = 0;
+    pendingBytes_ = 0; // Patch 99-batching
     for (int i = 0; i < numPartitions_; i++) {
       sharedQueueManager()->deleteResults(this->taskId(), i);
     }
@@ -296,73 +347,94 @@ UcxPartitionedOutput::sharedQueueManager() {
 
 void UcxPartitionedOutput::initPartitionKeys(
     const std::shared_ptr<const core::PartitionedOutputNode>& planNode) {
-  // Following Logic copied direcly from CudLocalPartition (!)
-
-  // Following is IMO a hacky way to get the partition key indices. It is to
-  // workaround the fact that the partition spec constructs the hash function
-  // directly and has no public methods to get the partition key indices.
-
-  // When the operator is of type kRepartition, the partition spec is a string
-  // in the format "HASH(key1, key2, ...)"
-  // We're going to extract the keys between HASH( and ) and find their indices
-  // in the output row type.
-
-  // When operator is of type kGather, we don't need to store any partition key
-  // indices because we're going to merge all the incoming streams together.
-
-  // Get partition function specification string
   spec_ = planNode->partitionFunctionSpec().toString();
-
-  // Only parse keys if it's a hash function
-  if (spec_.find("HASH(") != std::string::npos) {
-    // Extract keys between HASH( and )
-    size_t start = spec_.find("HASH(") + 5;
-    size_t end = spec_.find(")", start);
-    if (start != std::string::npos && end != std::string::npos) {
-      std::string keysStr = spec_.substr(start, end - start);
-
-      // Split by comma to get individual keys.
-      std::vector<std::string> keys;
-      size_t pos = 0;
-      while ((pos = keysStr.find(",")) != std::string::npos) {
-        std::string key = keysStr.substr(0, pos);
-        keys.push_back(key);
-        keysStr.erase(0, pos + 1);
-      }
-      keys.push_back(keysStr); // Add the last key.
-
-      // Find field indices for each key.
-      const auto& rowType = planNode->outputType();
-      for (const auto& key : keys) {
-        auto trimmedKey = key;
-        // Trim whitespace
-        trimmedKey.erase(0, trimmedKey.find_first_not_of(" "));
-        trimmedKey.erase(trimmedKey.find_last_not_of(" ") + 1);
-
-        auto fieldIndex = rowType->getChildIdx(trimmedKey);
-        partitionKeyIndices_.push_back(fieldIndex);
-      }
-    }
+  const auto* hashSpec = dynamic_cast<const exec::HashPartitionFunctionSpec*>(
+      &planNode->partitionFunctionSpec());
+  if (hashSpec == nullptr) {
+    // Gather, round robin and the other specs keep their own handling.
+    return;
   }
+  isHashSpec_ = true;
+  // The spec's channels index the node's input layout; this operator hashes
+  // the output-ordered table (remap_), so translate every column key to its
+  // position in the output layout by name. Constant keys (kConstantChannel)
+  // have no column: they are hashed from their value, as
+  // exec::HashPartitionFunction::init() precomputes them, and never take part
+  // in the null replication scan (exec::PartitionedOutput::collectNullRows()
+  // skips constant channels).
+  const auto& inputType = hashSpec->inputType();
+  const auto& outputType = planNode->outputType();
+  const auto& constants = hashSpec->constValues();
+  size_t constIndex = 0;
+  for (const auto channel : hashSpec->keyChannels()) {
+    if (channel == kConstantChannel) {
+      VELOX_CHECK_LT(
+          constIndex, constants.size(), "constant partition key value missing");
+      const auto& value = constants[constIndex++];
+      hashKeyChannels_.push_back(kConstantChannel);
+      hashKeyTypes_.push_back(value->type());
+      hashKeyConstants_.push_back(value);
+      continue;
+    }
+    const auto outIndex = outputType->getChildIdx(inputType->nameOf(channel));
+    hashKeyChannels_.push_back(outIndex);
+    hashKeyTypes_.push_back(outputType->childAt(outIndex));
+    partitionKeyIndices_.push_back(outIndex);
+  }
+  VELOX_CHECK_EQ(
+      constIndex, constants.size(), "unused constant partition key values");
 }
 
 void UcxPartitionedOutput::partitionAndEnqueue(
     cudf::table_view tableView,
     vector_size_t numRows,
     cuda::stream_ref stream) {
+  if (isHashSpec_) {
+    // A HASH spec without keys (every row to destination 0) or with constant
+    // keys only (every row to the constants' hash) routes the whole payload,
+    // rows or just a row count, to one destination; so does the CPU
+    // exec::PartitionedOutput through exec::HashPartitionFunction.
+    if (const auto destination = cudf_velox::veloxConstantKeysPartition(
+            hashKeyChannels_,
+            hashKeyConstants_,
+            static_cast<uint32_t>(numPartitions_),
+            /*localExchange=*/false)) {
+      enqueueAllToDestination(tableView, numRows, *destination, stream);
+      return;
+    }
+  }
   if (tableView.num_columns() == 0) {
-    // No columns means no partition key to hash on -- initPartitionKeys()
-    // resolves keys through the output row type, so a HASH spec over an empty
-    // layout fails there long before this point -- and no data to split. Only
-    // the row count has to reach the destinations.
+    // No columns means no partition key to hash on and no data to split (a
+    // keyed HASH spec always has its key columns). Only the row count has to
+    // reach the destinations.
     equalPartitionRowCountOnly(tableView, numRows, stream);
     return;
   }
-  if (partitionKeyIndices_.size() > 0 || spec_ == "gather") {
+  if (isHashSpec_ || spec_ == "gather") {
     hashPartition(tableView, stream);
   } else {
     equalPartition(tableView, stream);
   }
+}
+
+void UcxPartitionedOutput::enqueueAllToDestination(
+    cudf::table_view tableView,
+    vector_size_t numRows,
+    size_t destination,
+    cuda::stream_ref stream) {
+  VELOX_CHECK_LT(destination, numPartitions_);
+  if (numRows == 0) {
+    return;
+  }
+  auto packed = cudf::pack(tableView, stream, get_output_mr());
+  // UCX is not stream aware, so the pack must be complete before enqueueing.
+  stream.sync();
+  sharedQueueManager()->enqueue(
+      this->taskId(),
+      static_cast<int>(destination),
+      std::make_unique<cudf::packed_columns>(
+          std::move(packed.metadata), std::move(packed.gpu_data)),
+      numRows);
 }
 
 void UcxPartitionedOutput::equalPartitionRowCountOnly(
@@ -555,18 +627,19 @@ void UcxPartitionedOutput::hashPartition(
   VLOG(3) << "@" << taskId() << "#" << pipelineId_ << "/" << driverId_
           << " Hashing and partitioning into " << numPartitions_ << " chunks";
 
-  // Use cudf hash partitioning
-  std::vector<cudf::size_type> partitionKeyIndices;
-  for (const auto& idx : partitionKeyIndices_) {
-    partitionKeyIndices.push_back(static_cast<cudf::size_type>(idx));
-  }
-
-  auto [partitionedTable, partitionOffsets] = cudf::hash_partition(
+  // Partition exactly as velox::exec::HashPartitionFunction does, so that a
+  // consumer stage fed by this operator and by a Velox PartitionedOutput (an
+  // edge the UCX transport cannot carry, a CPU-fallback stage) receives the
+  // rows of one key on the same task. cudf::hash_partition (MurmurHash3) sent
+  // them elsewhere and a partitioned join then matched only ~1/N of its rows.
+  auto [partitionedTable, partitionOffsets] = cudf_velox::veloxHashPartition(
       tableView,
-      partitionKeyIndices,
-      numPartitions_,
-      cudf::hash_id::HASH_MURMUR3,
-      cudf::DEFAULT_HASH_SEED,
+      hashKeyChannels_,
+      hashKeyTypes_,
+      hashKeyConstants_,
+      static_cast<uint32_t>(numPartitions_),
+      /*localExchange=*/false,
+      pool(),
       stream,
       get_temp_mr());
 

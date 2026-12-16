@@ -17,7 +17,10 @@
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Config.h"
 
 #include "velox/common/config/Config.h"
+#include "velox/connectors/hive/storage_adapters/s3fs/S3DirectReceive.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Util.h"
+
+#include <folly/String.h>
 
 namespace facebook::velox::filesystems {
 
@@ -44,15 +47,45 @@ std::optional<std::string> S3Config::configValue(
 std::string S3Config::cacheKey(
     std::string_view bucket,
     std::shared_ptr<const config::ConfigBase> config) {
-  if (auto bucketEndpoint =
-          configValue(*config, bucketConfigKey(Keys::kEndpoint, bucket))) {
-    return fmt::format("{}-{}", bucketEndpoint.value(), bucket);
-  }
-  if (auto baseEndpoint =
-          configValue(*config, baseConfigKey(Keys::kEndpoint))) {
-    return fmt::format("{}-{}", baseEndpoint.value(), bucket);
-  }
-  return std::string(bucket);
+  // Resolve each key the way the constructor does: the bucket-specific
+  // "s3.bucket.*" value, then the base "s3.*" value, then the default. Every
+  // lookup honors the deprecated "hive.s3." prefix through configValue().
+  auto configuredValue = [&](Keys key) -> std::string {
+    if (auto bucketValue =
+            configValue(*config, bucketConfigKey(key, bucket))) {
+      return bucketValue.value();
+    }
+    if (auto baseValue = configValue(*config, baseConfigKey(key))) {
+      return baseValue.value();
+    }
+    const auto& defaultValue = configTraits().find(key)->second.second;
+    return defaultValue.has_value() ? std::string(defaultValue.value())
+                                    : std::string();
+  };
+  const auto endpoint = configuredValue(Keys::kEndpoint);
+  auto directReceiveMode = configuredValue(Keys::kDirectReceiveMode);
+  folly::toLowerAscii(directReceiveMode);
+  auto sslEnabled = configuredValue(Keys::kSSLEnabled);
+  folly::toLowerAscii(sslEnabled);
+  auto adaptiveTcpMss = configuredValue(Keys::kAdaptiveTcpMss);
+  folly::toLowerAscii(adaptiveTcpMss);
+
+  // The filesystem registry accepts only a string cache key. Length-prefix
+  // every field so endpoint and bucket text cannot collide with policy
+  // delimiters or with each other. The receive mode, TLS setting and
+  // connection-reuse policy shape the S3 client, so filesystems that differ
+  // in them must not alias.
+  std::string key{"s3:v2"};
+  auto appendField = [&](std::string_view value) {
+    key.append(fmt::format(":{}:", value.size()));
+    key.append(value.data(), value.size());
+  };
+  appendField(endpoint);
+  appendField(bucket);
+  appendField(directReceiveMode);
+  appendField(sslEnabled);
+  appendField(adaptiveTcpMss);
+  return key;
 }
 
 S3Config::S3Config(
@@ -89,6 +122,9 @@ S3Config::S3Config(
       minPartSize(),
       kMaximumMultipartMinPartSize,
       "The min-part-size S3 configuration must not exceed 5GB.");
+  // Validate both the configured value and its transport requirements while
+  // constructing the filesystem configuration.
+  (void)effectiveDirectReceiveMode();
 }
 
 std::optional<std::string> S3Config::endpointRegion() const {
@@ -108,6 +144,40 @@ size_t S3Config::minPartSize() const {
   return config::toCapacity(
       config_.find(Keys::kMultipartMinPartSize)->second.value(),
       config::CapacityUnit::BYTE);
+}
+
+S3DirectReceiveMode S3Config::directReceiveMode() const {
+  auto mode = config_.find(Keys::kDirectReceiveMode)->second.value();
+  folly::toLowerAscii(mode);
+  if (mode == "disabled") {
+    return S3DirectReceiveMode::DISABLED;
+  }
+  if (mode == "caller-buffer") {
+    return S3DirectReceiveMode::CALLER_BUFFER;
+  }
+  if (mode == "preferred") {
+    return S3DirectReceiveMode::PREFERRED;
+  }
+  if (mode == "required") {
+    return S3DirectReceiveMode::REQUIRED;
+  }
+  VELOX_USER_FAIL(
+      "Invalid s3.direct-receive-mode '{}'. Expected disabled, "
+      "caller-buffer, preferred, or required.",
+      mode);
+}
+
+S3DirectReceiveMode S3Config::effectiveDirectReceiveMode() const {
+  const auto mode = directReceiveMode();
+  if (useSSL()) {
+    return mode;
+  }
+  VELOX_USER_CHECK(
+      mode != S3DirectReceiveMode::REQUIRED,
+      "s3.direct-receive-mode=required requires s3.ssl.enabled=true");
+  return mode == S3DirectReceiveMode::PREFERRED
+      ? S3DirectReceiveMode::CALLER_BUFFER
+      : mode;
 }
 
 } // namespace facebook::velox::filesystems

@@ -22,6 +22,7 @@
 #include <folly/Executor.h>
 #include <cuda/stream>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
@@ -52,12 +53,21 @@ const facebook::velox::RowTypePtr kTestRowType =
 /// @param pool Shared pointer to the memory pool to use by the value source
 /// node.
 /// @param rowType The row type to use for the task
+/// @param maxOutputBufferBytes The task's max_output_buffer_size. Left at the
+/// QueryConfig default when not given, so that the task's output queue pushes
+/// back on its producers as a production task's does.
+/// @param mode The task's execution mode. A kParallel task is never started by
+/// these tests, so it counts no drivers and finishes the moment its output
+/// queue reports all output consumed; a kSerial task creates its single driver
+/// up front and stays running until Task::next() has drained it.
 /// @return Shared pointer to the created Task
 std::shared_ptr<facebook::velox::exec::Task> createSourceTask(
     std::string_view taskId,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
     facebook::velox::RowTypePtr rowType,
-    uint64_t kMaxOutputBufferSize = FOUR_GBYTES);
+    std::optional<uint64_t> maxOutputBufferBytes = std::nullopt,
+    facebook::velox::exec::Task::ExecutionMode mode =
+        facebook::velox::exec::Task::ExecutionMode::kParallel);
 
 /// @brief Helper function to create a sink task for testing.
 /// Creates a simple task associated with a plan fragment that consists fo a

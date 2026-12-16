@@ -20,11 +20,13 @@
 #include <cudf/types.hpp>
 #include <folly/Executor.h>
 #include <folly/synchronization/EventCount.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
 #include <array>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
@@ -33,6 +35,7 @@
 #include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 
@@ -61,13 +64,14 @@ class UcxOutputQueueManagerTest : public testing::Test {
       bool cleanup = true,
       core::PartitionedOutputNode::Kind kind =
           core::PartitionedOutputNode::Kind::kPartitioned,
-      uint64_t maxOutputBufferSize = FOUR_GBYTES) {
+      uint64_t maxOutputBufferSize = FOUR_GBYTES,
+      Task::ExecutionMode mode = Task::ExecutionMode::kParallel) {
     if (cleanup) {
       queueManager_->removeTask(taskId);
     }
 
     auto task = createSourceTask(
-        taskId, pool_, UcxTestData::kTestRowType, maxOutputBufferSize);
+        taskId, pool_, UcxTestData::kTestRowType, maxOutputBufferSize, mode);
 
     queueManager_->initializeTask(task, kind, numDestinations, numDrivers);
     return task;
@@ -94,6 +98,30 @@ class UcxOutputQueueManagerTest : public testing::Test {
 
   void noMoreData(std::string_view taskId) {
     queueManager_->noMoreData(taskId);
+  }
+
+  // Fetches the page at the head of 'destination' and returns its row count.
+  // Fails when nothing is queued or when the page is the end marker, so a
+  // sequence of calls pins which batch each destination received and in what
+  // order.
+  vector_size_t fetchNumRows(std::string_view taskId, int destination) {
+    std::optional<vector_size_t> rows;
+    queueManager_->getData(
+        taskId,
+        destination,
+        [destination, &rows](
+            std::shared_ptr<cudf::packed_columns> data,
+            vector_size_t numRows,
+            std::vector<int64_t> /*remainingBytes*/) {
+          EXPECT_NE(data, nullptr)
+              << "end marker instead of data for destination " << destination;
+          if (data != nullptr) {
+            rows = numRows;
+          }
+        });
+    EXPECT_TRUE(rows.has_value())
+        << "no page queued for destination " << destination;
+    return rows.value_or(-1);
   }
 
   void fetch(
@@ -693,8 +721,8 @@ TEST_F(UcxOutputQueueManagerTest, terminateUnpublishedReader) {
         ++endCount;
       });
   EXPECT_EQ(endCount, 0);
-  queue->terminate();
-  queue->terminate();
+  queue->terminate(/*producerFailed=*/false);
+  queue->terminate(/*producerFailed=*/false);
   EXPECT_EQ(endCount, 1);
   queue->updateOutputBuffers(3, true);
   EXPECT_FALSE(queue->stats().noMoreBuffers);
@@ -702,6 +730,227 @@ TEST_F(UcxOutputQueueManagerTest, terminateUnpublishedReader) {
   queue->getData(0, receiveEndMarker(0, receivedEnd));
   EXPECT_TRUE(receivedEnd);
   queueManager_->removeTask(taskId);
+}
+
+TEST_F(
+    UcxOutputQueueManagerTest,
+    intraNodeEligibilityWaitsForPartitionedTaskInitialization) {
+  const std::string taskId = "partitionedEligibility";
+  queueManager_->removeTask(taskId);
+
+  std::optional<bool> eligibility;
+  queueManager_->notifyOnIntraNodeEligibility(
+      taskId, [&](bool value) { eligibility = value; });
+  EXPECT_FALSE(eligibility.has_value());
+
+  auto task = initializeTask(
+      taskId,
+      /*numDestinations=*/2,
+      /*numDrivers=*/1,
+      /*cleanup=*/false,
+      core::PartitionedOutputNode::Kind::kPartitioned);
+
+  ASSERT_TRUE(eligibility.has_value());
+  EXPECT_TRUE(*eligibility);
+  queueManager_->removeTask(taskId);
+}
+
+TEST_F(
+    UcxOutputQueueManagerTest,
+    intraNodeEligibilityWaitsForBroadcastTaskInitialization) {
+  const std::string taskId = "broadcastEligibility";
+  queueManager_->removeTask(taskId);
+
+  std::optional<bool> eligibility;
+  queueManager_->notifyOnIntraNodeEligibility(
+      taskId, [&](bool value) { eligibility = value; });
+  EXPECT_FALSE(eligibility.has_value());
+
+  auto task = initializeTask(
+      taskId,
+      /*numDestinations=*/2,
+      /*numDrivers=*/1,
+      /*cleanup=*/false,
+      core::PartitionedOutputNode::Kind::kBroadcast);
+
+  ASSERT_TRUE(eligibility.has_value());
+  EXPECT_FALSE(*eligibility);
+  queueManager_->removeTask(taskId);
+}
+
+TEST_F(
+    UcxOutputQueueManagerTest,
+    intraNodeEligibilityResolvesWhenPlaceholderIsRemoved) {
+  const std::string taskId = "removedEligibility";
+  queueManager_->removeTask(taskId);
+
+  std::optional<bool> eligibility;
+  queueManager_->notifyOnIntraNodeEligibility(
+      taskId, [&](bool value) { eligibility = value; });
+  EXPECT_FALSE(eligibility.has_value());
+
+  queueManager_->removeTask(taskId);
+
+  ASSERT_TRUE(eligibility.has_value());
+  EXPECT_FALSE(*eligibility);
+}
+
+// removeTask() decides what the consumers of the removed task are told, from
+// the state the task ended in, and keeps the decision for fetches that arrive
+// later. Only a task that finished may hand out the end-of-stream marker: a
+// consumer that took a failed task's marker for a complete stream would finish
+// on the task's partial output, and the coordinator would report the query
+// FINISHED (observed: SELECT count(*) over a GPU scan that threw ended
+// FINISHED with 0 rows).
+TEST_F(UcxOutputQueueManagerTest, removedFailedTaskReportsFailure) {
+  const std::string taskId = "failedProducer";
+  auto task =
+      initializeTask(taskId, 2 /* numDestinations */, 1 /* numDrivers */);
+  EXPECT_FALSE(queueManager_->producerFailure(taskId).has_value());
+
+  // Destination 0 has a server waiting for data; destination 1 holds a page
+  // nobody has fetched.
+  bool receivedEndMarker = false;
+  registerForEndMarker(taskId, 0, receivedEndMarker);
+  enqueue(taskId, 1, 10);
+
+  task->setError("No cuDF expression evaluator can handle regexp_like");
+  ASSERT_EQ(task->state(), TaskState::kFailed);
+  queueManager_->removeTask(taskId);
+
+  // The pending fetch completes with nullptr, and the manager records why:
+  // the exchange server behind the fetch reports the failure rather than the
+  // end of the stream.
+  EXPECT_TRUE(receivedEndMarker);
+  auto failure = queueManager_->producerFailure(taskId);
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_THAT(
+      *failure,
+      testing::HasSubstr(
+          "No cuDF expression evaluator can handle regexp_like"));
+
+  // A fetch arriving after the removal is answered the same way, and the page
+  // the failed task left behind is not handed out.
+  fetch(taskId, 1, /*expectedEndMarker=*/true);
+  fetch(taskId, 0, /*expectedEndMarker=*/true);
+  EXPECT_TRUE(queueManager_->producerFailure(taskId).has_value());
+
+  // A task initialized under the same id starts afresh.
+  auto reused = initializeTask(taskId, 1, 1, /*cleanup=*/false);
+  EXPECT_FALSE(queueManager_->producerFailure(taskId).has_value());
+  queueManager_->removeTask(taskId);
+}
+
+// The coordinator aborts the producers of a query whose outcome is already
+// fixed: it failed elsewhere, it finished early (a LIMIT satisfied) or the user
+// cancelled it; in presto_cpp every coordinator DELETE is an abort. Their
+// consumers are torn down by the same decision and keep getting the end of the
+// stream, so that a consumer still polling stops without an error of its own:
+// a LIMIT query must not end FAILED because its producers were aborted.
+TEST_F(UcxOutputQueueManagerTest, removedAbortedTaskEndsStream) {
+  const std::string taskId = "abortedProducer";
+  auto task = initializeTask(taskId, 1, 1);
+  bool receivedEndMarker = false;
+  registerForEndMarker(taskId, 0, receivedEndMarker);
+
+  task->requestAbort().wait();
+  ASSERT_EQ(task->state(), TaskState::kAborted);
+  queueManager_->removeTask(taskId);
+
+  EXPECT_TRUE(receivedEndMarker);
+  EXPECT_FALSE(queueManager_->producerFailure(taskId).has_value());
+  // A late fetch gets the end marker too.
+  fetch(taskId, 0, /*expectedEndMarker=*/true);
+  EXPECT_FALSE(queueManager_->producerFailure(taskId).has_value());
+}
+
+// A cancelled task did not finish either, and on a presto_cpp worker only the
+// local abandoned-task cleanup cancels a task (its coordinator stopped polling
+// it), a decision the workers of its consumers know nothing about. The
+// consumers may be live, so they must fail rather than finish on the task's
+// partial output.
+TEST_F(UcxOutputQueueManagerTest, removedCancelledTaskReportsFailure) {
+  const std::string taskId = "cancelledProducer";
+  auto task = initializeTask(taskId, 1, 1);
+  bool receivedEndMarker = false;
+  registerForEndMarker(taskId, 0, receivedEndMarker);
+
+  task->requestCancel().wait();
+  ASSERT_EQ(task->state(), TaskState::kCanceled);
+  queueManager_->removeTask(taskId);
+
+  // The pending fetch completes with nullptr, which the exchange server
+  // behind it turns into the recorded failure.
+  EXPECT_TRUE(receivedEndMarker);
+  auto failure = queueManager_->producerFailure(taskId);
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_THAT(*failure, testing::HasSubstr("was cancelled"));
+  fetch(taskId, 0, /*expectedEndMarker=*/true);
+  EXPECT_TRUE(queueManager_->producerFailure(taskId).has_value());
+}
+
+// The recorded error text is bounded to what a failure message carries on the
+// wire, so that a long error does not stay in the manager at full length.
+TEST_F(UcxOutputQueueManagerTest, removedFailedTaskErrorTextIsBounded) {
+  const std::string taskId = "verboseFailedProducer";
+  auto task = initializeTask(taskId, 1, 1);
+  task->setError(std::string(kMaxProducerErrorBytes + 100, 'x'));
+  ASSERT_EQ(task->state(), TaskState::kFailed);
+  queueManager_->removeTask(taskId);
+
+  auto failure = queueManager_->producerFailure(taskId);
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_EQ(failure->size(), kMaxProducerErrorBytes);
+}
+
+// A task that finished hands out the end marker, when it is removed and after.
+TEST_F(UcxOutputQueueManagerTest, removedFinishedTaskEndsStream) {
+  const std::string taskId = "finishedProducer";
+  auto task = initializeTask(taskId, 1, 1);
+  enqueue(taskId, 0, 10);
+  noMoreData(taskId);
+  EXPECT_EQ(fetchNumRows(taskId, 0), 10);
+  // Fetching the end marker and deleting the results finishes the task: a
+  // never-started task has no drivers to wait for.
+  fetchEndMarker(taskId, 0);
+  ASSERT_TRUE(task->isFinished());
+
+  queueManager_->removeTask(taskId);
+  EXPECT_FALSE(queueManager_->producerFailure(taskId).has_value());
+  fetch(taskId, 0, /*expectedEndMarker=*/true);
+  EXPECT_FALSE(queueManager_->producerFailure(taskId).has_value());
+}
+
+// A placeholder queue stands for a task that consumers connected to before it
+// published its metadata. Removing it means the task went away without ever
+// initializing its output, so it cannot have finished: its consumers fail.
+TEST_F(UcxOutputQueueManagerTest, removedPlaceholderReportsFailure) {
+  const std::string taskId = "removedPlaceholder";
+  queueManager_->removeTask(taskId); // ensure clean state
+  EXPECT_FALSE(queueManager_->producerFailure(taskId).has_value());
+
+  bool receivedEndMarker = false;
+  registerForEndMarker(taskId, 0, receivedEndMarker);
+  queueManager_->removeTask(taskId);
+
+  EXPECT_TRUE(receivedEndMarker);
+  auto failure = queueManager_->producerFailure(taskId);
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_THAT(
+      *failure, testing::HasSubstr("before its output queue was initialized"));
+}
+
+// Task::terminate() removes a task only after it left kRunning. A queue removed
+// from under a running task cannot be complete either, so its consumers fail
+// rather than finish on whatever they received.
+TEST_F(UcxOutputQueueManagerTest, removedRunningTaskReportsFailure) {
+  const std::string taskId = "runningProducer";
+  auto task = initializeTask(taskId, 1, 1);
+  ASSERT_TRUE(task->isRunning());
+  queueManager_->removeTask(taskId);
+  auto failure = queueManager_->producerFailure(taskId);
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_THAT(*failure, testing::HasSubstr("while the task was running"));
 }
 
 // --- Broadcast tests ---
@@ -1046,4 +1295,225 @@ TEST_F(UcxOutputQueueManagerTest, broadcastEndMarkerToLateDestination) {
 
   EXPECT_TRUE(queueManager_->isFinished(taskId));
   queueManager_->removeTask(taskId);
+}
+
+// --- Arbitrary tests ---
+//
+// Presto's SCALED / ROUND_ROBIN partitioning (the exchange in front of a
+// TableWriter stage) plans a PartitionedOutputNode of kind kArbitrary with
+// numPartitions == 1, so the producer enqueues every batch at destination 0 and
+// the queue spreads the batches over the live destinations round-robin.
+
+// Batches alternate over the destinations in enqueue order; each queue keeps
+// its own FIFO order, and nothing is duplicated or lost.
+TEST_F(UcxOutputQueueManagerTest, arbitraryRoundRobin) {
+  const std::string taskId = "arbitrary0";
+  const int numDestinations = 3;
+
+  auto task = initializeTask(
+      taskId,
+      numDestinations,
+      1 /* numDrivers */,
+      true /* cleanup */,
+      core::PartitionedOutputNode::Kind::kArbitrary);
+  queueManager_->updateOutputBuffers(taskId, numDestinations, true);
+
+  // The producer addresses an arbitrary output through destination 0 only.
+  VELOX_ASSERT_THROW(
+      enqueue(taskId, 1, 10), "Arbitrary output uses destination 0");
+
+  const std::vector<vector_size_t> batchRows = {10, 20, 30, 40, 50, 60};
+  for (const auto rows : batchRows) {
+    enqueue(taskId, 0, rows);
+  }
+
+  // Counted once per batch, as for partitioned output.
+  auto stats = queueManager_->stats(taskId);
+  ASSERT_TRUE(stats.has_value());
+  const auto numBatches = static_cast<int64_t>(batchRows.size());
+  EXPECT_EQ(stats->totalPagesSent, numBatches);
+  EXPECT_EQ(stats->totalRowsSent, 210);
+  EXPECT_EQ(stats->bufferedPages, numBatches);
+
+  EXPECT_EQ(fetchNumRows(taskId, 0), 10);
+  EXPECT_EQ(fetchNumRows(taskId, 1), 20);
+  EXPECT_EQ(fetchNumRows(taskId, 2), 30);
+  EXPECT_EQ(fetchNumRows(taskId, 0), 40);
+  EXPECT_EQ(fetchNumRows(taskId, 1), 50);
+  EXPECT_EQ(fetchNumRows(taskId, 2), 60);
+
+  stats = queueManager_->stats(taskId);
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->bufferedBytes, 0);
+  EXPECT_EQ(stats->bufferedPages, 0);
+
+  noMoreData(taskId);
+
+  // A seventh page on any queue would surface here instead of the end marker.
+  for (int dest = 0; dest < numDestinations; ++dest) {
+    fetchEndMarker(taskId, dest);
+  }
+
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  queueManager_->removeTask(taskId);
+  EXPECT_TRUE(task->isFinished());
+}
+
+// A destination added while the task runs is not backfilled (unlike
+// broadcast); it joins the round-robin from the next batch on.
+TEST_F(UcxOutputQueueManagerTest, arbitraryLateDestination) {
+  const std::string taskId = "arbitrary1";
+
+  // numPartitions == 1, as Presto plans it.
+  auto task = initializeTask(
+      taskId,
+      1 /* numDestinations */,
+      1 /* numDrivers */,
+      true /* cleanup */,
+      core::PartitionedOutputNode::Kind::kArbitrary);
+
+  enqueue(taskId, 0, 10);
+  enqueue(taskId, 0, 20);
+
+  queueManager_->updateOutputBuffers(taskId, 2, false);
+
+  // Nothing queued for the new destination: the callback is installed, not
+  // fired.
+  bool receivedData1;
+  registerForData(taskId, 1, receivedData1);
+
+  // The cursor stands at destination 0 after two single-queue batches, so the
+  // third batch stays on 0 and the fourth is the first one routed to 1.
+  enqueue(taskId, 0, 30);
+  EXPECT_FALSE(receivedData1);
+  enqueue(taskId, 0, 40);
+  EXPECT_TRUE(receivedData1);
+
+  EXPECT_EQ(fetchNumRows(taskId, 0), 10);
+  EXPECT_EQ(fetchNumRows(taskId, 0), 20);
+  EXPECT_EQ(fetchNumRows(taskId, 0), 30);
+
+  queueManager_->updateOutputBuffers(taskId, 2, true);
+  noMoreData(taskId);
+
+  fetchEndMarker(taskId, 0);
+  fetchEndMarker(taskId, 1);
+
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  queueManager_->removeTask(taskId);
+  EXPECT_TRUE(task->isFinished());
+}
+
+// A deleted destination is skipped by the round-robin; the remaining ones
+// share the batches and nothing is dropped.
+TEST_F(UcxOutputQueueManagerTest, arbitrarySkipsDeletedDestination) {
+  const std::string taskId = "arbitrary2";
+  const int numDestinations = 3;
+
+  auto task = initializeTask(
+      taskId,
+      numDestinations,
+      1 /* numDrivers */,
+      true /* cleanup */,
+      core::PartitionedOutputNode::Kind::kArbitrary);
+  queueManager_->updateOutputBuffers(taskId, numDestinations, true);
+
+  deleteResults(taskId, 1);
+
+  for (const auto rows : {10, 20, 30, 40}) {
+    enqueue(taskId, 0, rows);
+  }
+
+  auto stats = queueManager_->stats(taskId);
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->totalPagesSent, 4);
+  EXPECT_EQ(stats->totalRowsSent, 100);
+
+  EXPECT_EQ(fetchNumRows(taskId, 0), 10);
+  EXPECT_EQ(fetchNumRows(taskId, 2), 20);
+  EXPECT_EQ(fetchNumRows(taskId, 0), 30);
+  EXPECT_EQ(fetchNumRows(taskId, 2), 40);
+
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 0);
+  fetchEndMarker(taskId, 2);
+
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  queueManager_->removeTask(taskId);
+  EXPECT_TRUE(task->isFinished());
+}
+
+// Once every destination has been deleted a batch is dropped, exactly as the
+// partitioned path drops a batch for a deleted queue, and the statistics do
+// not count it.
+TEST_F(UcxOutputQueueManagerTest, arbitraryDropsWhenAllDestinationsDeleted) {
+  const std::string taskId = "arbitrary3";
+  const int numDestinations = 2;
+
+  // Deleting the last destination makes the queue report all output consumed,
+  // which finishes a task that counts no drivers; enqueue() then rejects the
+  // batch for the terminated task before the queue ever sees it. A serial task
+  // has its single driver from creation on and stays running until drained,
+  // so the batch reaches the queue.
+  auto task = initializeTask(
+      taskId,
+      numDestinations,
+      1 /* numDrivers */,
+      true /* cleanup */,
+      core::PartitionedOutputNode::Kind::kArbitrary,
+      FOUR_GBYTES,
+      Task::ExecutionMode::kSerial);
+  queueManager_->updateOutputBuffers(taskId, numDestinations, true);
+
+  deleteResults(taskId, 0);
+  deleteResults(taskId, 1);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  ASSERT_TRUE(task->isRunning());
+
+  enqueue(taskId, 0, 10);
+
+  auto stats = queueManager_->stats(taskId);
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->totalPagesSent, 0);
+  EXPECT_EQ(stats->totalRowsSent, 0);
+  EXPECT_EQ(stats->bufferedBytes, 0);
+  EXPECT_EQ(stats->bufferedPages, 0);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+
+  noMoreData(taskId);
+
+  // Drain the serial task so it finishes cleanly.
+  while (task->next() != nullptr) {
+  }
+  EXPECT_TRUE(task->isFinished());
+  queueManager_->removeTask(taskId);
+}
+
+// A destination added after the producers finished receives only the end
+// marker: no backfill for arbitrary output.
+TEST_F(UcxOutputQueueManagerTest, arbitraryEndMarkerToLateDestination) {
+  const std::string taskId = "arbitrary4";
+
+  auto task = initializeTask(
+      taskId,
+      1 /* numDestinations */,
+      1 /* numDrivers */,
+      true /* cleanup */,
+      core::PartitionedOutputNode::Kind::kArbitrary);
+
+  enqueue(taskId, 0, 10);
+  noMoreData(taskId);
+
+  queueManager_->updateOutputBuffers(taskId, 2, true);
+
+  // Destination 0: data + end marker.
+  EXPECT_EQ(fetchNumRows(taskId, 0), 10);
+  fetchEndMarker(taskId, 0);
+
+  // Destination 1 (late): end marker only.
+  fetchEndMarker(taskId, 1);
+
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  queueManager_->removeTask(taskId);
+  EXPECT_TRUE(task->isFinished());
 }

@@ -65,6 +65,9 @@ class ASTExpression : public CudfExpression {
 
   void close() override;
 
+  /// Patch 39: over the functions precomputed under this tree.
+  void checkDeviceErrors(bool wait) override;
+
   /// Check if this specific operation (not its children) can be evaluated by
   /// ASTExpression.
   static bool canEvaluate(const core::TypedExprPtr& expr);

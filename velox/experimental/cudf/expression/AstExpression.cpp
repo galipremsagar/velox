@@ -89,6 +89,14 @@ void ASTExpression::close() {
   precomputeInstructions_.clear();
 }
 
+void ASTExpression::checkDeviceErrors(bool wait) {
+  for (const auto& instruction : precomputeInstructions_) {
+    if (instruction.cudf_expression) {
+      instruction.cudf_expression->checkDeviceErrors(wait);
+    }
+  }
+}
+
 ColumnOrView ASTExpression::eval(
     std::vector<cudf::column_view> inputColumnViews,
     cuda::stream_ref stream,
@@ -126,8 +134,19 @@ ColumnOrView ASTExpression::eval(
         LOG(INFO) << cudf::ast::expression_to_string(cudfTree_.back());
         LOG(INFO) << cudf::table_schema_to_string(astInputTableView);
       }
-      return cudf::compute_column(
-          astInputTableView, cudfTree_.back(), stream, mr);
+      try {
+        return cudf::compute_column(
+            astInputTableView, cudfTree_.back(), stream, mr);
+      } catch (const std::exception& e) {
+        // Patch 89: name the expression and the AST that failed (telemetry
+        // G02644: "non-matching operand types" named only the operator).
+        VELOX_FAIL(
+            "cuDF AST evaluation failed for {} (AST {} over {}): {}",
+            expr_->toString(),
+            cudf::ast::expression_to_string(cudfTree_.back()),
+            cudf::table_schema_to_string(astInputTableView),
+            e.what());
+      }
     }
   }();
   if (finalize) {

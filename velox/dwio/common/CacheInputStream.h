@@ -16,10 +16,13 @@
 
 #pragma once
 
+#include <folly/container/F14Set.h>
+
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/caching/ScanTracker.h"
 #include "velox/common/caching/SsdCache.h"
 #include "velox/common/io/IoStatistics.h"
+#include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/InputStream.h"
 #include "velox/dwio/common/SeekableInputStream.h"
 
@@ -49,6 +52,17 @@ class CacheInputStream : public SeekableInputStream {
   CacheInputStream(CacheInputStream&&) = delete;
 
   bool Next(const void** data, int* size) override;
+
+  /// Returns a retained cache view corresponding exactly to the buffer from the
+  /// most recent successful Next() call. The returned view holds an independent
+  /// shared cache pin and remains valid across subsequent stream operations and
+  /// after this stream is destroyed.
+  ///
+  /// Throws if Next() has not returned a buffer since construction or since the
+  /// most recent positioning operation or unsuccessful Next() call. May be
+  /// called more than once for the same Next() result.
+  CachedRegion retainedRegionForLastNext() const;
+
   void BackUp(int count) override;
   bool SkipInt64(int64_t count) override;
   int64_t ByteCount() const override;
@@ -88,6 +102,7 @@ class CacheInputStream : public SeekableInputStream {
   /// The pin is copied so the stream can outlive the CachedBufferedInput. When
   /// set, the stream skips coalesced loading, prefetching, and eviction.
   void setPreloadedPin(cache::CachePin pin) {
+    lastReturnedRegion_.reset();
     pin_ = std::move(pin);
     preloaded_ = true;
   }
@@ -114,6 +129,14 @@ class CacheInputStream : public SeekableInputStream {
   }
 
  private:
+  friend class CachedBufferedInput;
+
+  // Records an exact cache entry start that must be made immediately
+  // evictable when this is a non-cacheable stream. CachedBufferedInput calls
+  // this for planned/coalesced entries and loadSync calls it for entries found
+  // or created on demand.
+  void recordCacheEntryForEviction(uint64_t offset);
+
   // Ensures that the current position is covered by 'pin_'.
   void loadPosition();
 
@@ -163,6 +186,10 @@ class CacheInputStream : public SeekableInputStream {
   // Handle of cache entry.
   cache::CachePin pin_;
 
+  // Slice within 'pin_' returned by the most recent successful Next(). Reset by
+  // any operation that changes the stream position or cache pin.
+  std::optional<velox::common::Region> lastReturnedRegion_;
+
   // Offset of current run from start of 'entry_->nonContiguousData()'
   uint64_t offsetOfRun_;
 
@@ -193,6 +220,11 @@ class CacheInputStream : public SeekableInputStream {
   // True if prefetch the next 'loadQuantum_' has been started. Cleared when
   // moving to the next load quantum.
   bool prefetchStarted_{false};
+
+  // Exact entry starts associated with this stream. Reconstructing these from
+  // load-quantum boundaries is insufficient when a cached prefix and its
+  // missing suffix are represented by adjacent entries.
+  folly::F14FastSet<uint64_t> cacheEntryOffsetsForEviction_;
 };
 
 } // namespace facebook::velox::dwio::common

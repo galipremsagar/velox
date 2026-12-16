@@ -115,7 +115,8 @@ CudfEqualityDeleteFileReader::CudfEqualityDeleteFileReader(
         deleteFile,
         std::move(deleteFileInput),
         equalityColumnTypes,
-        deleteReaderOpts.fileColumnNamesReadAsLowerCase());
+        deleteReaderOpts.fileColumnNamesReadAsLowerCase(),
+        ioStats);
     return;
   }
 
@@ -167,18 +168,22 @@ void CudfEqualityDeleteFileReader::directReadEqualityDeleteFile(
     const velox_iceberg::IcebergDeleteFile& deleteFile,
     std::shared_ptr<dwio::common::BufferedInput> bufferedInput,
     const std::vector<TypePtr>& equalityColumnTypes,
-    bool caseInsensitiveColumnNames) {
+    bool caseInsensitiveColumnNames,
+    const std::shared_ptr<::facebook::velox::IoStats>& ioStats) {
   using cudf_velox::connector::hive::BufferedInputDataSource;
+  using cudf_velox::connector::hive::normalizeKvikioUri;
 
   // Create a cuDF data source
   std::shared_ptr<cudf::io::datasource> dataSource;
   auto sourceInfo = [&]() {
     if (bufferedInput) {
-      dataSource =
-          std::make_shared<BufferedInputDataSource>(std::move(bufferedInput));
+      dataSource = std::make_shared<BufferedInputDataSource>(
+          std::move(bufferedInput), ioStats);
       return cudf::io::source_info{dataSource.get()};
     }
-    return cudf::io::source_info{deleteFile.filePath};
+    // A KvikIO open accepts s3:// but not the s3a:// or s3n:// forms the
+    // delete file path may carry.
+    return cudf::io::source_info{normalizeKvikioUri(deleteFile.filePath)};
   }();
 
   // Read the equality delete file
@@ -189,7 +194,7 @@ void CudfEqualityDeleteFileReader::directReadEqualityDeleteFile(
           .build();
   auto stream = cudfGlobalStreamPool().get_stream();
   auto mr = get_output_mr();
-  deleteKeyTable_ = castDecimalColumnsToVeloxTypes(
+  deleteKeyTable_ = castColumnsToVeloxTypes(
       cudf::io::read_parquet(options, stream, mr).tbl,
       equalityColumnTypes,
       /*numPrependedColumns=*/0,

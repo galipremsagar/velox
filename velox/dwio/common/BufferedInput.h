@@ -36,6 +36,12 @@ class CachedRegion {
   /// The pin must be non-empty and in shared (non-exclusive) mode.
   explicit CachedRegion(cache::CachePin pin);
 
+  /// Creates a retained view over [offset, offset + length) within the cache
+  /// entry held by 'pin'. The slice may span multiple non-contiguous allocation
+  /// runs. The pin must be non-empty and in shared (non-exclusive) mode, length
+  /// must be positive, and the slice must be contained in the cache entry.
+  CachedRegion(cache::CachePin pin, uint64_t offset, uint64_t length);
+
   uint64_t size() const {
     return size_;
   }
@@ -47,16 +53,65 @@ class CachedRegion {
     return ranges_;
   }
 
+  /// Shared ownership of the complete backing cache allocation, including
+  /// when this object is a slice. Consumers retaining DMA registrations must
+  /// retain this ownership, not only the addresses returned by ranges().
+  const cache::CachePin& cachePin() const {
+    return pin_;
+  }
+
   /// Returns an IOBuf chain wrapping the cached data ranges without copying.
   /// The returned IOBuf references memory owned by this CachedRegion, so
   /// the caller must not outlive this object.
   folly::IOBuf toIOBuf() const;
 
  private:
+  void initialize(uint64_t offset, uint64_t length);
+
   cache::CachePin pin_;
   // Cached data size in bytes.
   uint64_t size_{0};
   std::vector<folly::Range<const char*>> ranges_;
+};
+
+/// A zero-copy view of a loaded, non-cache input region. Retains the
+/// backing allocation and its memory pool across subsequent loads, reset(),
+/// and destruction of the input. This does not pin or register memory for DMA.
+class RetainedBufferedRegion {
+ public:
+  RetainedBufferedRegion(const RetainedBufferedRegion&) = default;
+  RetainedBufferedRegion(RetainedBufferedRegion&&) noexcept = default;
+  RetainedBufferedRegion& operator=(const RetainedBufferedRegion&) = delete;
+  RetainedBufferedRegion& operator=(RetainedBufferedRegion&&) = delete;
+
+  const char* data() const {
+    return data_;
+  }
+
+  uint64_t size() const {
+    return size_;
+  }
+
+ private:
+  friend class BufferedInput;
+  friend class DirectBufferedInput;
+  friend class DirectInputStream;
+
+  RetainedBufferedRegion(
+      std::shared_ptr<memory::MemoryPool> pool,
+      std::shared_ptr<void> allocation,
+      const char* data,
+      uint64_t size)
+      : pool_(std::move(pool)),
+        allocation_(std::move(allocation)),
+        data_(data),
+        size_(size) {}
+
+  // Destroy the allocation before releasing its memory pool.
+  std::shared_ptr<memory::MemoryPool> pool_;
+  std::shared_ptr<void> allocation_;
+  const char* data_;
+  uint64_t size_;
 };
 
 class BufferedInput {
@@ -95,7 +150,7 @@ class BufferedInput {
         pool_{&pool},
         maxMergeDistance_{maxMergeDistance},
         wsVRLoad_{wsVRLoad},
-        allocPool_{std::make_unique<memory::AllocationPool>(&pool)} {}
+        allocPool_{std::make_shared<memory::AllocationPool>(&pool)} {}
 
   BufferedInput(BufferedInput&&) = default;
   virtual ~BufferedInput() = default;
@@ -233,6 +288,15 @@ class BufferedInput {
     VELOX_UNSUPPORTED("findCachedRegion requires a backing cache");
   }
 
+  /// Retains an already-loaded region from this object's base BufferedInput
+  /// storage, without performing I/O or copying. Returns nullopt for an empty
+  /// region or one not wholly covered by a loaded buffer. Subclasses using
+  /// other storage representations are not assumed to support retention.
+  /// Like enqueue/load/read, this method requires external synchronization.
+  std::optional<RetainedBufferedRegion> retainedBufferedRegion(
+      uint64_t offset,
+      uint64_t length) const;
+
   virtual uint64_t nextFetchSize() const;
 
   /// Resets the buffered input for reuse. This is used by index lookup which
@@ -340,6 +404,7 @@ class BufferedInput {
   }
 
   bool useVRead() const;
+  void clearAllocations();
   void sortRegions();
   void mergeRegions();
 
@@ -351,7 +416,10 @@ class BufferedInput {
   bool preloaded_{false};
   uint64_t maxMergeDistance_;
   std::optional<bool> wsVRLoad_;
-  std::unique_ptr<memory::AllocationPool> allocPool_;
+  // A retained region shares the current load's allocation pool. Subsequent
+  // loads replace a shared pool, but keep the normal clear/reuse path when no
+  // consumer has retained data.
+  std::shared_ptr<memory::AllocationPool> allocPool_;
 
   // Regions enqueued for reading
   std::vector<velox::common::Region> regions_;

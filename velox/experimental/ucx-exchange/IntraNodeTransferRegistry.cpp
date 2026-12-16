@@ -33,7 +33,8 @@ std::future<void> IntraNodeTransferRegistry::publish(
     const IntraNodeTransferKey& key,
     std::shared_ptr<cudf::packed_columns> data,
     vector_size_t numRows,
-    bool atEnd) {
+    bool atEnd,
+    std::optional<std::string> failure) {
   std::shared_ptr<IntraNodeTransferEntry> entry;
   std::future<void> future;
   bool entryExisted;
@@ -77,6 +78,7 @@ std::future<void> IntraNodeTransferRegistry::publish(
     entry->data = std::move(data);
     entry->numRows = numRows;
     entry->atEnd = atEnd;
+    entry->failure = std::move(failure);
     entry->ready = true;
     // Get the future while holding the lock to avoid race with consumer
     future = entry->retrievedPromise.get_future();
@@ -97,12 +99,18 @@ std::optional<IntraNodeTransferResult> IntraNodeTransferRegistry::poll(
   {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // Check if this task has been cancelled (producer removed).
-    if (cancelledTasks_.count(key.taskId)) {
+    // Check if this task has been cancelled (producer removed). A task that
+    // ended without finishing fails its consumer instead of ending its stream.
+    auto cancelled = cancelledTasks_.find(key.taskId);
+    if (cancelled != cancelledTasks_.end()) {
       VLOG(2) << "[INTRA-REG] poll cancelled: task=" << key.taskId
-              << " dest=" << key.destination << " seq=" << key.sequenceNumber;
+              << " dest=" << key.destination << " seq=" << key.sequenceNumber
+              << " producerFailed=" << cancelled->second.has_value();
       return IntraNodeTransferResult{
-          .data = nullptr, .numRows = 0, .atEnd = true};
+          .data = nullptr,
+          .numRows = 0,
+          .atEnd = !cancelled->second.has_value(),
+          .failure = cancelled->second};
     }
 
     auto it = registry_.find(key);
@@ -133,9 +141,18 @@ std::optional<IntraNodeTransferResult> IntraNodeTransferRegistry::poll(
     result.data = std::move(entry->data);
     result.numRows = entry->numRows;
     result.atEnd = entry->atEnd;
+    result.failure = entry->failure;
 
-    // Fulfill the promise to notify the server while still holding entry lock
-    entry->retrievedPromise.set_value();
+    // Fulfill the promise to notify the server while still holding entry lock.
+    // Patch 66: cancelTask() may have fulfilled it already, when the producer
+    // was removed between the registry lookup above and this retrieval; the
+    // entry then carries the end or the failure cancelTask() recorded, and a
+    // second set_value() must not throw out of the consumer's process().
+    try {
+      entry->retrievedPromise.set_value();
+    } catch (const std::future_error&) {
+      // Already fulfilled by cancelTask(): nothing to notify.
+    }
   }
 
   // Remove entry from registry (after releasing entry lock but before
@@ -152,12 +169,14 @@ std::optional<IntraNodeTransferResult> IntraNodeTransferRegistry::poll(
   return result;
 }
 
-void IntraNodeTransferRegistry::cancelTask(std::string_view taskId) {
+void IntraNodeTransferRegistry::cancelTask(
+    std::string_view taskId,
+    std::optional<std::string> failure) {
   std::vector<std::shared_ptr<IntraNodeTransferEntry>> entriesToFulfill;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    cancelledTasks_.insert(std::string{taskId});
+    cancelledTasks_[std::string{taskId}] = failure;
 
     // Clean up any existing registry entries for this task so servers
     // waiting on the retrieved-promise don't hang.
@@ -176,7 +195,8 @@ void IntraNodeTransferRegistry::cancelTask(std::string_view taskId) {
     std::lock_guard<std::mutex> entryLock(entry->entryMutex);
     if (!entry->ready) {
       entry->ready = true;
-      entry->atEnd = true;
+      entry->atEnd = !failure.has_value();
+      entry->failure = failure;
     }
     try {
       entry->retrievedPromise.set_value();
@@ -186,6 +206,7 @@ void IntraNodeTransferRegistry::cancelTask(std::string_view taskId) {
   }
 
   VLOG(2) << "[INTRA-REG] cancelTask: task=" << taskId
+          << " producerFailed=" << failure.has_value()
           << " entriesCleaned=" << entriesToFulfill.size();
 }
 

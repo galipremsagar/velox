@@ -95,6 +95,22 @@ class HashPartitionFunctionSpec : public core::PartitionFunctionSpec {
       const folly::dynamic& obj,
       void* context);
 
+  /// The row type the key channels index into.
+  const RowTypePtr& inputType() const {
+    return inputType_;
+  }
+
+  /// Partition key channels in key order; kConstantChannel marks a constant
+  /// key whose value is the next entry of constValues().
+  const std::vector<column_index_t>& keyChannels() const {
+    return keyChannels_;
+  }
+
+  /// Values of the constant keys, in the order they appear in keyChannels().
+  const std::vector<VectorPtr>& constValues() const {
+    return constValues_;
+  }
+
  private:
   const RowTypePtr inputType_;
   const std::vector<column_index_t> keyChannels_;

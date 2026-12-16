@@ -367,6 +367,132 @@ TEST_F(CudfGroupIdTest, globalGroupingSet) {
       plan, "SELECT k1, sum(a) FROM tmp GROUP BY GROUPING SETS ((k1), ())");
 }
 
+// The empty grouping set of GROUPING SETS / ROLLUP yields a default row on
+// empty input (count 0, other aggregates NULL), as Presto and the Velox CPU
+// operator produce it; CudfGroupby and CudfDistinct emit it themselves.
+TEST_F(CudfGroupIdTest, globalGroupingSetEmptyInput) {
+  auto input = makeRowVector(
+      {"k1", "a"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3}),
+          makeFlatVector<int64_t>({10, 20, 30}),
+      });
+  createDuckDbTable({input});
+
+  // Aggregates present: one default row (NULL, count 0, sum NULL).
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .filter("k1 > 100")
+                  .groupId({"k1"}, {{"k1"}, {}}, {"a"})
+                  .singleAggregation(
+                      {"k1", "group_id"}, {"count(a) as cnt", "sum(a) as sum_a"})
+                  .project({"k1", "cnt", "sum_a"})
+                  .planNode();
+  assertQuery(
+      plan,
+      "SELECT k1, count(a), sum(a) FROM tmp WHERE k1 > 100 "
+      "GROUP BY GROUPING SETS ((k1), ())");
+
+  // Partial + final split, as the distributed plan has it: every partial
+  // emits its default row and the final merges them into one.
+  plan = PlanBuilder()
+             .values({input})
+             .filter("k1 > 100")
+             .groupId({"k1"}, {{"k1"}, {}}, {"a"})
+             .partialAggregation(
+                 {"k1", "group_id"}, {"count(a) as cnt", "sum(a) as sum_a"})
+             .finalAggregation()
+             .project({"k1", "cnt", "sum_a"})
+             .planNode();
+  assertQuery(
+      plan,
+      "SELECT k1, count(a), sum(a) FROM tmp WHERE k1 > 100 "
+      "GROUP BY GROUPING SETS ((k1), ())");
+
+  // No aggregates (the pruned SELECT count(*) FROM (...) form): one row.
+  plan = PlanBuilder()
+             .values({input})
+             .filter("k1 > 100")
+             .groupId({"k1"}, {{"k1"}, {}}, {"a"})
+             .singleAggregation({"k1", "group_id"}, {})
+             .project({"k1"})
+             .planNode();
+  assertQuery(
+      plan, "SELECT k1 FROM tmp WHERE k1 > 100 GROUP BY GROUPING SETS ((k1), ())");
+
+  // Two empty sets (two GROUPING SETS blocks in the SQL): two default rows.
+  plan = PlanBuilder()
+             .values({input})
+             .filter("k1 > 100")
+             .groupId({"k1"}, {{}, {"k1"}, {}}, {"a"})
+             .singleAggregation({"k1", "group_id"}, {"count(a) as cnt"})
+             .project({"k1", "cnt"})
+             .planNode();
+  assertQuery(
+      plan,
+      "SELECT k1, count(a) FROM tmp WHERE k1 > 100 "
+      "GROUP BY GROUPING SETS ((), (k1), ())");
+
+  // Non-empty input as a control: no spurious default row.
+  plan = PlanBuilder()
+             .values({input})
+             .groupId({"k1"}, {{"k1"}, {}}, {"a"})
+             .singleAggregation({"k1", "group_id"}, {"count(a) as cnt"})
+             .project({"k1", "cnt"})
+             .planNode();
+  assertQuery(plan, "SELECT k1, count(a) FROM tmp GROUP BY ROLLUP (k1)");
+}
+
+// Several drivers: only the last driver to finish decides, from all peers'
+// input counts, whether the default row is due, so an empty pipeline yields
+// exactly one row and a pipeline where some drivers saw rows yields none
+// (same shape as AggregationTest.globalGroupingSetDefaultRowMultiDriver*).
+TEST_F(CudfGroupIdTest, globalGroupingSetEmptyInputMultiDriver) {
+  auto input = makeRowVector(
+      {"k1", "a"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4}),
+          makeFlatVector<int64_t>({10, 20, 30, 40}),
+      });
+  createDuckDbTable({input});
+
+  auto run = [&](const std::string& filter, const std::string& sql) {
+    SCOPED_TRACE(filter);
+    // Single step behind a local hash partition: 4 aggregation drivers.
+    auto plan = PlanBuilder()
+                    .values({input})
+                    .filter(filter)
+                    .groupId({"k1"}, {{"k1"}, {}}, {"a"})
+                    .localPartition({"k1", "group_id"})
+                    .singleAggregation({"k1", "group_id"}, {"count(a) as cnt"})
+                    .project({"k1", "cnt"})
+                    .planNode();
+    AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .maxDrivers(4)
+        .assertResults(sql);
+    // Partial (4 drivers) + gather + final.
+    plan = PlanBuilder()
+               .values({input})
+               .filter(filter)
+               .groupId({"k1"}, {{"k1"}, {}}, {"a"})
+               .localPartition({"k1", "group_id"})
+               .partialAggregation({"k1", "group_id"}, {"count(a) as cnt"})
+               .localPartition({})
+               .finalAggregation()
+               .project({"k1", "cnt"})
+               .planNode();
+    AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .maxDrivers(4)
+        .assertResults(sql);
+  };
+  run("k1 > 100",
+      "SELECT k1, count(a) FROM tmp WHERE k1 > 100 "
+      "GROUP BY GROUPING SETS ((k1), ())");
+  run("k1 > 2",
+      "SELECT k1, count(a) FROM tmp WHERE k1 > 2 "
+      "GROUP BY GROUPING SETS ((k1), ())");
+}
+
 // Test: Column reuse across multiple grouping sets (exercises copy vs move
 // logic) When a column appears in multiple grouping sets, it must be copied for
 // earlier sets and can only be moved on the last use.

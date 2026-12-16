@@ -17,6 +17,9 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
+#include "velox/vector/SelectivityVector.h"
+#include "velox/common/base/BitUtil.h"
 
 #include "velox/common/memory/Memory.h"
 #include "velox/type/Type.h"
@@ -121,6 +124,12 @@ std::optional<cudf::data_type> tryVeloxToCudfDataType(const TypePtr& type) {
 }
 
 cudf::data_type veloxToCudfDataType(const TypePtr& type) {
+  if (isTimestampWithTimeZoneType(type)) {
+    // Patch 65: held as the packed INT64 of TimestampWithTimeZoneType. Not
+    // in tryVeloxToCudfDataType(): isTypeSupportedByCudf() keeps saying no,
+    // so that the operators comparing on one keep their gates.
+    return cudf::data_type{cudf::type_id::INT64};
+  }
   auto result = tryVeloxToCudfDataType(type);
   if (!result) {
     CUDF_FAIL(
@@ -134,7 +143,176 @@ bool isTypeSupportedByCudf(const TypePtr& type) {
   return tryVeloxToCudfDataType(type).has_value();
 }
 
+bool isTypeHeldByCudf(const TypePtr& type) {
+  return isTypeSupportedByCudf(type) || isTimestampWithTimeZoneType(type);
+}
+
+bool isRowTypeHeldByCudf(const RowTypePtr& rowType) {
+  return std::all_of(
+      rowType->children().begin(),
+      rowType->children().end(),
+      [](const TypePtr& type) { return isTypeHeldByCudf(type); });
+}
+
 namespace with_arrow {
+
+namespace {
+
+// The Arrow bridge (exportFlattenedVector in velox/vector/arrow/Bridge.cpp)
+// flattens a DICTIONARY/CONSTANT wrapper only when its base is a flat scalar
+// vector or absent. A wrapper around an ARRAY/ROW/MAP vector, a complex-typed
+// constant and a dictionary over a constant are refused ("An unsupported
+// nested encoding was found" / "not a scalar type"). CPU operators that feed
+// the GPU produce exactly those shapes: a DISTINCT aggregation, Unnest, a
+// filtering FilterProject, HashProbe and LocalPartition dictionary-wrap their
+// outputs, and presto_cpp builds every ROW/ARRAY/MAP literal as a constant
+// over a one-row base.
+bool bridgeCannotFlatten(const BaseVector& vector) {
+  switch (vector.encoding()) {
+    case VectorEncoding::Simple::DICTIONARY:
+    case VectorEncoding::Simple::CONSTANT:
+    case VectorEncoding::Simple::SEQUENCE:
+      if (vector.type()->isPrimitiveType()) {
+        // Dictionary over a constant (and other non-flat bases).
+        return vector.valueVector() != nullptr &&
+            !vector.wrappedVector()->isFlatEncoding();
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Returns 'vector' or a materialised copy that the bridge can export:
+// refused wrappers are flattened, ROW children, ARRAY elements and MAP keys
+// and values are visited because the bridge recurses into them, and the
+// children of a ROW are nulled where the ROW itself is null. The last point
+// matters because Velox aggregates leave the children of a null intermediate
+// ROW (max_by, avg, ...) unwritten: the bridge exports every child row and a
+// TIMESTAMP or VARCHAR child then reads recycled memory ("Could not convert
+// Timestamp(...) to nanoseconds").
+VectorPtr materializeForArrow(VectorPtr vector) {
+  if (vector == nullptr) {
+    return vector;
+  }
+  vector = BaseVector::loadedVectorShared(vector);
+  if (bridgeCannotFlatten(*vector)) {
+    BaseVector::flattenVector(vector);
+    // The flat copy may still carry nested encodings in its children.
+    if (vector->encoding() == VectorEncoding::Simple::FLAT) {
+      return vector;
+    }
+  }
+  switch (vector->encoding()) {
+    case VectorEncoding::Simple::ROW: {
+      auto* row = vector->asUnchecked<RowVector>();
+      const auto size = row->size();
+      std::vector<VectorPtr> children = row->children();
+      bool changed = false;
+      const uint64_t* parentNulls = row->rawNulls();
+      const bool parentHasNulls = parentNulls != nullptr &&
+          !bits::isAllSet(parentNulls, 0, size, true);
+      SelectivityVector live;
+      if (parentHasNulls) {
+        live.resize(size);
+        for (vector_size_t i = 0; i < size; ++i) {
+          if (bits::isBitNull(parentNulls, i)) {
+            live.setValid(i, false);
+          }
+        }
+        live.updateBounds();
+      }
+      for (auto& child : children) {
+        auto materialized = materializeForArrow(child);
+        if (parentHasNulls) {
+          bool needsNulls = false;
+          for (vector_size_t i = 0; i < size && !needsNulls; ++i) {
+            needsNulls = bits::isBitNull(parentNulls, i) &&
+                !materialized->isNullAt(i);
+          }
+          if (needsNulls) {
+            // Copy only the rows under a non-null parent; the others stay
+            // default-initialised and are marked null.
+            auto masked = BaseVector::create(
+                materialized->type(), size, materialized->pool());
+            masked->copy(materialized.get(), live, nullptr);
+            for (vector_size_t i = 0; i < size; ++i) {
+              if (bits::isBitNull(parentNulls, i)) {
+                masked->setNull(i, true);
+              }
+            }
+            materialized = std::move(masked);
+          }
+        }
+        changed = changed || materialized.get() != child.get();
+        child = std::move(materialized);
+      }
+      if (!changed) {
+        return vector;
+      }
+      return std::make_shared<RowVector>(
+          row->pool(), row->type(), row->nulls(), size, std::move(children));
+    }
+    case VectorEncoding::Simple::ARRAY: {
+      auto* array = vector->asUnchecked<ArrayVector>();
+      auto elements = materializeForArrow(array->elements());
+      if (elements.get() == array->elements().get()) {
+        return vector;
+      }
+      return std::make_shared<ArrayVector>(
+          array->pool(),
+          array->type(),
+          array->nulls(),
+          array->size(),
+          array->offsets(),
+          array->sizes(),
+          std::move(elements));
+    }
+    case VectorEncoding::Simple::MAP: {
+      auto* map = vector->asUnchecked<MapVector>();
+      auto keys = materializeForArrow(map->mapKeys());
+      auto values = materializeForArrow(map->mapValues());
+      if (keys.get() == map->mapKeys().get() &&
+          values.get() == map->mapValues().get()) {
+        return vector;
+      }
+      return std::make_shared<MapVector>(
+          map->pool(),
+          map->type(),
+          map->nulls(),
+          map->size(),
+          map->offsets(),
+          map->sizes(),
+          std::move(keys),
+          std::move(values));
+    }
+    default:
+      return vector;
+  }
+}
+
+// The batch with every column the bridge could not export replaced by a
+// materialised copy; the input itself is left untouched.
+RowVectorPtr materializeForArrow(const RowVectorPtr& input) {
+  std::vector<VectorPtr> children = input->children();
+  bool changed = false;
+  for (auto& child : children) {
+    auto materialized = materializeForArrow(child);
+    changed = changed || materialized.get() != child.get();
+    child = std::move(materialized);
+  }
+  if (!changed) {
+    return input;
+  }
+  return std::make_shared<RowVector>(
+      input->pool(),
+      input->type(),
+      input->nulls(),
+      input->size(),
+      std::move(children));
+}
+
+} // namespace
 
 std::unique_ptr<cudf::table> toCudfTable(
     const facebook::velox::RowVectorPtr& veloxTable,
@@ -142,8 +320,24 @@ std::unique_ptr<cudf::table> toCudfTable(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr,
     std::optional<std::string> timestampTimeZone) {
+  return toCudfTable(
+      veloxTable,
+      pool,
+      stream,
+      mr,
+      std::move(timestampTimeZone),
+      CudfConfig::getInstance().timestampUnit);
+}
+
+std::unique_ptr<cudf::table> toCudfTable(
+    const facebook::velox::RowVectorPtr& veloxTable,
+    facebook::velox::memory::MemoryPool* pool,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    std::optional<std::string> timestampTimeZone,
+    cudf::type_id timestampType) {
   TimestampUnit unit;
-  switch (CudfConfig::getInstance().timestampUnit) {
+  switch (timestampType) {
     case cudf::type_id::TIMESTAMP_NANOSECONDS:
       unit = TimestampUnit::kNano;
       break;
@@ -170,33 +364,52 @@ std::unique_ptr<cudf::table> toCudfTable(
       .exportVarbinaryAsString = true,
       .useDecimalTypeWidth = true};
   ArrowArray arrowArray;
+  arrowArray.release = nullptr;
+  ArrowSchema arrowSchema;
+  arrowSchema.release = nullptr;
+  // Release the exported Arrow structures on every exit path. The ArrowArray
+  // release callback is what keeps the Velox vector's buffers (and the
+  // buffers exportToArrow allocates from 'pool') alive; if cudf::from_arrow
+  // throws (unsupported type, nested encoding) and the release is skipped,
+  // those buffers stay reserved in the operator's memory pool for the life
+  // of the task and the task's memory pool later fails its reservation check
+  // ("pool->reservedBytes() == 0") when it is destroyed.
+  //
+  // Synchronize before releasing: cudf::from_arrow uses cudaMemcpyBatchAsync
+  // (CUDA 13.0+) with cudaMemcpySrcAccessOrderStream, which defers reading
+  // the host source buffers until the stream reaches each copy, so the Arrow
+  // arrays must stay alive until the stream has executed those copies.
+  struct ArrowRelease {
+    ArrowArray& array;
+    ArrowSchema& schema;
+    cuda::stream_ref stream;
+    ~ArrowRelease() {
+      try {
+        stream.sync();
+      } catch (...) {
+      }
+      if (array.release) {
+        array.release(&array);
+      }
+      if (schema.release) {
+        schema.release(&schema);
+      }
+    }
+  } releaseArrow{arrowArray, arrowSchema, stream};
+
+  // Encodings the bridge refuses (and the children of null ROWs) are
+  // materialised first; 'exportable' is 'veloxTable' when nothing needed it.
+  const auto exportable = materializeForArrow(veloxTable);
   exportToArrow(
-      std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
+      std::dynamic_pointer_cast<facebook::velox::BaseVector>(exportable),
       arrowArray,
       pool,
       arrowOptions);
-  ArrowSchema arrowSchema;
   exportToArrow(
-      std::dynamic_pointer_cast<facebook::velox::BaseVector>(veloxTable),
+      std::dynamic_pointer_cast<facebook::velox::BaseVector>(exportable),
       arrowSchema,
       arrowOptions);
-  auto tbl = cudf::from_arrow(&arrowSchema, &arrowArray, stream, mr);
-
-  // Synchronize before releasing Arrow resources.  cudf::from_arrow uses
-  // cudaMemcpyBatchAsync (CUDA 13.0+) with cudaMemcpySrcAccessOrderStream,
-  // which defers reading the host source buffers until the stream reaches
-  // each copy.  The Arrow arrays must therefore stay alive until the stream
-  // has executed those copies.
-  stream.sync();
-
-  // Release Arrow resources
-  if (arrowArray.release) {
-    arrowArray.release(&arrowArray);
-  }
-  if (arrowSchema.release) {
-    arrowSchema.release(&arrowSchema);
-  }
-  return tbl;
+  return cudf::from_arrow(&arrowSchema, &arrowArray, stream, mr);
 }
 
 namespace {

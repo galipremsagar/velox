@@ -108,6 +108,45 @@ std::vector<exec::OperatorStats> splitStats(
   return {std::move(projectStats), std::move(filterStats)};
 }
 
+// The cudf scalar a constant projection is filled from, in the type the
+// pipeline carries: a scalar constant is cast once, e.g. to INT64 for an
+// INTERVAL DAY TO SECOND duration (patch 72). Patch 98-operators: an ARRAY or
+// ROW constant has no cudf scalar of its own; its one-row value vector crosses
+// the Arrow bridge as the batches of CudfFromVelox do, and cudf::get_element
+// takes the row as a list or struct scalar, which make_column_from_scalar
+// repeats like any other.
+std::unique_ptr<cudf::scalar> makeConstantProjectionScalar(
+    const core::TypedExprPtr& constant,
+    memory::MemoryPool* pool) {
+  auto stream = getDefaultStreamForCurrentThread();
+  if (!hasCudfScalar(constant->type())) {
+    const auto* constantExpr =
+        constant->asUnchecked<core::ConstantTypedExpr>();
+    auto row = std::make_shared<RowVector>(
+        pool,
+        ROW({"c"}, {constant->type()}),
+        nullptr,
+        1,
+        std::vector<VectorPtr>{BaseVector::wrapInConstant(
+            1, 0, constantExpr->toConstantVector(pool))});
+    auto table = with_arrow::toCudfTable(row, pool, stream, get_temp_mr());
+    auto scalar =
+        cudf::get_element(table->view().column(0), 0, stream, get_temp_mr());
+    stream.sync();
+    return scalar;
+  }
+  auto scalar = makeScalarFromConstantExpr(constant, pool);
+  const auto type = veloxToCudfDataType(constant->type());
+  if (scalar->type() != type) {
+    auto column =
+        cudf::make_column_from_scalar(*scalar, 1, stream, get_temp_mr());
+    column = cudf::cast(column->view(), type, stream, get_temp_mr());
+    scalar = cudf::get_element(column->view(), 0, stream, get_temp_mr());
+    stream.sync();
+  }
+  return scalar;
+}
+
 } // namespace
 
 CudfFilterProject::CudfFilterProject(
@@ -140,19 +179,47 @@ CudfFilterProject::CudfFilterProject(
   }
 }
 
-bool isConstantProjectionOverZeroColumns(
-    const RowTypePtr& inputType,
-    const core::TypedExprPtr& projection) {
-  return inputType->size() == 0 && projection->isConstantKind();
+bool isFillableConstantProjection(const core::TypedExprPtr& projection) {
+  if (!projection->isConstantKind()) {
+    return false;
+  }
+  const auto& type = projection->type();
+  // Patch 98-operators: an ARRAY or ROW constant fills as a cudf list or
+  // struct scalar (makeConstantProjectionScalar()); a MAP has no cuDF type.
+  return isScalarConstantProjection(projection) ||
+      ((type->isArray() || type->isRow()) && isTypeSupportedByCudf(type));
+}
+
+bool isScalarConstantProjection(const core::TypedExprPtr& projection) {
+  return projection->isConstantKind() && hasCudfScalar(projection->type());
 }
 
 void CudfFilterProject::initialize() {
   Operator::initialize();
 
   std::vector<core::TypedExprPtr> allExprs;
+  auto* const queryCtx = operatorCtx_->execCtx()->queryCtx();
+  auto* const pool = operatorCtx_->pool();
   if (hasFilter_) {
     VELOX_CHECK_NOT_NULL(filter_);
-    allExprs.push_back(filter_->filter());
+    if (filter_->sources()[0]->outputType()->size() == 0) {
+      // Patch 98-operators: over no columns the filter folds to a constant
+      // (FilterProjectAdapter admits no other), which keeps or drops every
+      // row; there is no column to size an evaluation from.
+      const auto folded = optimizeForCudf(filter_->filter(), queryCtx, pool);
+      VELOX_CHECK(
+          folded->isConstantKind(),
+          "A filter over a zero-column input must fold to a constant: {}",
+          filter_->filter()->toString());
+      const auto value =
+          folded->asUnchecked<core::ConstantTypedExpr>()->toConstantVector(
+              pool);
+      zeroColumnConstantFilter_ = true;
+      constantFilterKeepsRows_ =
+          !value->isNullAt(0) && value->as<SimpleVector<bool>>()->valueAt(0);
+    } else {
+      allExprs.push_back(filter_->filter());
+    }
   }
 
   if (project_) {
@@ -160,23 +227,17 @@ void CudfFilterProject::initialize() {
 
     for (column_index_t i = 0; i < project_->projections().size(); i++) {
       auto& projection = project_->projections()[i];
-      if (isConstantProjectionOverZeroColumns(inputType, projection)) {
-        // There is no input column to size an expression result from, so the
-        // constant is kept as a scalar and filled to the row count of each
-        // batch in project(). The scalar is cast once to the type the pipeline
-        // carries, e.g. INT64 for an INTERVAL DAY TO SECOND duration.
-        auto scalar =
-            makeScalarFromConstantExpr(projection, operatorCtx_->pool());
-        const auto type = veloxToCudfDataType(projection->type());
-        if (scalar->type() != type) {
-          auto stream = getDefaultStreamForCurrentThread();
-          auto column =
-              cudf::make_column_from_scalar(*scalar, 1, stream, get_temp_mr());
-          column = cudf::cast(column->view(), type, stream, get_temp_mr());
-          scalar = cudf::get_element(column->view(), 0, stream, get_temp_mr());
-          stream.sync();
-        }
-        constantProjections_.emplace_back(i, std::move(scalar));
+      // Patch 72: a cast of a constant (cast('2023-10-24 18:54:37' as
+      // timestamp)) folds to a constant; the optimized form decides.
+      const auto optimizedProjection =
+          optimizeForCudf(projection, queryCtx, pool);
+      if (isFillableConstantProjection(optimizedProjection)) {
+        // The constant is kept as a scalar and filled to the row count of each
+        // batch in project() (patch 72: over any input; before, only over a
+        // zero-column input, which has no column to size a result from;
+        // patch 98-operators: an ARRAY/ROW constant as a list/struct scalar).
+        constantProjections_.emplace_back(
+            i, makeConstantProjectionScalar(optimizedProjection, pool));
         continue;
       }
       bool identityProjection = checkAddIdentityProjection(
@@ -213,19 +274,24 @@ void CudfFilterProject::initialize() {
   // selection so CudfFunctions never see scalar-only operand sets, then
   // compile. The operator pool owns the folded constants for the evaluator's
   // lifetime.
-  auto* const queryCtx = operatorCtx_->execCtx()->queryCtx();
-  auto* const pool = operatorCtx_->pool();
   const auto optimizeAndCompile =
       [inputType, queryCtx, pool](const core::TypedExprPtr& expr) {
         return createCudfExpression(
-            expression::optimize(expr, queryCtx, pool),
+            optimizeForCudf(expr, queryCtx, pool),
             inputType,
             pool,
             queryCtx->queryConfig());
       };
-  if (hasFilter_) {
+  // Patch 98-operators: a folded constant filter has no evaluator.
+  if (hasFilter_ && !zeroColumnConstantFilter_) {
     // First expr is Filter, rest are Project.
     filterEvaluator_ = optimizeAndCompile(allExprs.front());
+    // Patch 91: the conjuncts are split on the optimized form and compiled
+    // only if a batch ever fails with a user error.
+    maskedFilter_ = std::make_unique<ConjunctMaskedFilter>(
+        optimizeForCudf(allExprs.front(), queryCtx, pool),
+        filterEvaluator_,
+        optimizeAndCompile);
     std::transform(
         allExprs.begin() + 1,
         allExprs.end(),
@@ -253,22 +319,51 @@ RowVectorPtr CudfFilterProject::doGetOutput() {
   }
   if (input_->size() == 0) {
     input_.reset();
+    checkDeviceErrors(/*wait=*/noMoreInput_);
     return nullptr;
   }
 
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input_);
   VELOX_CHECK_NOT_NULL(cudfInput);
   auto stream = cudfInput->stream();
+  // Patch 127: every cuDF call of this batch takes 'stream' (the materialised
+  // page copy of release(), filter(), project(), the output vector), so the
+  // temporaries the batch allocates and frees on it skip the deferred-free
+  // fence; the input's buffers, the output and the constant scalars (stream
+  // 0, constructor time) stay fenced. Declared before the columns so that it
+  // ends after they are destroyed.
+  StreamFencedResource::SameStreamScope sameStreamScope(
+      stream, StreamFencedResource::ScopeOperator::kFilterProject);
   auto inputTableColumns = cudfInput->release()->release();
   auto outputSize = input_->size();
 
   if (hasFilter_) {
-    filter(inputTableColumns, stream);
+    if (zeroColumnConstantFilter_) {
+      // Patch 98-operators: no column to evaluate against; the constant the
+      // filter folded to keeps or drops every row of the batch.
+      if (!constantFilterKeepsRows_) {
+        outputSize = 0;
+      }
+    } else {
+      outputSize = filter(inputTableColumns, stream);
+    }
   }
   if (!inputTableColumns.empty()) {
     outputSize = inputTableColumns.front()->size();
   }
+  if (outputSize == 0) {
+    // Patch 98-operators: the filter (or the constant it folded to) dropped
+    // every row of the batch: nothing to project, and cudf refuses to fill a
+    // struct scalar (a ROW constant projection) to 0 rows, so the batch ends
+    // here as a 0-row result does below.
+    input_.reset();
+    checkDeviceErrors(/*wait=*/noMoreInput_);
+    return nullptr;
+  }
   auto outputColumns = project(inputTableColumns, outputSize, stream);
+  // Patch 39: read back the device error flags of the kernels of this batch
+  // and of the ones before it; wait only on the last batch.
+  checkDeviceErrors(/*wait=*/noMoreInput_);
 
   auto outputTable = std::make_unique<cudf::table>(std::move(outputColumns));
   auto const numColumns = outputTable->num_columns();
@@ -287,7 +382,32 @@ RowVectorPtr CudfFilterProject::doGetOutput() {
   return cudfOutput;
 }
 
-void CudfFilterProject::filter(
+namespace {
+
+// The number of TRUE values of 'mask', a BOOL8 column without NULLs: the rows
+// a filter keeps. One reduction and one read of its result.
+cudf::size_type countTrue(
+    const cudf::column_view& mask,
+    cuda::stream_ref stream) {
+  if (mask.is_empty()) {
+    return 0;
+  }
+  auto numTrue = cudf::reduce(
+      mask,
+      *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+      cudf::data_type{cudf::type_id::INT32},
+      stream,
+      get_temp_mr());
+  // The sum of a column with a non-NULL row is valid, so its validity, which
+  // cuDF reads from the device with a stream synchronisation of its own, is
+  // not asked for.
+  return static_cast<const cudf::numeric_scalar<int32_t>*>(numTrue.get())
+      ->value(stream);
+}
+
+} // namespace
+
+cudf::size_type CudfFilterProject::filter(
     std::vector<std::unique_ptr<cudf::column>>& inputTableColumns,
     cuda::stream_ref stream) {
   // Evaluate the Filter
@@ -296,32 +416,31 @@ void CudfFilterProject::filter(
   for (auto& col : inputTableColumns) {
     inputViews.push_back(col->view());
   }
-  auto filterColumn =
-      filterEvaluator_->eval(inputViews, stream, get_temp_mr(), true);
+  auto filterColumn = maskedFilter_->eval(inputViews, stream, get_temp_mr());
   auto filterColumnView = asView(filterColumn);
-  bool shouldApplyFilter = [&]() {
-    if (filterColumnView.has_nulls()) {
-      return true;
+  if (!filterColumnView.has_nulls()) {
+    // Patch 145: one count settles the two outcomes that copy nothing. A mask
+    // with a NULL cannot keep every row and goes straight to the copy, which
+    // finds an emptied batch itself.
+    const auto numKept = countTrue(filterColumnView, stream);
+    if (numKept == filterColumnView.size()) {
+      return numKept;
     }
-    // check if all values in filterColumnView are true
-    auto isAllTrue = cudf::reduce(
-        filterColumnView,
-        *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
-        cudf::data_type(cudf::type_id::BOOL8),
-        stream,
-        get_temp_mr());
-    using ScalarType = cudf::scalar_type_t<bool>;
-    auto result = static_cast<ScalarType*>(isAllTrue.get());
-    // If filter is not all true, apply the filter
-    return !(result->is_valid(stream) && result->value(stream));
-  }();
-  if (shouldApplyFilter) {
-    auto filterTable =
-        std::make_unique<cudf::table>(std::move(inputTableColumns));
-    auto filteredTable = cudf::apply_retention_mask(
-        *filterTable, filterColumnView, stream, get_output_mr());
-    inputTableColumns = filteredTable->release();
+    if (numKept == 0) {
+      // The copy would build a device view of the mask and compact the row
+      // indices, two more waits for the device, to return no row: what a
+      // selective filter over many small batches paid on almost every batch.
+      inputTableColumns.clear();
+      return 0;
+    }
   }
+  auto filterTable =
+      std::make_unique<cudf::table>(std::move(inputTableColumns));
+  auto filteredTable = cudf::apply_retention_mask(
+      *filterTable, filterColumnView, stream, get_output_mr());
+  const auto numKept = filteredTable->num_rows();
+  inputTableColumns = filteredTable->release();
+  return numKept;
 }
 
 std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(
@@ -341,7 +460,7 @@ std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(
 
   // Rearrange columns to match outputType_
   std::vector<std::unique_ptr<cudf::column>> outputColumns(outputType_->size());
-  // Constant projections of a zero-column input.
+  // Constant projections, filled to the batch's row count.
   for (const auto& [outputChannel, scalar] : constantProjections_) {
     outputColumns[outputChannel] = cudf::make_column_from_scalar(
         *scalar, numRows, stream, get_output_mr());
@@ -389,6 +508,26 @@ std::vector<std::unique_ptr<cudf::column>> CudfFilterProject::project(
 
 bool CudfFilterProject::allInputProcessed() {
   return !input_;
+}
+
+void CudfFilterProject::doNoMoreInput() {
+  Operator::noMoreInput();
+  if (!input_) {
+    // No batch follows, so this is the last chance to read the flags.
+    checkDeviceErrors(/*wait=*/true);
+  }
+}
+
+void CudfFilterProject::checkDeviceErrors(bool wait) {
+  if (maskedFilter_) {
+    // Patch 91: the masked filter owns the current filter evaluator.
+    maskedFilter_->checkDeviceErrors(wait);
+  } else if (filterEvaluator_) {
+    filterEvaluator_->checkDeviceErrors(wait);
+  }
+  for (const auto& evaluator : projectEvaluators_) {
+    evaluator->checkDeviceErrors(wait);
+  }
 }
 
 bool CudfFilterProject::isFinished() {

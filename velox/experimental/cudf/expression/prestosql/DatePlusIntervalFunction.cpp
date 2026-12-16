@@ -32,17 +32,25 @@ namespace prestosql {
 
 DatePlusIntervalFunction::DatePlusIntervalFunction(
     const core::TypedExprPtr& expr,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    bool subtract)
+    // Patch 98-datetime: minus(DATE, INTERVAL) is the same arithmetic with
+    // the operator and the CPU's error message of a subtraction.
+    : op_(subtract ? cudf::binary_operator::SUB : cudf::binary_operator::ADD),
+      partialDayMessage_(
+          subtract
+              ? "Cannot subtract hours, minutes, seconds or milliseconds from a date"
+              : "Cannot add hours, minutes, seconds or milliseconds to a date") {
   VELOX_CHECK_EQ(
       expr->inputs().size(),
       2,
-      "plus(date, interval) expects exactly 2 inputs");
+      "plus/minus(date, interval) expects exactly 2 inputs");
   VELOX_CHECK(
       expr->inputs()[0]->type()->isDate(),
-      "First argument to plus must be a date");
+      "First argument to plus/minus must be a date");
   VELOX_CHECK(
       expr->inputs()[1]->type()->isIntervalDayTime(),
-      "Second argument to plus must be an interval day to second");
+      "Second argument to plus/minus must be an interval day to second");
 
   auto stream = getDefaultStreamForCurrentThread();
   auto mr = get_temp_mr();
@@ -59,10 +67,7 @@ DatePlusIntervalFunction::DatePlusIntervalFunction(
         : constExpr->toConstantVector(pool);
     if (!constValue->isNullAt(0)) {
       auto millis = constValue->as<ConstantVector<int64_t>>()->value();
-      VELOX_USER_CHECK_EQ(
-          millis % kMillisInDay,
-          0,
-          "Cannot add hours, minutes, seconds or milliseconds to a date");
+      VELOX_USER_CHECK_EQ(millis % kMillisInDay, 0, "{}", partialDayMessage_);
       auto days = static_cast<int32_t>(millis / kMillisInDay);
       durationDaysLiteral_ =
           std::make_unique<cudf::duration_scalar<cudf::duration_D>>(
@@ -90,7 +95,7 @@ ColumnOrView DatePlusIntervalFunction::eval(
     return cudf::binary_operation(
         dateCol,
         *durationDaysLiteral_,
-        cudf::binary_operator::ADD,
+        op_,
         cudf::data_type(cudf::type_id::TIMESTAMP_DAYS),
         stream,
         mr);
@@ -115,11 +120,7 @@ ColumnOrView DatePlusIntervalFunction::eval(
         cudf::data_type(cudf::type_id::BOOL8),
         stream,
         mr);
-    checkAllTrue(
-        isWholeDays->view(),
-        "Cannot add hours, minutes, seconds or milliseconds to a date",
-        stream,
-        mr);
+    checkAllTrue(isWholeDays->view(), partialDayMessage_, stream, mr);
 
     auto daysInt = cudf::binary_operation(
         intervalCol,
@@ -137,7 +138,7 @@ ColumnOrView DatePlusIntervalFunction::eval(
     return cudf::binary_operation(
         dateCol,
         daysDuration->view(),
-        cudf::binary_operator::ADD,
+        op_,
         cudf::data_type(cudf::type_id::TIMESTAMP_DAYS),
         stream,
         mr);

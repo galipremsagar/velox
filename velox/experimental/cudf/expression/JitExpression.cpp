@@ -30,6 +30,10 @@ void JitExpression::close() {
   expr_.close();
 }
 
+void JitExpression::checkDeviceErrors(bool wait) {
+  expr_.checkDeviceErrors(wait);
+}
+
 ColumnOrView JitExpression::eval(
     std::vector<cudf::column_view> inputColumnViews,
     cuda::stream_ref stream,

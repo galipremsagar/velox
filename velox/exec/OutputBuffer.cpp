@@ -355,6 +355,7 @@ void OutputBuffer::updateOutputBuffers(
     return;
   }
 
+  std::vector<std::shared_ptr<SerializedPageBase>> freed;
   std::vector<ContinuePromise> promises;
   bool isFinished;
   {
@@ -370,10 +371,15 @@ void OutputBuffer::updateOutputBuffers(
 
     noMoreBuffers_ = true;
     isFinished = isFinishedLocked();
-    updateAfterAcknowledgeLocked(dataToBroadcast_, promises);
+    // No destination is added from here on, so the pages are no longer kept
+    // for late destinations. They leave 'dataToBroadcast_' under the mutex:
+    // a repeated update may run while this one releases them.
+    freed = std::move(dataToBroadcast_);
+    dataToBroadcast_.clear();
+    updateAfterAcknowledgeLocked(freed, promises);
   }
 
-  releaseAfterAcknowledge(dataToBroadcast_, promises);
+  releaseAfterAcknowledge(freed, promises);
   if (isFinished) {
     task_->setAllOutputConsumed();
   }
@@ -650,14 +656,22 @@ void OutputBuffer::acknowledge(int destination, int64_t sequence) {
 }
 
 void OutputBuffer::updateAfterAcknowledgeLocked(
-    const std::vector<std::shared_ptr<SerializedPageBase>>& freed,
+    std::vector<std::shared_ptr<SerializedPageBase>>& freed,
     std::vector<ContinuePromise>& promises) {
   uint64_t freedBytes{0};
   int freedPages{0};
-  for (const auto& free : freed) {
+  for (auto& free : freed) {
     if (free.use_count() == 1) {
       ++freedPages;
       freedBytes += free->size();
+    } else {
+      // A broadcast page leaves the buffer with its last owner. The reference
+      // of any other owner goes away here, under the mutex: kept until
+      // releaseAfterAcknowledge(), it would make the last owner, acknowledging
+      // at the same time, see a second owner, and the page would stay counted
+      // as buffered for good, which blocks the producers once such pages add
+      // up to the buffer's limit.
+      free.reset();
     }
   }
   if (freedPages == 0) {

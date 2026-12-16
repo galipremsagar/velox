@@ -152,6 +152,23 @@ PackedTableWithStreamPtr UcxExchangeQueue::dequeueLocked(
   return data;
 }
 
+PackedTableWithStreamPtr UcxExchangeQueue::dequeueIfQueuedLocked(bool* atEnd) {
+  if (!error_.empty()) {
+    *atEnd = true;
+    VELOX_FAIL(error_);
+  }
+  if (queue_.empty()) {
+    *atEnd = atEnd_;
+    return nullptr;
+  }
+  *atEnd = false;
+  auto data = std::move(queue_.front());
+  queue_.pop_front();
+  publishSizeLocked();
+  totalBytes_ -= data->gpuDataSize();
+  return data;
+}
+
 void UcxExchangeQueue::setError(std::string_view error) {
   std::vector<ContinuePromise> promises;
   {

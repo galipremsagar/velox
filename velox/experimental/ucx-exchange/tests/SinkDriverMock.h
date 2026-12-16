@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <folly/Synchronized.h>
+#include <string>
 #include "velox/exec/Driver.h"
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
@@ -79,6 +81,13 @@ class SinkDriverMock {
     return dataValidFlag_;
   }
 
+  /// @brief Returns the message of the first exception an exchange operator
+  /// threw while being driven, e.g. the error of a failed upstream task, or an
+  /// empty string when every driver finished normally.
+  std::string errorMessage() const {
+    return errorMessage_.copy();
+  }
+
  private:
   // Drives a single hybrid exchange operator until all data has been received.
   void receiveAllData(UcxExchange* hybridExchange);
@@ -101,6 +110,8 @@ class SinkDriverMock {
 
   const std::shared_ptr<BaseTableGenerator> referenceData_;
   std::vector<std::thread> threads_;
+  // The first error a driver thread hit, see errorMessage().
+  folly::Synchronized<std::string> errorMessage_;
 };
 
 } // namespace facebook::velox::ucx_exchange

@@ -70,7 +70,12 @@ class UcxExchangeSource
     WaitingForHandshakeResponse,
     ReadyToReceive,
     WaitingForMetadata,
+    /// Patch 70: the metadata of a page arrived and the device buffer for its
+    /// data could not be allocated; the source polls for memory from the work
+    /// queue, bounded by cudf.device_alloc_retry_max_ms (see receivePage()).
+    WaitingForMemory,
     WaitingForData,
+    WaitingForDecompression,
     WaitingForIntraNodeData,
     Done,
   };
@@ -78,6 +83,12 @@ class UcxExchangeSource
   VELOX_DECLARE_EMBEDDED_ENUM_NAME(ReceiverState);
 
   virtual ~UcxExchangeSource() = default;
+
+  /// Patch 70: the number of receive buffers that waited for device memory
+  /// in this process (diagnostics and tests).
+  static uint64_t totalMemoryWaits() {
+    return totalMemoryWaits_.load(std::memory_order_relaxed);
+  }
 
   // factory method to create a UCX exchange source.
   static std::shared_ptr<UcxExchangeSource> create(
@@ -93,11 +104,32 @@ class UcxExchangeSource
   /// "request"
   void process() override;
 
+  /// Fails the consuming task's exchange queue with 'error' and closes.
+  void onProcessError(const std::exception_ptr& error) override;
+
+  /// Fails the consumer when the endpoint closed under a stream that had not
+  /// ended, then closes the source. See CommElement::onEndpointClosed().
+  void onEndpointClosed() override;
+
+  std::string stallDescription(
+      std::chrono::steady_clock::time_point now,
+      std::chrono::seconds threshold) const override;
+
+  /// This source's partition, state, sequence number and time in that state,
+  /// for the consumer's stall failure message and the stall report.
+  std::string statusString() const;
+
   /// Close the exchange source. May be called before all data
   /// has been received and processed. This can happen in case
   /// of an error or an operator like Limit aborting the query
   /// once it received enough data.
   void close();
+
+  /// True while this source, closed before the end of its stream, is still
+  /// matching the producer's sends (see close()).
+  bool isDraining() const {
+    return draining_.load(std::memory_order_acquire);
+  }
 
   /// @brief Marks this source as registered with the exchange queue.
   /// Must be called after addSourceLocked() increments numSources_ for this
@@ -190,6 +222,18 @@ class UcxExchangeSource
   /// @brief Waits for metadata and installs the onMetadata callback.
   void getMetadata();
 
+  /// Patch 107: a drain (close() before the end of the stream, see
+  /// drainProcess()) that waits for the producer's next metadata, or for its
+  /// handshake, longer than cudf.exchange_drain_timeout_ms is ended: the
+  /// receive it posted takes host memory only and is cancelled, and its
+  /// completion (onDrainMetadata / the handshake callbacks with a non-OK
+  /// status) finishes the drain. A producer that is alive answers within
+  /// seconds; one that waits this long is gone (its task failed with the
+  /// query), and the drain would otherwise last until the endpoint closes:
+  /// on 2026-11-09 the sources of failed queries sat "in WaitingForMetadata
+  /// (draining)" for 271 to 711 s, their host memory with them.
+  void onStallScan(std::chrono::steady_clock::time_point now) override;
+
   /// @brief Called by the transport layer when data is available
   /// @param status indication by transport layer of transfer status
   /// @param arg the serialized form of the metadata
@@ -199,6 +243,26 @@ class UcxExchangeSource
   /// @param status indication by transport layer of transfer status
   /// @param arg
   void onData(ucs_status_t status, std::shared_ptr<void> arg);
+
+  /// Returns true when this received chunk should be decoded away from the
+  /// UCXX progress thread.
+  bool shouldPipelineDecompression(const DataAndMetadata& data) const;
+
+  /// Submit decompression of a received chunk to the bounded codec executor.
+  void startDecompression(std::shared_ptr<DataAndMetadata> data);
+
+  /// Decode, construct the packed table, and enqueue it for the query consumer.
+  /// May run on either the communicator thread or the codec executor.
+  void decodeAndEnqueue(std::shared_ptr<DataAndMetadata> data);
+
+  /// Report a decode failure without unwinding the UCXX progress thread.
+  void failDecompression(const std::string& message);
+
+  /// Fails the consuming task's exchange queue because the producing task
+  /// ended without finishing, so the pages received so far are not the whole
+  /// stream. 'producerError' is the producer's error text, empty when it has
+  /// none. Closes this source: a failed producer has nothing more to send.
+  void failUpstream(const std::string& producerError);
 
   /// @brief Initiates receiving the HandshakeResponse from server.
   void receiveHandshakeResponse();
@@ -219,6 +283,48 @@ class UcxExchangeSource
       std::shared_ptr<cudf::packed_columns> data,
       vector_size_t numRows,
       bool atEnd);
+
+  /// Draining (patch 63). A source closed before the end of its stream does
+  /// not drop out of the exchange: the producer may have a page send in flight
+  /// for it, and a UCX tag send cannot be cancelled by its sender. It completes
+  /// only when the receiver matches it, so the source keeps matching, with
+  /// receives that take nothing (zero length: UCX answers the rendezvous with
+  /// an ATS and the sender's request completes without the page moving; an
+  /// eager message is dropped as truncated), until the producer's final
+  /// message (the end of the stream or the producer failure) arrives or the
+  /// endpoint closes. Everything below runs on the communicator thread;
+  /// close() only flags the mode and queues the source.
+  bool mustDrainOnClose() const;
+  void drainProcess();
+  void drainMetadata();
+  void drainData();
+
+  /// Patch 70: allocates the receive buffer of 'page' and posts the receive of
+  /// its data. 'from' is the state the source is in: WaitingForMetadata from
+  /// onMetadata(), WaitingForMemory from retryPendingAllocation(). When the
+  /// device is out of memory the source waits for it, polled from the work
+  /// queue and bounded by cudf.device_alloc_retry_max_ms, instead of failing
+  /// the query at once: the communicator thread must not block, so the wait
+  /// cannot be the synchronous one of GpuResources (which is off on it).
+  void receivePage(std::shared_ptr<DataAndMetadata> page, ReceiverState from);
+  bool allocatePageBuffer(
+      DataAndMetadata& page,
+      std::string& error,
+      bool& outOfMemory);
+  bool waitForDeviceMemory(
+      std::shared_ptr<DataAndMetadata> page,
+      ReceiverState from,
+      const std::string& error);
+  void retryPendingAllocation();
+  void failPage(const std::string& error);
+  void drainIntraNode();
+  void onDrainHandshake(ucs_status_t status);
+  void onDrainHandshakeResponse(
+      ucs_status_t status,
+      const std::shared_ptr<void>& arg);
+  void onDrainMetadata(ucs_status_t status, const std::shared_ptr<void>& arg);
+  void onDrainData(ucs_status_t status, const std::shared_ptr<void>& arg);
+  void finishDraining();
 
   /// @brief Sets the new state of this exchange source using
   /// sequential consistency. Logs transitions at VLOG(2).
@@ -257,14 +363,38 @@ class UcxExchangeSource
       partitionKeyHash_; // A hash of above, used to create unique tags.
 
   std::atomic<ReceiverState> state_;
+  /// steadyClockNanos() of the last state change, read by stallDescription()
+  /// from the Communicator's heartbeat and by statusString().
+  std::atomic<int64_t> stateSinceNs_{steadyClockNanos()};
 
   uint32_t sequenceNumber_{0};
   uint32_t intraNodePollCount_{0};
+
+  static std::atomic<uint64_t> totalMemoryWaits_;
+
+  /// Patch 70, communicator thread only: the page waiting for device memory
+  /// (state WaitingForMemory) and the bookkeeping of its wait.
+  std::shared_ptr<DataAndMetadata> pendingPage_;
+  int64_t memoryWaitStartNs_{0};
+  int64_t memoryWaitDeadlineNs_{0};
+  int64_t nextAllocationAttemptNs_{0};
+  int64_t allocationRetryDelayMs_{0};
+  std::atomic<int32_t> allocationRetries_{0};
 
   // The shared queue of packed tables that all UcxExchangeSources write to
   const std::shared_ptr<UcxExchangeQueue> queue_{nullptr};
   std::atomic<bool> closed_{false};
   bool atEnd_{false}; // set when "atEnd" is being received.
+
+  /// Set with closed_ by close() when the stream had not ended: the source
+  /// stays registered and keeps matching the producer's sends (see
+  /// mustDrainOnClose()).
+  std::atomic<bool> draining_{false};
+  /// Communicator thread only: drainProcess() has decided how to pick the
+  /// drain up from the state close() found the source in.
+  bool drainStarted_{false};
+  /// Set by onEndpointClosed(): nothing more arrives from the producer.
+  std::atomic<bool> endpointClosed_{false};
 
   /// @brief Guards exactly-once delivery of the nullptr end-of-stream marker.
   /// Only one thread can win the CAS and call enqueue(nullptr).
@@ -291,6 +421,17 @@ class UcxExchangeSource
 
   // Some metrics/counters:
   UcxExchangeMetrics metrics_;
+
+  // The metadata receive buffer, allocated once and reused for every chunk.
+  // There is never more than one outstanding request per source, and
+  // onMetadata() copies the serialized metadata out of this buffer
+  // synchronously before the next getMetadata() posts a receive into it, so
+  // the reuse is race-free; UCX keeps the buffer's registration instead of
+  // (un)registering a fresh 1 MB allocation per chunk on the progress thread.
+  // Every metadata request also holds this buffer through its callbackData,
+  // so a replayed callback (see completedRequests_) always points at live
+  // memory.
+  std::shared_ptr<std::vector<uint8_t>> metaRecvBuf_;
 
   // The outstanding request - there can only be one outstanding request
   // at any point in time. Used for handshake, metadata and data.

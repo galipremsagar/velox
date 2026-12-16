@@ -48,23 +48,35 @@ bool hasDecimalSubfieldFilter(
     const common::SubfieldFilters& subfieldFilters,
     const RowTypePtr& inputRowSchema);
 
-// Convert subfield filters to cudf AST
+/// Patch 42: returns whether createAstFromSubfieldFilter() converts 'filter':
+/// its kind has a case in the conversion and, for a MultiRange, so has every
+/// child. Mirrors that switch, so the two cannot drift: a filter this rejects
+/// is one the conversion raises VELOX_NYI for, and the cuDF Hive connector
+/// keeps a scan that carries one on the CPU data source.
+bool isSubfieldFilterSupportedByCudf(const common::Filter& filter);
+
+// Convert subfield filters to cudf AST. 'timestampType' is the cuDF type the
+// reader gives TIMESTAMP columns (CudfHiveConfig parquet.reader.timestamp-type,
+// TIMESTAMP_MILLISECONDS by default; seconds, milli-, micro- or nanoseconds):
+// the literals of a TimestampRange take that unit (patch 42).
 cudf::ast::expression const& createAstFromSubfieldFilter(
     const common::Subfield& subfield,
     const common::Filter& filter,
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes = nullptr);
+    const SubfieldFilterDecimalTypes* decimalTypes = nullptr,
+    cudf::type_id timestampType = cudf::type_id::TIMESTAMP_MILLISECONDS);
 
 // Build a single AST expression representing logical AND of all filters in
 // 'subfieldFilters'. The resulting expression reference is owned by the passed
-// 'tree'.
+// 'tree'. See createAstFromSubfieldFilter() for 'timestampType'.
 cudf::ast::expression const& createAstFromSubfieldFilters(
     const common::SubfieldFilters& subfieldFilters,
     cudf::ast::tree& tree,
     std::vector<std::unique_ptr<cudf::scalar>>& scalars,
     const RowTypePtr& inputRowSchema,
-    const SubfieldFilterDecimalTypes* decimalTypes = nullptr);
+    const SubfieldFilterDecimalTypes* decimalTypes = nullptr,
+    cudf::type_id timestampType = cudf::type_id::TIMESTAMP_MILLISECONDS);
 
 } // namespace facebook::velox::cudf_velox

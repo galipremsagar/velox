@@ -52,7 +52,13 @@ class CudfVector : public RowVector {
 
   /// Constructs a CudfVector from packed_table.
   /// The packed data is retained and tabView_ references the table view inside
-  /// packed_table. This avoids copying the underlying GPU data.
+  /// packed_table. This avoids copying the underlying GPU data. The packed
+  /// buffer may have been allocated on another stream (cudf::contiguous_split
+  /// on the producer's stream, handed over by the same-process exchange); it
+  /// is rebound to deallocate on 'stream', the stream consumers compute on
+  /// and release the vector from, so that the stream-ordered free follows
+  /// their kernels. As for every constructor the data must already be
+  /// complete on 'stream' (see the class comment).
   CudfVector(
       velox::memory::MemoryPool* pool,
       TypePtr type,

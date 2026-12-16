@@ -27,6 +27,12 @@
 #   CUDA_VERSION from the env
 # * VELOX_UCX_VERSION="1.22.0": Which version of ucx to install, will pick up
 #   UCX_VERSION from the env
+# * VELOX_UCX_LOCAL_SOURCE="": Optional local UCX source tree to install
+#   instead of downloading UCX_VERSION. Picks up UCX_LOCAL_SOURCE from the env.
+#   Local sources are built with CUDA and EFA enabled; configuration fails when
+#   either development environment is unavailable. An existing directory
+#   without autogen.sh is treated as no override so Docker's ordinary-build
+#   sentinel can retain the versioned-download path.
 # * VELOX_ENABLE_CUDF="OFF": Set to "ON" to also install UCX, which the cuDF
 #   UCX exchange needs. The Makefile reads the same variable, so exporting it
 #   also builds Velox with cuDF.
@@ -35,6 +41,7 @@ set -efx -o pipefail
 
 VELOX_CUDA_VERSION=${CUDA_VERSION:-"12.9"}
 VELOX_UCX_VERSION=${UCX_VERSION:-"1.22.0"}
+VELOX_UCX_LOCAL_SOURCE=${UCX_LOCAL_SOURCE:-""}
 VELOX_ENABLE_CUDF=${VELOX_ENABLE_CUDF:-"OFF"}
 SCRIPT_DIR=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck disable=SC1091
@@ -51,36 +58,104 @@ function configure_dnf_for_cuda {
   fi
 }
 
+function verify_local_ucx_install {
+  local ucx_install_prefix=$1
+  local lib_root=""
+  local module_root=""
+  local candidate
+
+  for candidate in "${ucx_install_prefix}/lib" "${ucx_install_prefix}/lib64"; do
+    if [ -e "${candidate}/ucx/libuct_cuda.so" ] && [ -e "${candidate}/ucx/libuct_ib_efa.so" ]; then
+      lib_root="${candidate}"
+      module_root="${candidate}/ucx"
+      break
+    fi
+  done
+  if [ -z "${module_root}" ]; then
+    echo "Custom UCX install is missing the CUDA or EFA transport module (expected libuct_cuda.so and libuct_ib_efa.so)" >&2
+    return 1
+  fi
+
+  local cmake_root="${lib_root}/cmake/ucx"
+  local package_file
+  for package_file in \
+    ucx-config.cmake \
+    ucx-config-version.cmake \
+    ucx-targets.cmake; do
+    if [ ! -s "${cmake_root}/${package_file}" ]; then
+      echo "Custom UCX install is missing CMake package metadata: ${cmake_root}/${package_file}" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 function install_ucx {
-  dnf_install rdma-core-devel
+  # This function is sourced by multiple Docker build wrappers. Some invoke it
+  # from an AND-list, where Bash deliberately disables errexit for the entire
+  # function body. Explicitly propagate the local-source setup and build
+  # failures so a partial custom UCX installation cannot pass validation.
+  dnf_install rdma-core-devel || return $?
   local UCX_REPO_NAME="openucx/ucx"
   local NEEDS_AUTOGEN=false
+  local REQUIRE_CUDA_EFA=false
 
-  if [ "${VELOX_UCX_VERSION}" == "master" ]; then
-    github_checkout "${UCX_REPO_NAME}" "${VELOX_UCX_VERSION}"
+  if [ -n "${VELOX_UCX_LOCAL_SOURCE}" ] && [ -f "${VELOX_UCX_LOCAL_SOURCE}/autogen.sh" ]; then
+    rm -rf "${DEPENDENCY_DIR}"/ucx || return $?
+    mkdir -p "${DEPENDENCY_DIR}"/ucx || return $?
+    cp -a "${VELOX_UCX_LOCAL_SOURCE}"/. "${DEPENDENCY_DIR}"/ucx/ || return $?
+    NEEDS_AUTOGEN=true
+    REQUIRE_CUDA_EFA=true
+  elif [ -n "${VELOX_UCX_LOCAL_SOURCE}" ] && [ ! -d "${VELOX_UCX_LOCAL_SOURCE}" ]; then
+    echo "UCX_LOCAL_SOURCE does not exist or is not a directory: ${VELOX_UCX_LOCAL_SOURCE}" >&2
+    return 1
+  elif [ "${VELOX_UCX_VERSION}" == "master" ]; then
+    github_checkout "${UCX_REPO_NAME}" "${VELOX_UCX_VERSION}" || return $?
     NEEDS_AUTOGEN=true
   else
-    wget_and_untar https://github.com/openucx/ucx/releases/download/v"${VELOX_UCX_VERSION}"/ucx-"${VELOX_UCX_VERSION}".tar.gz ucx
+    wget_and_untar https://github.com/openucx/ucx/releases/download/v"${VELOX_UCX_VERSION}"/ucx-"${VELOX_UCX_VERSION}".tar.gz ucx || return $?
   fi
 
   (
     cd "${DEPENDENCY_DIR}"/ucx || exit
     if [ "${NEEDS_AUTOGEN}" = true ]; then
-      ./autogen.sh
+      ./autogen.sh || exit $?
     fi
 
-    local CUDA_FLAG=""
-    if [ -d "/usr/local/cuda" ]; then
-      CUDA_FLAG="--with-cuda=/usr/local/cuda"
+    local -a ACCELERATOR_FLAGS=()
+    if [ "${REQUIRE_CUDA_EFA}" = true ]; then
+      if [ ! -d "/usr/local/cuda" ]; then
+        echo "UCX_LOCAL_SOURCE requires the CUDA development tree at /usr/local/cuda" >&2
+        exit 1
+      fi
+      # SRD is supplied by UCX's EFA transport, not by generic verbs support.
+      # Passing --with-efa (rather than relying on auto-detection) makes a
+      # missing libefa library or efadv.h header a configure-time error.
+      # GDA-KI is an independent MLX5/DOCA GPUNetIO transport. CUDA's presence
+      # enables it by default in UCX 1.22 even when its GPUNetIO submodule or
+      # development headers are absent, deferring failure until make install.
+      # It is not used by the EFA SRD or CUDA IPC/copy transports required here.
+      ACCELERATOR_FLAGS+=(
+        "--with-cuda=/usr/local/cuda"
+        "--with-efa"
+        "--without-gda"
+      )
+    elif [ -d "/usr/local/cuda" ]; then
+      ACCELERATOR_FLAGS+=("--with-cuda=/usr/local/cuda")
     fi
 
-    mkdir build-linux && cd build-linux
+    mkdir build-linux || exit $?
+    cd build-linux || exit $?
 
     ../contrib/configure-release --prefix="${INSTALL_PREFIX}" --with-sysroot --enable-cma \
       --enable-mt --with-gnu-ld --with-rdmacm --with-verbs \
-      --without-go --without-java ${CUDA_FLAG}
-    make "-j${NPROC}"
-    make install
+      --without-go --without-java "${ACCELERATOR_FLAGS[@]}" || exit $?
+    make "-j${NPROC}" || exit $?
+    make install || exit $?
+
+    if [ "${REQUIRE_CUDA_EFA}" = true ]; then
+      verify_local_ucx_install "${INSTALL_PREFIX}" || exit $?
+    fi
   )
 }
 

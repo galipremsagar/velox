@@ -59,11 +59,42 @@ class OperatorAdapter {
   /// produces GPU vectors as output.
   virtual bool producesGpuOutput() const = 0;
 
+  /// Patch 31c: a kept operator that also takes host (CPU) batches as they
+  /// are. ToCudf then inserts no CudfFromVelox in front of it when the
+  /// previous operator runs on the CPU; the operator (or its data sink)
+  /// converts when it needs to.
+  virtual bool acceptsHostInput() const {
+    return false;
+  }
+
+  /// A kept operator that can only consume device batches and has no CPU
+  /// form, because something other than this adapter chose it (the plan's
+  /// transport builds UcxPartitionedOutput). ToCudf converts in front of it
+  /// even when an earlier operator kept the pipeline on the CPU, and fails
+  /// when the batches before it cannot be converted. Not gated by
+  /// canRunOnGPU(): it describes the operator, not the plan.
+  virtual bool requiresGpuInput() const {
+    return false;
+  }
+
+  /// Returns whether cuDF holds every column of 'outputType', the output type
+  /// of a plan node this adapter's operator runs. ToCudf keeps an operator
+  /// whose output it does not on the CPU. The default is
+  /// isTypeSupportedByCudf(); an adapter whose operator carries a type as a
+  /// payload alone may admit it.
+  virtual bool supportsOutputType(const RowTypePtr& outputType) const;
+
   /// Bundled GPU capability properties for an operator.
   struct Properties {
     bool canRunOnGPU = false;
     bool acceptsGpuInput = false;
     bool producesGpuOutput = false;
+    // Patch 31c: also accepts host batches unchanged (no CudfFromVelox is
+    // inserted after a CPU operator).
+    bool acceptsHostInput = false;
+    // Only consumes device batches and has no CPU form; see
+    // requiresGpuInput().
+    bool requiresGpuInput = false;
   };
 
   /// Query all GPU capability properties at once for the given operator.
@@ -76,6 +107,8 @@ class OperatorAdapter {
     props.canRunOnGPU = canRunOnGPU(op, planNode, ctx);
     props.acceptsGpuInput = props.canRunOnGPU && acceptsGpuInput();
     props.producesGpuOutput = props.canRunOnGPU && producesGpuOutput();
+    props.acceptsHostInput = props.canRunOnGPU && acceptsHostInput();
+    props.requiresGpuInput = requiresGpuInput();
     return props;
   }
 
@@ -93,6 +126,14 @@ class OperatorAdapter {
   /// it when true and replace it when false.
   virtual bool keepOperator() const {
     return false;
+  }
+
+  /// Whether 'op' may stay on the CPU when canRunOnGPU() is false without
+  /// counting as a failed GPU replacement. A kept operator always may. An
+  /// adapter whose GPU operator serves only some plan nodes, such as the
+  /// single-destination case of PartitionedOutput, returns true as well.
+  virtual bool allowsCpuOperator() const {
+    return keepOperator();
   }
 
   /// Get the name of this adapter for debugging.

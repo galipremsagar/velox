@@ -18,6 +18,8 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
+#include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
+#include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/tests/iceberg/CudfDeletionVectorTestUtils.h"
 #include "velox/experimental/cudf/tests/iceberg/CudfIcebergTestBase.h"
 
@@ -103,6 +105,22 @@ class CountingBufferedInputBuilder final
 class CudfIcebergReadTest : public CudfIcebergTestBase {
  protected:
   static constexpr int rowCount = 20000;
+
+  // Patch 126: the GPU Presto functions a worker registers, so that the casts
+  // a remaining filter holds have their GPU form (CastFunction follows
+  // Presto's rules for the casts from VARCHAR and from TIMESTAMP to VARCHAR
+  // only once registerPrestoFunctions() ran). No name is shared with
+  // registerCudf()'s builtins under a common signature.
+  static void SetUpTestCase() {
+    CudfIcebergTestBase::SetUpTestCase();
+    cudf_velox::registerPrestoFunctions(
+        cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+  }
+
+  static void TearDownTestCase() {
+    cudf_velox::unregisterFunctions();
+    CudfIcebergTestBase::TearDownTestCase();
+  }
 
   void writeCompactDecimalParquet(
       const std::string& filePath,
@@ -2262,8 +2280,10 @@ TEST_F(CudfIcebergReadTest, partitionTimestampMixedWithFileTimestamp) {
   }
 }
 
-// The Iceberg data source shares the Hive constructor, so it rejects a
-// remaining filter that casts from VARCHAR the same way.
+// The Iceberg data source shares the Hive constructor: a remaining filter
+// that casts from VARCHAR runs in the cuDF reader with the CPU's semantics, a
+// TRY_CAST of a string that spells no value giving NULL (Patch 126; Patch 42's
+// textual guard refused every such filter).
 TEST_F(CudfIcebergReadTest, remainingFilterCastFromVarchar) {
   auto rowType = ROW({"c0"}, {VARCHAR()});
   auto dataFile = TempFilePath::create();
@@ -2280,11 +2300,37 @@ TEST_F(CudfIcebergReadTest, remainingFilterCastFromVarchar) {
                   .endTableScan()
                   .planNode();
 
+  AssertQueryBuilder(plan)
+      .splits(makeIcebergSplits(dataFile->getPath()))
+      .assertResults(
+          makeRowVector({"c0"}, {makeFlatVector<std::string>({"1.5"})}));
+}
+
+// The Iceberg connector runs no plan-time check of the remaining filter, so
+// the data source's own guard names what the cuDF reader cannot evaluate
+// (Patch 126), ahead of the compile that would otherwise fail.
+TEST_F(CudfIcebergReadTest, remainingFilterWithoutCudfEvaluatorIsUnsupported) {
+  auto rowType = ROW({"c0"}, {VARCHAR()});
+  auto dataFile = TempFilePath::create();
+  writeToFile(
+      dataFile->getPath(),
+      makeRowVector({"c0"}, {makeFlatVector<std::string>({"1.5", "x"})}));
+
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .connectorId(kCudfIcebergConnectorId)
+                  .outputType(rowType)
+                  .dataColumns(rowType)
+                  .remainingFilter("levenshtein_distance(c0, 'x') < 2")
+                  .endTableScan()
+                  .planNode();
+
   VELOX_ASSERT_UNSUPPORTED_THROW(
       AssertQueryBuilder(plan)
           .splits(makeIcebergSplits(dataFile->getPath()))
           .copyResults(pool()),
-      "Remaining filter with a cast from VARCHAR is not supported");
+      "Remaining filter cannot be evaluated by the cuDF reader (no cuDF "
+      "evaluator for");
 }
 
 /// A remaining filter is allowed with positional deletes

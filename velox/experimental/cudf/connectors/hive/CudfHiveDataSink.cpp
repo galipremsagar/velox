@@ -29,6 +29,7 @@
 #include "velox/exec/OperatorUtils.h"
 
 #include <cudf/copying.hpp>
+#include <cudf/io/data_sink.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/table/table.hpp>
@@ -37,6 +38,10 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 
 using facebook::velox::common::testutil::TestValue;
 
@@ -47,6 +52,7 @@ namespace {
 std::unordered_map<LocationHandle::TableType, std::string> tableTypeNames() {
   return {
       {LocationHandle::TableType::kNew, "kNew"},
+      {LocationHandle::TableType::kExisting, "kExisting"},
   };
 }
 
@@ -74,6 +80,68 @@ uint64_t getFinishTimeSliceLimitMsFromCudfHiveConfig(
 std::string makeUuid() {
   return boost::lexical_cast<std::string>(boost::uuids::random_generator()());
 }
+
+// Patch 31: strips a 'file:' scheme so the path can be opened directly;
+// patch 31b: 'file://<authority>/path' keeps only the absolute path part (the
+// connector only admits an empty or 'localhost' authority).
+std::string localPath(const std::string& path) {
+  if (path.rfind("file://", 0) == 0) {
+    const auto rest = path.substr(7);
+    const auto slash = rest.find('/');
+    return slash == std::string::npos ? std::string("/") : rest.substr(slash);
+  }
+  if (path.rfind("file:", 0) == 0) {
+    return path.substr(5);
+  }
+  return path;
+}
+
+// Patch 31: cudf data sink over a local file that counts the bytes and the
+// time spent in writes so the data sink can report them (TableWriter stats,
+// PartitionUpdate.fileSize); cudf's own file sink exposes neither.
+class CountingFileSink : public cudf::io::data_sink {
+ public:
+  explicit CountingFileSink(const std::string& path)
+      : path_(path), out_(path, std::ios::binary | std::ios::trunc) {
+    VELOX_CHECK(out_.is_open(), "Cannot open {} for writing", path);
+  }
+
+  void host_write(const void* data, size_t size) override {
+    const auto start = std::chrono::steady_clock::now();
+    out_.write(
+        static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    VELOX_CHECK(out_.good(), "Write of {} bytes failed", size);
+    bytes_ += size;
+    ioTimeUs_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                     std::chrono::steady_clock::now() - start)
+                     .count();
+  }
+
+  void flush() override {
+    out_.flush();
+    // Patch 31b: the footer and trailer sit in the stream buffer until here.
+    VELOX_CHECK(out_.good(), "Flush of {} failed", path_);
+  }
+
+  size_t bytes_written() override {
+    return bytes_;
+  }
+
+  int64_t ioTimeUs() const {
+    return ioTimeUs_;
+  }
+
+  void close() {
+    out_.close();
+    VELOX_CHECK(!out_.fail(), "Close of {} failed", path_);
+  }
+
+ private:
+  const std::string path_;
+  std::ofstream out_;
+  size_t bytes_{0};
+  int64_t ioTimeUs_{0};
+};
 
 cudf::io::compression_type getCompressionType(
     facebook::velox::common::CompressionKind name) {
@@ -153,26 +221,119 @@ CudfHiveDataSink::CudfHiveDataSink(
   }
 }
 
+CudfHiveDataSink::~CudfHiveDataSink() {
+  // Patch 31d: reached only when the sink was neither closed nor aborted
+  // (task torn down while the writer was open). cudf's writer destructor
+  // would finalise the file through fileSink_ on its own; do it here while
+  // the sink is alive, and leak the writer if finalising fails - destroying
+  // it would call close() again from a destructor and abort the process.
+  if (writer_ == nullptr) {
+    return;
+  }
+  LOG(WARNING) << "CudfHiveDataSink destroyed with an open writer ("
+               << writeFilePath_ << "); finalising and removing the file";
+  try {
+    writer_->close();
+    writer_.reset();
+  } catch (...) {
+    (void)writer_.release();
+    (void)fileSink_.release();
+    return;
+  }
+  try {
+    if (fileSink_ != nullptr) {
+      fileSink_->flush();
+    }
+  } catch (...) {
+  }
+  fileSink_.reset();
+  if (!writeFilePath_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(writeFilePath_, ec);
+  }
+}
+
 void CudfHiveDataSink::appendData(RowVectorPtr input) {
   checkRunning();
+  if (input->size() == 0) {
+    return;
+  }
 
-  // Convert the input RowVectorPtr to cudf::table
-  auto stream = cudfGlobalStreamPool().get_stream();
-  auto cudfInput =
-      with_arrow::toCudfTable(input, input->pool(), stream, get_temp_mr());
-  stream.sync();
+  // Patch 31: a device-resident batch (CudfVector, handed over unchanged by
+  // exec::TableWriter when the GPU operator adapter accepted this write) is
+  // written as is; a host batch is converted first (the original path).
+  auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input);
+  cuda::stream_ref stream = cudfInput != nullptr
+      ? cudfInput->stream()
+      : cuda::stream_ref(cudfGlobalStreamPool().get_stream());
+  std::unique_ptr<cudf::table> converted;
+  cudf::table_view view;
+  if (cudfInput != nullptr) {
+    view = cudfInput->getTableView();
+  } else {
+    // Patch 31c: host batches from CPU (fallback) operators may be lazy,
+    // dictionary- or constant-encoded; the Arrow bridge wants flat vectors.
+    input->loadedVector();
+    VectorPtr flat = input;
+    BaseVector::flattenVector(flat);
+    auto flatInput = std::dynamic_pointer_cast<RowVector>(flat);
+    VELOX_CHECK_NOT_NULL(flatInput, "Flattened input is not a RowVector");
+    converted = with_arrow::toCudfTable(
+        flatInput, flatInput->pool(), stream, get_temp_mr());
+    VELOX_CHECK_NOT_NULL(
+        converted, "Failed to convert input RowVectorPtr to cudf::table");
+    view = converted->view();
+  }
+  writeTable(view, stream, input->estimateFlatSize(), input->size());
+}
+
+void CudfHiveDataSink::appendDeviceData(
+    RowVectorPtr input,
+    const std::vector<column_index_t>& inputMapping) {
+  checkRunning();
+  if (input->size() == 0) {
+    return;
+  }
+  auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input);
   VELOX_CHECK_NOT_NULL(
-      cudfInput, "Failed to convert input RowVectorPtr to cudf::table");
+      cudfInput,
+      "appendDeviceData expects a device-resident (CudfVector) input");
+  const auto view = cudfInput->getTableView();
+  // Patch 31e: select the columns in target order (no copy).
+  std::vector<cudf::column_view> columns;
+  columns.reserve(inputMapping.size());
+  for (const auto idx : inputMapping) {
+    VELOX_CHECK_LT(
+        static_cast<int32_t>(idx),
+        view.num_columns(),
+        "Writer input mapping out of range");
+    columns.push_back(view.column(idx));
+  }
+  writeTable(
+      cudf::table_view(columns),
+      cudfInput->stream(),
+      input->estimateFlatSize(),
+      input->size());
+}
+
+void CudfHiveDataSink::writeTable(
+    const cudf::table_view& view,
+    cuda::stream_ref stream,
+    uint64_t inputBytes,
+    vector_size_t numRows) {
+  // The writer runs on the stream it was created with; make the batch visible
+  // to it before writing.
+  stream.sync();
 
   // Check if the writer doesn't already exist
   if (writer_ == nullptr) {
-    writer_ = createCudfWriter(cudfInput->view(), stream);
+    writer_ = createCudfWriter(view, stream);
   }
 
   // Write the table to the sink
-  writer_->write(cudfInput->view());
-  writerInfo_->inputSizeInBytes += input->estimateFlatSize();
-  writerInfo_->numWrittenRows += input->size();
+  writer_->write(view);
+  writerInfo_->inputSizeInBytes += inputBytes;
+  writerInfo_->numWrittenRows += numRows;
 }
 
 std::unique_ptr<cudf::io::chunked_parquet_writer>
@@ -192,19 +353,31 @@ CudfHiveDataSink::createCudfWriter(
       ? fmt::format("{}{}", makeUuid(), ".parquet")
       : locationHandle->targetFileName();
 
+  // Patch 31: append when Presto writes into an existing table directory, and
+  // write into the staging directory (writePath) when one is in use.
+  const auto updateMode =
+      locationHandle->tableType() == LocationHandle::TableType::kExisting
+      ? CudfHiveWriterParameters::UpdateMode::kAppend
+      : CudfHiveWriterParameters::UpdateMode::kNew;
   auto writerParameters = CudfHiveWriterParameters(
-      CudfHiveWriterParameters::UpdateMode::kNew,
+      updateMode,
       targetFileName,
-      locationHandle->targetPath());
-
-  const auto writePath = fs::path(writerParameters.writeDirectory()) /
-      writerParameters.writeFileName();
+      locationHandle->targetPath(),
+      std::nullopt,
+      locationHandle->writePath());
 
   makeWriterOptions(writerParameters);
 
   // Create writer options for the given sink
-  const auto sinkInfo = cudf::io::sink_info(
-      fmt::format("{}/{}", locationHandle->targetPath(), targetFileName));
+  // Patch 31: write through a byte-counting local file sink (only local
+  // locations reach this data sink, see CudfHiveConnector::canUseCudfDataSink).
+  const auto writeDirectory = localPath(writerParameters.writeDirectory());
+  std::filesystem::create_directories(writeDirectory);
+  writeFilePath_ =
+      (std::filesystem::path(writeDirectory) / writerParameters.writeFileName())
+          .string();
+  fileSink_ = std::make_unique<CountingFileSink>(writeFilePath_);
+  const auto sinkInfo = cudf::io::sink_info(fileSink_.get());
   auto cudfWriterOptions =
       cudf::io::chunked_parquet_writer_options::builder(sinkInfo)
           .metadata(tableInputMetadata)
@@ -286,7 +459,11 @@ cudf::io::table_input_metadata CudfHiveDataSink::createCudfTableInputMetadata(
 
         // Warn if the mismatch in the number of child cols in CudfHive
         // table_metadata and columnHandles
-        if (colMeta.num_children() != childrenHandles.size()) {
+        // Patch 31d: cudf leaf columns such as strings carry an offsets child
+        // that has no counterpart in the handle; only nested handles are
+        // expected to match.
+        if (!childrenHandles.empty() &&
+            colMeta.num_children() != childrenHandles.size()) {
           LOG(WARNING) << fmt::format(
               "({} vs {}): Unequal number of child columns in CudfHive table_metadata and ColumnHandles",
               colMeta.num_children(),
@@ -301,6 +478,12 @@ cudf::io::table_input_metadata CudfHiveDataSink::createCudfTableInputMetadata(
         }
         // Set this column's name
         colMeta.set_name(columnHandle.name());
+        // Patch 31b: a Velox MAP arrives as a cudf LIST<STRUCT<key, value>>;
+        // mark it so the Parquet writer emits the MAP logical type.
+        if (columnHandle.type() != nullptr &&
+            columnHandle.type()->kind() == TypeKind::MAP) {
+          colMeta.set_list_column_as_map();
+        }
       };
 
   // Set names for all columns and their children
@@ -332,21 +515,23 @@ DataSink::Stats CudfHiveDataSink::stats() const {
     return stats;
   }
 
-  int64_t numWrittenBytes{0};
-  int64_t writeIOTimeUs{0};
-
-  numWrittenBytes += ioStatistics_->rawBytesWritten();
-  writeIOTimeUs += ioStatistics_->writeIOTimeUs();
-
-  stats.numWrittenBytes = numWrittenBytes;
-  stats.writeIOTimeUs = writeIOTimeUs;
+  // Patch 31: the counting file sink is the source of truth for bytes and
+  // time; ioStatistics_ only exists once rows were appended.
+  refreshIoStats();
+  stats.numWrittenBytes = writtenBytes_ +
+      (ioStatistics_ != nullptr ? ioStatistics_->rawBytesWritten() : 0);
+  stats.writeIOTimeUs = writeIoTimeUs_ +
+      (ioStatistics_ != nullptr ? ioStatistics_->writeIOTimeUs() : 0);
 
   if (state_ != State::kClosed) {
     return stats;
   }
 
+  // Patch 31: a sink that never received rows wrote no file.
+  if (writerInfo_ == nullptr) {
+    return stats;
+  }
   stats.numWrittenFiles = 1;
-  VELOX_CHECK_NOT_NULL(writerInfo_);
   if (!writerInfo_->spillStats->empty()) {
     stats.spillStats += *writerInfo_->spillStats;
   }
@@ -384,8 +569,8 @@ void CudfHiveDataSink::checkStateTransition(State oldState, State newState) {
 }
 
 bool CudfHiveDataSink::finish() {
-  VELOX_CHECK_NOT_NULL(writer_, "CudfHiveDataSink has no writer");
-
+  // Patch 31: the writer only exists once rows were appended; a writer task
+  // that received no rows finishes without a file.
   setState(State::kFinishing);
   return true;
 }
@@ -395,22 +580,31 @@ std::vector<std::string> CudfHiveDataSink::close() {
   closeInternal();
 
   std::vector<std::string> partitionUpdates{};
+  // Patch 31: no rows appended -> no file -> nothing to commit.
+  if (writerInfo_ == nullptr) {
+    return partitionUpdates;
+  }
 
   partitionUpdates.reserve(1);
-  VELOX_CHECK_NOT_NULL(writerInfo_);
+  const auto& parameters = writerInfo_->writerParameters;
   // clang-format off
+    // Patch 31: Presto's PartitionUpdate needs 'name' and 'updateMode'; the
+    // sizes come from the counting file sink.
     auto partitionUpdateJson = folly::toJson(
      folly::dynamic::object
-        ("writePath", writerInfo_->writerParameters.writeDirectory())
-        ("targetPath", writerInfo_->writerParameters.targetDirectory())
+        ("name", "")
+        ("updateMode",
+          CudfHiveWriterParameters::updateModeToString(parameters.updateMode()))
+        ("writePath", parameters.writeDirectory())
+        ("targetPath", parameters.targetDirectory())
         ("fileWriteInfos", folly::dynamic::array(
           folly::dynamic::object
-            ("writeFileName", writerInfo_->writerParameters.writeFileName())
-            ("targetFileName", writerInfo_->writerParameters.targetFileName())
-            ("fileSize", ioStatistics_->rawBytesWritten())))
+            ("writeFileName", parameters.writeFileName())
+            ("targetFileName", parameters.targetFileName())
+            ("fileSize", writtenBytes_)))
         ("rowCount", writerInfo_->numWrittenRows)
         ("inMemoryDataSizeInBytes", writerInfo_->inputSizeInBytes)
-        ("onDiskDataSizeInBytes", ioStatistics_->rawBytesWritten())
+        ("onDiskDataSizeInBytes", writtenBytes_)
         ("containsNumberedFileNames", true));
   // clang-format on
   partitionUpdates.emplace_back(partitionUpdateJson);
@@ -419,24 +613,70 @@ std::vector<std::string> CudfHiveDataSink::close() {
 }
 
 void CudfHiveDataSink::abort() {
-  setState(State::kAborted);
-  closeInternal();
+  // Patch 31d: abort is terminal; it never throws and never destroys a writer
+  // whose close() failed (closeInternal leaked it already).
+  state_ = State::kAborted;
+  // Patch 31b: finalising the cudf writer may itself fail (the abort is often
+  // the consequence of a CUDA error or an out-of-memory); the partial file
+  // must go regardless.
+  try {
+    closeInternal();
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "CudfHiveDataSink::abort: closing the writer failed: "
+                 << e.what();
+    (void)writer_.release();
+    (void)fileSink_.release();
+  } catch (...) {
+    (void)writer_.release();
+    (void)fileSink_.release();
+  }
+  // Patch 31: drop the partially written file.
+  if (!writeFilePath_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(writeFilePath_, ec);
+  }
 }
 
 void CudfHiveDataSink::closeInternal() {
   VELOX_CHECK_NE(state_, State::kRunning);
   VELOX_CHECK_NE(state_, State::kFinishing);
-  VELOX_CHECK_NOT_NULL(writer_, "CudfHiveDataSink has no writer");
-
   TestValue::adjust(
       "facebook::velox::connector::hive::CudfHiveDataSink::closeInternal",
       this);
 
-  // Close cudf writer
-  writer_->close();
+  // Patch 31: the writer and the file sink only exist once rows were
+  // appended; keep the IO totals before the sink goes away.
+  if (writer_ != nullptr) {
+    // Close cudf writer (writes the footer). Patch 31d: a writer whose close()
+    // failed is leaked on purpose - destroying it would call close() again
+    // from its destructor and abort the worker.
+    try {
+      writer_->close();
+    } catch (...) {
+      (void)writer_.release();
+      (void)fileSink_.release();
+      throw;
+    }
+    writer_.reset();
+  }
+  if (fileSink_ != nullptr) {
+    fileSink_->flush();
+    refreshIoStats();
+    if (auto* counting = dynamic_cast<CountingFileSink*>(fileSink_.get())) {
+      counting->close();
+    }
+    fileSink_.reset();
+  }
+}
 
-  // Reset the unique pointers to Cudf writer and options
-  writer_.reset();
+void CudfHiveDataSink::refreshIoStats() const {
+  if (fileSink_ == nullptr) {
+    return;
+  }
+  writtenBytes_ = static_cast<int64_t>(fileSink_->bytes_written());
+  if (auto* counting = dynamic_cast<const CountingFileSink*>(fileSink_.get())) {
+    writeIoTimeUs_ = counting->ioTimeUs();
+  }
 }
 
 std::shared_ptr<memory::MemoryPool> CudfHiveDataSink::createWriterPool() {
@@ -554,8 +794,9 @@ void CudfHiveInsertTableHandle::registerSerDe() {
 
 std::string LocationHandle::toString() const {
   return fmt::format(
-      "LocationHandle [targetPath: {}, tableType: {},",
+      "LocationHandle [targetPath: {}, writePath: {}, tableType: {},",
       targetPath_,
+      writePath_,
       tableTypeName(tableType_));
 }
 
@@ -563,6 +804,7 @@ folly::dynamic LocationHandle::serialize() const {
   folly::dynamic obj = folly::dynamic::object;
   obj["name"] = "LocationHandle";
   obj["targetPath"] = targetPath_;
+  obj["writePath"] = writePath_;
   obj["tableType"] = tableTypeName(tableType_);
   return obj;
 }
@@ -570,7 +812,10 @@ folly::dynamic LocationHandle::serialize() const {
 LocationHandlePtr LocationHandle::create(const folly::dynamic& obj) {
   auto targetPath = obj["targetPath"].asString();
   auto tableType = tableTypeFromName(obj["tableType"].asString());
-  return std::make_shared<LocationHandle>(targetPath, tableType);
+  // Patch 31: writePath defaults to targetPath for older serialized handles.
+  const std::string writePath =
+      obj.count("writePath") > 0 ? obj["writePath"].asString() : targetPath;
+  return std::make_shared<LocationHandle>(targetPath, tableType, "", writePath);
 }
 
 } // namespace facebook::velox::cudf_velox::connector::hive

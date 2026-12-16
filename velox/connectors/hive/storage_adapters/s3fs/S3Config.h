@@ -29,6 +29,8 @@ class ConfigBase;
 
 namespace facebook::velox::filesystems {
 
+enum class S3DirectReceiveMode;
+
 /// Build config required to initialize an S3FileSystem instance.
 /// All s3 options can be set on a per-bucket basis.
 /// The bucket-specific option is set by replacing the s3. prefix on an option
@@ -90,6 +92,8 @@ class S3Config {
     kIMDSEnabled,
     kMultipartMinPartSize,
     kUseFips,
+    kAdaptiveTcpMss,
+    kDirectReceiveMode,
     kEnd
   };
 
@@ -120,8 +124,11 @@ class S3Config {
              std::make_pair("connect-timeout", std::nullopt)},
             {Keys::kSocketTimeout,
              std::make_pair("socket-timeout", std::nullopt)},
-            {Keys::kMaxConnections,
-             std::make_pair("max-connections", std::nullopt)},
+            // The AWS SDK keeps 25 connections per client when this is not
+            // set. The scans of a worker then queue their reads on them: a
+            // cold replay of the SEP workload took 46 s with 25 and 29 s
+            // with 256 (2026-12-03).
+            {Keys::kMaxConnections, std::make_pair("max-connections", "256")},
             {Keys::kMaxAttempts, std::make_pair("max-attempts", std::nullopt)},
             {Keys::kRetryMode, std::make_pair("retry-mode", std::nullopt)},
             {Keys::kUseProxyFromEnv,
@@ -132,6 +139,10 @@ class S3Config {
             {Keys::kMultipartMinPartSize,
              std::make_pair("min-part-size", "10MB")},
             {Keys::kUseFips, std::make_pair("use-fips", std::nullopt)},
+            {Keys::kAdaptiveTcpMss,
+             std::make_pair("adaptive-tcp-mss-enabled", "false")},
+            {Keys::kDirectReceiveMode,
+             std::make_pair("direct-receive-mode", "disabled")},
         };
     return config;
   }
@@ -286,6 +297,20 @@ class S3Config {
   }
 
   size_t minPartSize() const;
+
+  /// Observe successful S3 responses and avoid reusing standard-MTU TCP
+  /// connections only after this process proves a jumbo path on the same
+  /// local address. The transport retains a bounded standard-MTU fallback.
+  bool adaptiveTcpMss() const {
+    return folly::to<bool>(config_.find(Keys::kAdaptiveTcpMss)->second.value());
+  }
+
+  /// Returns the configured direct-receive policy before transport resolution.
+  S3DirectReceiveMode directReceiveMode() const;
+
+  /// Resolves transport-dependent policy. Plain HTTP maps PREFERRED to
+  /// CALLER_BUFFER and rejects REQUIRED.
+  S3DirectReceiveMode effectiveDirectReceiveMode() const;
 
  private:
   std::unordered_map<Keys, std::optional<std::string>> config_;
