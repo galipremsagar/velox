@@ -31,6 +31,8 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <cuda/numeric>
+
 namespace facebook::velox::cudf_velox {
 
 namespace {
@@ -55,6 +57,19 @@ RowVectorPtr mergeRowVectors(
     copyCount += result->size();
   }
   return copy;
+}
+
+// A scalar constant stores one value, but toCudfTable flattens it to every
+// row. Complex constants already use the size of their underlying vector.
+uint64_t estimateFlatBytes(const RowVector& input) {
+  auto bytes = input.estimateFlatSize();
+  for (const auto& child : input.children()) {
+    if (child->size() > 1 && child->isConstantEncoding() &&
+        child->wrappedVector() == child.get()) {
+      bytes += (child->size() - 1) * child->retainedSize();
+    }
+  }
+  return bytes;
 }
 
 cudf::size_type preferredGpuBatchSizeRows(
@@ -125,7 +140,7 @@ void CudfFromVelox::doAddInput(RowVectorPtr input) {
     inputs_.push_back(input);
     currentOutputSize_ += input->size();
     if (targetBytes_ > 0) {
-      bufferedBytes_ += input->estimateFlatSize();
+      bufferedBytes_ += estimateFlatBytes(*input);
     }
   }
 }
@@ -143,18 +158,17 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
     return nullptr;
   }
 
-  // Select inputs that don't exceed the max vector size limit
+  // Leave the first input that would overflow vector_size_t for the next
+  // transfer. Only subtract the rows actually transferred.
   std::vector<RowVectorPtr> selectedInputs;
   vector_size_t totalSize = 0;
-  auto const maxVectorSize = std::numeric_limits<vector_size_t>::max();
-
   for (const auto& input : inputs_) {
-    if (input->size() <= maxVectorSize - totalSize) {
-      selectedInputs.push_back(input);
-      totalSize += input->size();
-    } else {
+    const auto sum = cuda::add_overflow(totalSize, input->size());
+    if (sum.overflow) {
       break;
     }
+    totalSize = sum.value;
+    selectedInputs.push_back(input);
   }
 
   // Combine selected RowVectors into a single RowVector
@@ -167,7 +181,7 @@ RowVectorPtr CudfFromVelox::doGetOutput() {
     // Usually empty. The vector size limit can leave whole inputs buffered.
     bufferedBytes_ = 0;
     for (const auto& remaining : inputs_) {
-      bufferedBytes_ += remaining->estimateFlatSize();
+      bufferedBytes_ += estimateFlatBytes(*remaining);
     }
   }
 
