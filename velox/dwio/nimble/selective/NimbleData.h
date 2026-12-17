@@ -56,6 +56,13 @@ class NimbleData : public velox::dwio::common::FormatData {
   /// which holds the nulls, and returns 0.
   uint64_t skipNulls(uint64_t numValues, bool nullsOnly) override;
 
+  /// Decodes the nulls of the next 'numValues' rows, as readNulls() does, into
+  /// a buffer that this object reuses across calls. Returns null if the column
+  /// has no nulls. The result is valid until the next call. For a list or map,
+  /// getPreloadedValues() then holds the lengths of these rows, so its skip
+  /// sums the lengths of the non-null rows without decoding anything else.
+  const uint64_t* readSkippedNulls(velox::vector_size_t numValues);
+
   uint64_t skip(uint64_t numValues) final {
     return skipNulls(numValues, false);
   }
@@ -205,10 +212,13 @@ class NimbleData : public velox::dwio::common::FormatData {
   ChunkedDecoder* nullsOnlyDecoder_{nullptr};
   std::unique_ptr<ChunkedDecoder> nullsDecoder_;
   velox::BufferPtr inMap_;
+  // Nulls that readSkippedNulls() decodes, kept to reuse the buffer.
+  velox::BufferPtr skippedNulls_;
 };
 
 class NimbleParams : public velox::dwio::common::FormatParams {
  public:
+  /// 'nimbleType' must outlive the params, as a type of the file schema does.
   NimbleParams(
       velox::memory::MemoryPool& pool,
       velox::dwio::common::SplitStats& stats,
@@ -238,10 +248,21 @@ class NimbleParams : public velox::dwio::common::FormatParams {
         generateLazyChildren_{generateLazyChildren},
         lazyColumnIo_(lazyColumnIo) {}
 
+  /// Rejects a temporary 'nimbleType', which the params would refer to after
+  /// it is destroyed.
+  template <typename... Args>
+  NimbleParams(
+      velox::memory::MemoryPool& pool,
+      velox::dwio::common::SplitStats& stats,
+      std::shared_ptr<const Type>&& nimbleType,
+      Args&&... args) = delete;
+
   std::unique_ptr<velox::dwio::common::FormatData> toFormatData(
       const std::shared_ptr<const velox::dwio::common::TypeWithId>& /*type*/,
       const velox::common::ScanSpec& /*scanSpec*/) override;
 
+  /// Returns the params of a child column of type 'type', which must outlive
+  /// them, as a type of the file schema does.
   NimbleParams makeChildParams(const std::shared_ptr<const Type>& type) {
     NimbleParams childParams(
         pool(),
@@ -260,6 +281,10 @@ class NimbleParams : public velox::dwio::common::FormatParams {
         generateLazyChildren_);
     return childParams;
   }
+
+  /// Rejects a temporary 'type', which the params would refer to after it is
+  /// destroyed.
+  NimbleParams makeChildParams(std::shared_ptr<const Type>&& type) = delete;
 
   const std::shared_ptr<const Type>& nimbleType() const {
     return nimbleType_;
@@ -327,7 +352,10 @@ class NimbleParams : public velox::dwio::common::FormatParams {
   }
 
  private:
-  const std::shared_ptr<const Type> nimbleType_;
+  // Refers to a type of the file schema, which outlives the params like
+  // 'streams_' and 'encodingFactory_' do. Holds no reference count, because
+  // the readers make and drop child params for each FlatMap key of each stripe.
+  const std::shared_ptr<const Type>& nimbleType_;
   StripeStreams* const streams_{nullptr};
   RowSizeTracker* const rowSizeTracker_{nullptr};
   const bool preserveFlatMapsInMemory_{false};
