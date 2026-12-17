@@ -195,42 +195,37 @@ TEST_F(LocalPartitionTest, hashJoinBuildKeepsWholeBatches) {
                   .localPartition({"pk"})
                   .hashJoin({"pk"}, {"k"}, buildPlan, "", {"pk", "v"})
                   .planNode();
-  for (const bool disableCompaction : {false, true}) {
-    SCOPED_TRACE(disableCompaction);
-    AssertQueryBuilder query(plan, duckDbQueryRunner_);
-    if (disableCompaction) {
-      query.config("velox.cudf.drop_null_build_keys", "false");
-    }
-    const auto task =
-        query.maxDrivers(4)
-            .config(core::QueryConfig::kMaxLocalExchangePartitionCount, "4")
-            .assertResults(
-                "SELECT pk, v + 1 FROM p JOIN b ON pk = k WHERE v > 10");
-    int64_t buildBatches = 0;
-    int64_t dropped = 0;
-    int64_t probeBatches = 0;
-    for (const auto& pipeline : task->taskStats().pipelineStats) {
-      for (const auto& op : pipeline.operatorStats) {
-        if (op.operatorType == "CudfHashJoinBuild") {
-          EXPECT_EQ(op.numDrivers, 4);
-          buildBatches += op.inputVectors;
-          auto it = op.runtimeStats.find("droppedNullKeyRows");
-          if (it != op.runtimeStats.end()) {
-            dropped += it->second.sum;
-          }
-        } else if (op.operatorType == "CudfHashJoinProbe") {
-          EXPECT_EQ(op.numDrivers, 4);
-          probeBatches += op.inputVectors;
+  AssertQueryBuilder query(plan, duckDbQueryRunner_);
+  const auto task =
+      query.maxDrivers(4)
+          .config(core::QueryConfig::kMaxLocalExchangePartitionCount, "4")
+          .assertResults(
+              "SELECT pk, v + 1 FROM p JOIN b ON pk = k WHERE v > 10");
+  int64_t buildBatches = 0;
+  int64_t dropped = 0;
+  int64_t probeBatches = 0;
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      if (op.operatorType == "CudfHashJoinBuild") {
+        EXPECT_EQ(op.numDrivers, 4);
+        buildBatches += op.inputVectors;
+        auto it = op.runtimeStats.find("droppedNullKeyRows");
+        if (it != op.runtimeStats.end()) {
+          dropped += it->second.sum;
         }
+      } else if (op.operatorType == "CudfHashJoinProbe") {
+        EXPECT_EQ(op.numDrivers, 4);
+        probeBatches += op.inputVectors;
       }
     }
-    // The build consumes the producer's single batch. The probe still sees
-    // the hash partition's four batches, one per local driver.
-    EXPECT_EQ(buildBatches, 1);
-    EXPECT_EQ(probeBatches, 4);
-    // Multiples of three in [11, 999] have a null key.
-    EXPECT_EQ(dropped, disableCompaction ? 0 : 330);
   }
+  // The build consumes the producer's single batch. The probe still sees
+  // the hash partition's four batches, one per local driver.
+  EXPECT_EQ(buildBatches, 1);
+  EXPECT_EQ(probeBatches, 4);
+  // One build batch already fits. A parallel exchange alone does not
+  // justify copying the rows with non-null keys.
+  EXPECT_EQ(dropped, 0);
 }
 
 TEST_F(LocalPartitionTest, hashAfterRemoteHashUsesAllLocalDrivers) {

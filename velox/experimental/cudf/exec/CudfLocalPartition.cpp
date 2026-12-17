@@ -43,13 +43,22 @@ bool isAnyOf(const Base* p) {
   return ((dynamic_cast<const Deriveds*>(p) != nullptr) || ...);
 }
 
+// The build drivers combine their inputs. Intervening filters and
+// projections do not depend on key partitioning.
 bool feedsHashJoinBuild(
     const core::PlanNode& root,
     const core::LocalPartitionNode* partition) {
   return core::PlanNode::findFirstNode(&root, [&](const core::PlanNode* node) {
            const auto* join = node->as<core::HashJoinNode>();
-           return join &&
-               CudfLocalPartition::hashJoinBuildPartition(*join) == partition;
+           if (!join) {
+             return false;
+           }
+           auto* build = join->sources()[1].get();
+           while (build->is<core::ProjectNode>() ||
+                  build->is<core::FilterNode>()) {
+             build = build->sources()[0].get();
+           }
+           return build == partition;
          }) != nullptr;
 }
 
@@ -62,24 +71,6 @@ int64_t retainedBytes(const CudfVector& vector) {
   return static_cast<int64_t>(bytes);
 }
 } // namespace
-
-const core::LocalPartitionNode* CudfLocalPartition::hashJoinBuildPartition(
-    const core::HashJoinNode& join) {
-  // All build drivers combine their inputs. Intervening filters and
-  // projections do not need the batches to be partitioned by key.
-  const auto* build = join.sources()[1].get();
-  while (build->is<core::ProjectNode>() || build->is<core::FilterNode>()) {
-    build = build->sources()[0].get();
-  }
-  const auto* partition = build->as<core::LocalPartitionNode>();
-  if (partition &&
-      partition->type() == core::LocalPartitionNode::Type::kRepartition &&
-      dynamic_cast<const exec::HashPartitionFunctionSpec*>(
-          &partition->partitionFunctionSpec())) {
-    return partition;
-  }
-  return nullptr;
-}
 
 bool CudfLocalPartition::shouldReplace(
     const std::shared_ptr<const core::LocalPartitionNode>& planNode) {
@@ -134,6 +125,7 @@ CudfLocalPartition::CudfLocalPartition(
       &planNode->partitionFunctionSpec());
 
   if (hashFunctionSpec && numPartitions_ > 1 &&
+      planNode->type() == core::LocalPartitionNode::Type::kRepartition &&
       feedsHashJoinBuild(*ctx->task->planFragment().planNode, planNode.get())) {
     // Distribute whole batches instead of hashing and copying each batch
     // into one batch per driver.

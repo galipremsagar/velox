@@ -27,6 +27,9 @@
 
 namespace facebook::velox::cudf_velox {
 
+/// Row limit used when combining cuDF batches.
+size_t maxBatchRows();
+
 // Concatenate a vector of cuDF tables into a single table
 [[nodiscard]] std::unique_ptr<cudf::table> concatenateTables(
     std::vector<std::unique_ptr<cudf::table>> tables,

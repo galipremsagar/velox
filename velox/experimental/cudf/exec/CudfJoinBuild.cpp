@@ -71,8 +71,8 @@ void CudfJoinBuild::doAddInput(RowVectorPtr input) {
 
   auto cudfInput = std::dynamic_pointer_cast<CudfVector>(std::move(input));
   VELOX_CHECK_NOT_NULL(cudfInput);
-  if (auto batch = prepareInput(cudfInput)) {
-    inputs_.push_back(std::move(batch));
+  if (!shouldSkipInput(*cudfInput)) {
+    inputs_.push_back(std::move(cudfInput));
   } else if (inputs_.empty()) {
     // If every row is filtered out, cuDF still checks the build key types
     // against the probe. Preserve the physical schema without retaining the

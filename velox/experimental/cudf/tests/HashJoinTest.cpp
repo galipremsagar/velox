@@ -106,7 +106,7 @@ core::PlanNodePtr countStarOverZeroColumnHashJoinPlan(
 }
 
 TEST_F(HashJoinTest, nullKeysExcludePayload) {
-  // Both keys are null on one row. The null payload on a matching row must
+  // The keys have overlapping nulls. The null payload on a matching row must
   // neither contribute to numNullKeys nor cause the row to be discarded.
   auto probe = makeRowVector(
       {"p", "p1", "p2"},
@@ -119,11 +119,11 @@ TEST_F(HashJoinTest, nullKeysExcludePayload) {
       {"b", "b1", "b2"},
       {makeNullableFlatVector<int32_t>({11, std::nullopt, 13, 14, 15, 16}),
        makeNullableFlatVector<int32_t>(
-           {1, 2, std::nullopt, 3, std::nullopt, 7}),
+           {1, 2, std::nullopt, std::nullopt, std::nullopt, 7}),
        makeNullableFlatVector<int32_t>(
            {10, 20, 30, std::nullopt, std::nullopt, 70})});
   createDuckDbTable("t", {probe});
-  createDuckDbTable("u", {build});
+  createDuckDbTable("u", {build, build});
   for (const auto& [type, sql, dropped] :
        std::vector<std::tuple<core::JoinType, std::string, int>>{
            {core::JoinType::kInner, "INNER", 3},
@@ -136,20 +136,30 @@ TEST_F(HashJoinTest, nullKeysExcludePayload) {
                     .hashJoin(
                         {"p1", "p2"},
                         {"b1", "b2"},
-                        builder.newPlan().values({build}).planNode(),
+                        builder.newPlan().values({build, build}).planNode(),
                         "",
                         {"p", "b"},
                         type)
                     .planNode();
-    for (const bool forceCompaction : {false, true}) {
-      SCOPED_TRACE(forceCompaction);
-      AssertQueryBuilder query(plan, duckDbQueryRunner_);
-      if (forceCompaction) {
-        query.config("velox.cudf.drop_null_build_keys", "true");
-      }
-      const auto task = query.assertResults(
-          fmt::format(
-              "SELECT p, b FROM t {} JOIN u ON p1 = b1 AND p2 = b2", sql));
+    auto& config = cudf_velox::CudfConfig::getInstance();
+    const auto savedMax = config.batchSizeMaxThreshold;
+    SCOPE_EXIT {
+      config.batchSizeMaxThreshold = savedMax;
+    };
+
+    // Each input has three rows with null keys. Six survivors fit the
+    // middle limit exactly. With five they still need two tables, and
+    // with twelve all rows already fit without copying.
+    for (int32_t limit : {5, 6, 12}) {
+      SCOPED_TRACE(limit);
+      config.batchSizeMaxThreshold = limit;
+      const auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "6")
+              .assertResults(
+                  fmt::format(
+                      "SELECT p, b FROM t {} JOIN u ON p1 = b1 AND p2 = b2",
+                      sql));
       int64_t probeNulls = 0;
       int64_t buildNulls = 0;
       int64_t droppedRows = 0;
@@ -167,10 +177,60 @@ TEST_F(HashJoinTest, nullKeysExcludePayload) {
         }
       }
       EXPECT_EQ(probeNulls, 3);
-      EXPECT_EQ(buildNulls, 3);
-      EXPECT_EQ(droppedRows, forceCompaction ? dropped : 0);
+      EXPECT_EQ(buildNulls, 6);
+      EXPECT_EQ(droppedRows, limit == 6 ? 2 * dropped : 0);
     }
   }
+}
+
+TEST_F(HashJoinTest, skipCompactionWhenCopyingOrIndexingIsCostly) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto savedMax = config.batchSizeMaxThreshold;
+  SCOPE_EXIT {
+    config.batchSizeMaxThreshold = savedMax;
+  };
+  const auto probe =
+      makeNamedRowVector("p", makeFlatVector<int32_t>({1, 2, 3, 4, 5}));
+  createDuckDbTable("t", {probe});
+  const auto run = [&](vector_size_t nulls, int32_t limit, bool filter) {
+    config.batchSizeMaxThreshold = limit;
+    auto build = makeRowVector(
+        {"k", "v"},
+        {makeFlatVector<int32_t>(
+             6,
+             [](auto row) { return row + 1; },
+             [nulls](auto row) { return row >= 6 - nulls; }),
+         makeFlatVector<std::string>(
+             6, [](auto row) { return fmt::format("long payload {}", row); })});
+    createDuckDbTable("u", {build, build});
+    PlanBuilder builder;
+    const auto plan =
+        builder.values({probe})
+            .hashJoin(
+                {"p"},
+                {"k"},
+                builder.newPlan().values({build, build}).planNode(),
+                filter ? "p + k > 2" : "",
+                {"p", "v"})
+            .planNode();
+    auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "6")
+            .assertResults(
+                filter ? "SELECT p, v FROM t JOIN u ON p = k AND p + k > 2"
+                       : "SELECT p, v FROM t JOIN u ON p = k");
+    const auto stats =
+        task->taskStats().operatorStats().at("CudfHashJoinBuild");
+    EXPECT_EQ(stats.numNullKeys, 2 * nulls);
+    const auto it = stats.runtimeStats.find("droppedNullKeyRows");
+    return it == stats.runtimeStats.end() ? int64_t{0} : it->second.sum;
+  };
+  // Ten survivors would fit, but removing just two rows copies most of the
+  // input.
+  EXPECT_EQ(run(1, 10, false), 0);
+  // Three null keys per batch leave six survivors in total.
+  EXPECT_EQ(run(3, 6, false), 6);
+  EXPECT_EQ(run(3, 6, true), 0);
 }
 
 TEST_F(HashJoinTest, dropEntireNullBuildBatch) {

@@ -1742,15 +1742,6 @@ Note: These configurations are experimental and subject to change.
      - bool
      - false
      - If true, enable debug printing.
-   * - velox.cudf.drop_null_build_keys
-     - bool
-     - unset
-     - By default, a cuDF hash join discards batches where every row has a null
-       key and compacts partially null batches only behind a parallel local
-       hash exchange. Set this query option to true to compact direct inputs
-       as well, trading an extra copy for lower build memory use. Set it to
-       false to disable both optimizations. Rows that can match or appear in
-       the join result are always preserved.
    * - cudf.log_fallback
      - bool
      - true

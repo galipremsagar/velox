@@ -18,7 +18,6 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfJoinIndices.h"
-#include "velox/experimental/cudf/exec/CudfLocalPartition.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -47,7 +46,9 @@
 #include <cudf/reshape.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/strings/utilities.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
@@ -58,7 +59,9 @@
 #include <algorithm>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <optional>
+#include <utility>
 
 namespace facebook::velox::cudf_velox {
 
@@ -150,63 +153,108 @@ CudfHashJoinBuild::CudfHashJoinBuild(
           joinNode,
           "CudfHashJoinBuild",
           NvtxMethodFlag::kAll),
-      joinNode_(std::move(joinNode)) {
+      joinNode_(std::move(joinNode)),
+      canDropNullKeys_(canDropNullBuildKeys(*joinNode_)) {
   const auto& buildType = joinNode_->sources()[1]->outputType();
   for (const auto& key : joinNode_->rightKeys()) {
     buildKeyIndices_.push_back(buildType->getChildIdx(key->name()));
   }
-  if (!canDropNullBuildKeys(*joinNode_)) {
+}
+
+bool CudfHashJoinBuild::shouldSkipInput(const CudfVector& input) {
+  const auto nullCount = countNullKeys(input, buildKeyIndices_);
+  if (nullCount == 0) {
+    return false;
+  }
+  auto stats = stats_.wlock();
+  stats->numNullKeys += nullCount;
+  if (!canDropNullKeys_ || nullCount != input.size()) {
+    return false;
+  }
+  stats->addRuntimeStat("droppedNullKeyRows", RuntimeCounter(nullCount));
+  return true;
+}
+
+void CudfHashJoinBuild::maybeCombineBuildTables(
+    std::vector<std::unique_ptr<cudf::table>>& tables,
+    cuda::stream_ref stream) {
+  if (!canDropNullKeys_ || tables.size() < 2) {
     return;
   }
 
-  const auto drop = driverCtx->queryConfig().get<bool>(kDropNullBuildKeys);
-  dropAllNullBatches_ = drop.value_or(true);
-  if (drop.has_value()) {
-    compactNullKeys_ = *drop;
-  } else if (
-      const auto* partition =
-          CudfLocalPartition::hashJoinBuildPartition(*joinNode_)) {
-    // Compaction copies the survivors. Pay that cost by default only when
-    // sending whole batches avoided a per-driver hash split and copy.
-    compactNullKeys_ =
-        driverCtx->task
-            ->getLocalExchangeQueues(driverCtx->splitGroupId, partition->id())
-            .size() > 1;
+  // A residual filter or a semi-project can reduce many matching pairs
+  // to a small output. Keep their separate index vectors so a combined
+  // intermediate result cannot overflow cudf::size_type.
+  if (joinNode_->filter() || joinNode_->isLeftSemiProjectJoin()) {
+    return;
   }
-}
 
-CudfVectorPtr CudfHashJoinBuild::prepareInput(CudfVectorPtr input) {
-  const auto nullCount = countNullKeys(*input, buildKeyIndices_);
-  if (nullCount == 0) {
-    return input;
+  // Each probe batch must visit every build table. Only pay for filtering
+  // mixed batches if we can reduce those visits to one. The largest null
+  // count of any key is a lower bound on rows we can remove, even when key
+  // nulls overlap. This check only reads metadata and needs no GPU kernel.
+  const auto limit = maxBatchRows();
+  uint64_t maxKept = 0;
+  uint64_t minDropped = 0;
+  for (const auto& table : tables) {
+    cudf::size_type nulls = 0;
+    for (const auto key : buildKeyIndices_) {
+      nulls = std::max(nulls, table->get_column(key).null_count());
+    }
+    maxKept += table->num_rows() - nulls;
+    if (maxKept > limit) {
+      return;
+    }
+    minDropped += nulls;
   }
-  const bool allNull = nullCount == input->size();
-  const bool drop = allNull ? dropAllNullBatches_ : compactNullKeys_;
-  {
-    auto stats = stats_.wlock();
-    stats->numNullKeys += nullCount;
-    if (drop) {
-      stats->addRuntimeStat("droppedNullKeyRows", RuntimeCounter(nullCount));
+  // Filtering and concatenating both copy the surviving rows. Avoid
+  // copying a majority of the build unless the probe requires one table.
+  const bool requiresSingleTable =
+      joinNode_->isAntiJoin() || joinNode_->isRightSemiFilterJoin();
+  if (minDropped == 0 || (!requiresSingleTable && maxKept > minDropped)) {
+    return;
+  }
+
+  // Fitting the row limit does not guarantee that child offsets fit.
+  // Bound each string column by its original storage and leave nested
+  // payloads in the original tables.
+  for (cudf::size_type i = 0; i < tables.front()->num_columns(); ++i) {
+    const auto type = tables.front()->get_column(i).type();
+    if (cudf::is_fixed_width(type)) {
+      continue;
+    }
+    if (type.id() != cudf::type_id::STRING ||
+        maxKept == std::numeric_limits<cudf::size_type>::max()) {
+      return;
+    }
+    if (!cudf::strings::is_large_strings_enabled()) {
+      uint64_t bytes = 0;
+      for (const auto& table : tables) {
+        bytes += table->get_column(i).alloc_size();
+      }
+      if (std::cmp_greater_equal(
+              bytes, cudf::strings::get_offset64_threshold())) {
+        return;
+      }
     }
   }
-  if (!drop) {
-    return input;
-  }
-  if (allNull) {
-    return nullptr;
-  }
 
-  // Filter on the input stream so the original buffers can be released as
-  // soon as the copy finishes, before the build drivers combine their inputs.
-  const auto stream = input->stream();
-  auto kept = cudf::drop_nulls(
-      input->getTableView(),
-      buildKeyIndices_,
-      stream,
-      withTempMr(get_output_mr()));
-  const auto size = kept->num_rows();
-  return std::make_shared<CudfVector>(
-      input->pool(), input->type(), size, std::move(kept), stream);
+  int64_t removed = 0;
+  for (auto& table : tables) {
+    if (std::ranges::none_of(buildKeyIndices_, [&](const auto key) {
+          return table->get_column(key).has_nulls();
+        })) {
+      continue;
+    }
+    const auto rows = table->num_rows();
+    table = cudf::drop_nulls(
+        table->view(), buildKeyIndices_, stream, withTempMr(get_output_mr()));
+    removed += rows - table->num_rows();
+  }
+  auto combined = concatenateTables(std::move(tables), stream, get_output_mr());
+  tables.clear();
+  tables.push_back(std::move(combined));
+  stats_.wlock()->addRuntimeStat("droppedNullKeyRows", RuntimeCounter(removed));
 }
 
 void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
@@ -233,6 +281,7 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
   for (auto const& tbl : tbls) {
     VELOX_CHECK_NOT_NULL(tbl);
   }
+  maybeCombineBuildTables(tbls, stream);
   if (CudfConfig::getInstance().debugEnabled && !tbls.empty()) {
     VLOG(1) << "Build table number of columns: " << tbls[0]->num_columns();
     for (auto i = 0; i < tbls.size(); i++) {

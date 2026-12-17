@@ -35,7 +35,6 @@
 #include <vector>
 
 namespace facebook::velox::cudf_velox {
-namespace {
 
 size_t maxBatchRows() {
   const auto& cudfConfig = CudfConfig::getInstance();
@@ -48,6 +47,8 @@ size_t maxBatchRows() {
   }
   return static_cast<size_t>(std::numeric_limits<cudf::size_type>::max());
 }
+
+namespace {
 
 vector_size_t checkedVectorSize(size_t rowCount) {
   VELOX_CHECK_LE(

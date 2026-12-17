@@ -56,11 +56,6 @@ class CudfLocalPartition : public CudfOperatorBase {
 
   bool isFinished() override;
 
-  /// Returns the local hash repartition that feeds this join's build through
-  /// only filters and projections, or nullptr if the build has no such input.
-  static const core::LocalPartitionNode* hashJoinBuildPartition(
-      const core::HashJoinNode& join);
-
   static bool shouldReplace(
       const std::shared_ptr<const core::LocalPartitionNode>& planNode);
 
