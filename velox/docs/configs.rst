@@ -1791,11 +1791,6 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - bool
      - false
      - Whether to serialize I/O submission batches to prevent requests from concurrent splits from interleaving.
-   * - cudf.hive.host-row-group-pruning
-     - cudf.hive.host_row_group_pruning
-     - bool
-     - true
-     - Whether the cuDF Hive data source prunes Parquet row groups on the host from footer statistics instead of with cuDF's GPU statistics pass. cuDF's pass still runs for filters the host cannot decide, and always for Iceberg tables; the ``cudfStatsTestedStrides`` runtime stat counts the row groups it tested.
    * - parquet.reader.use-pandas-metadata
      - parquet.reader.use_pandas_metadata
      - bool

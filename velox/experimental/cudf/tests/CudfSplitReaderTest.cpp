@@ -287,49 +287,55 @@ TEST_F(CudfSplitReaderTest, untestedRowGroup) {
   FileHandleFactory fileHandleFactory(
       std::make_unique<FileHandleCache>(1'000),
       std::make_unique<FileHandleGenerator>());
-  // A split of the whole file.
-  auto split =
-      CudfHiveConnectorSplitBuilder(dataFile->getPath())
-          .connectorId(
-              ::facebook::velox::cudf_velox::exec::test::kCudfHiveConnectorId)
-          .build();
-  UntestedRowGroupSplitReader reader(
-      std::move(split),
-      ::facebook::velox::cudf_velox::exec::test::CudfHiveConnectorTestBase::
-          makeTableHandle("parquet_table", rowType),
-      rowType,
-      {"c0"},
-      &fileHandleFactory,
-      ioExecutor_.get(),
-      connectorQueryCtx.get(),
-      std::make_shared<CudfHiveConfig>(properties),
-      std::make_shared<io::IoStatistics>(),
-      std::make_shared<IoStats>(),
-      &filterAst);
-  reader.setHostRowGroupPruning(&hostFilters);
-  dwio::common::RuntimeStats runtimeStats;
-  reader.prepareSplit(runtimeStats);
 
-  // The host is given the first and the third row group and rules both out,
-  // deciding the filter, so cuDF's statistics pass does not run. The cuDF
-  // reader gives the split all three row groups, and the second one is read.
-  EXPECT_THAT(reader.hostRowGroups(), testing::ElementsAre(0, 2));
-  EXPECT_EQ(runtimeStats.skippedStrides, 2);
-  EXPECT_EQ(runtimeStats.processedStrides, 1);
-  EXPECT_EQ(reader.statsTestedStrides(), 0);
+  // Use the same split and predicate for both paths. Only the host reader
+  // gets prepared filters, so the other reader runs cuDF's statistics pass.
+  for (const bool hostPruning : {true, false}) {
+    SCOPED_TRACE(hostPruning);
+    auto split =
+        CudfHiveConnectorSplitBuilder(dataFile->getPath())
+            .connectorId(
+                ::facebook::velox::cudf_velox::exec::test::kCudfHiveConnectorId)
+            .build();
+    UntestedRowGroupSplitReader reader(
+        std::move(split),
+        ::facebook::velox::cudf_velox::exec::test::CudfHiveConnectorTestBase::
+            makeTableHandle("parquet_table", rowType),
+        rowType,
+        {"c0"},
+        &fileHandleFactory,
+        ioExecutor_.get(),
+        connectorQueryCtx.get(),
+        std::make_shared<CudfHiveConfig>(properties),
+        std::make_shared<io::IoStatistics>(),
+        std::make_shared<IoStats>(),
+        &filterAst);
+    if (hostPruning) {
+      reader.setHostRowGroupPruning(&hostFilters);
+    }
+    dwio::common::RuntimeStats runtimeStats;
+    reader.prepareSplit(runtimeStats);
 
-  auto chunk = reader.next(std::numeric_limits<uint64_t>::max());
-  reader.stream().sync();
-  ASSERT_TRUE(chunk.has_value());
-  const auto rows = with_arrow::toVeloxColumn(
-      chunk->table->view(),
-      pool(),
-      rowType,
-      reader.stream(),
-      cudf::get_current_device_resource_ref());
-  reader.stream().sync();
-  facebook::velox::test::assertEqualVectors(vectors[1], rows);
-  EXPECT_FALSE(reader.next(std::numeric_limits<uint64_t>::max()).has_value());
+    // The host sees only the first and third groups and rejects both.
+    // cuDF sees all three. Both paths must read the second group.
+    EXPECT_THAT(reader.hostRowGroups(), testing::ElementsAre(0, 2));
+    EXPECT_EQ(runtimeStats.skippedStrides, 2);
+    EXPECT_EQ(runtimeStats.processedStrides, 1);
+    EXPECT_EQ(reader.statsTestedStrides(), hostPruning ? 0 : 3);
+
+    auto chunk = reader.next(std::numeric_limits<uint64_t>::max());
+    reader.stream().sync();
+    ASSERT_TRUE(chunk.has_value());
+    const auto rows = with_arrow::toVeloxColumn(
+        chunk->table->view(),
+        pool(),
+        rowType,
+        reader.stream(),
+        cudf::get_current_device_resource_ref());
+    reader.stream().sync();
+    facebook::velox::test::assertEqualVectors(vectors[1], rows);
+    EXPECT_FALSE(reader.next(std::numeric_limits<uint64_t>::max()).has_value());
+  }
 }
 
 } // namespace

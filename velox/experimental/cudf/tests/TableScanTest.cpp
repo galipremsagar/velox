@@ -287,22 +287,6 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
         .planNode();
   }
 
-  // Returns a query of 'plan' over 'splits' with the host row-group test
-  // switched on or off, for the caller to run and compare with DuckDB.
-  AssertQueryBuilder hostPruningQuery(
-      const core::PlanNodePtr& plan,
-      const std::vector<
-          std::shared_ptr<facebook::velox::connector::ConnectorSplit>>& splits,
-      bool hostPruning) {
-    AssertQueryBuilder builder(plan, duckDbQueryRunner_);
-    builder.splits(splits).connectorSessionProperty(
-        kCudfHiveConnectorId,
-        cudf_velox::connector::hive::CudfHiveConfig::
-            kHostRowGroupPruningSession,
-        hostPruning ? "true" : "false");
-    return builder;
-  }
-
   static PlanNodeStats getTableScanStats(const std::shared_ptr<Task>& task) {
     return PlanNodeStats::extract(task->taskStats(), "0");
   }
@@ -839,9 +823,7 @@ TEST_F(TableScanTest, abandonPreloadedSplits) {
   latch.wait();
 }
 
-// A filter that no row group can satisfy prunes every row group of the split,
-// leaving no row group passes to read, whether the host test or cuDF's
-// statistics pass rules them out.
+// A filter that rules out every row group leaves no passes to read.
 TEST_F(TableScanTest, filterPrunesAllRowGroups) {
   auto rowType = ROW({"c0"}, {BIGINT()});
   // One row group per vector, all holding values well below the filter bound.
@@ -876,29 +858,18 @@ TEST_F(TableScanTest, filterPrunesAllRowGroups) {
                   .endTableScan()
                   .planNode();
 
-  for (const bool hostPruning : {true, false}) {
-    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    const auto task =
-        hostPruningQuery(
-            plan, makeCudfHiveConnectorSplits({filePath}), hostPruning)
-            .assertResults(
-                fmt::format(
-                    "SELECT c0 FROM tmp WHERE c0 = {}", kUnmatchedValue));
-
-    const auto planStats =
-        PlanNodeStats::extract(task->taskStats(), plan->id());
-    EXPECT_EQ(planStats.outputRows, 0);
-    // cuDF's pass tests the three row groups only when the host test is off.
-    expectStrides(task, 3, 0, hostPruning ? 0 : 3);
-  }
+  const auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .splits(makeCudfHiveConnectorSplits({filePath}))
+          .assertResults(
+              fmt::format("SELECT c0 FROM tmp WHERE c0 = {}", kUnmatchedValue));
+  const auto planStats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  EXPECT_EQ(planStats.outputRows, 0);
+  expectStrides(task, 3, 0, 0);
 }
 
-// The session property switches between the host row-group test and cuDF's
-// statistics pass. Both keep the same row groups, so a scan returns the same
-// rows and reports the same skippedStrides and processedStrides either way,
-// and cuDF's pass tests no row group when the host decides them all.
-// CudfRowGroupPruningTest checks the decisions type by type against cuDF's
-// pass.
+// The host can decide every filter from the footer, so cuDF's statistics
+// pass should run on neither file, even when the filter keeps every group.
 TEST_F(TableScanTest, hostRowGroupPruning) {
   const auto rowType = ROW({{"c0", BIGINT()}, {"c1", DOUBLE()}});
   // One row group per vector; two files.
@@ -949,22 +920,17 @@ TEST_F(TableScanTest, hostRowGroupPruning) {
 
   for (auto& testCase : testCases) {
     const auto plan = tableScanNode(rowType, std::move(testCase.filters));
-    for (const bool hostPruning : {true, false}) {
-      SCOPED_TRACE(
-          fmt::format("{}, host pruning {}", testCase.name, hostPruning));
-      const auto task =
-          hostPruningQuery(
-              plan, makeCudfHiveConnectorSplits(filePaths), hostPruning)
-              .assertResults(
-                  "SELECT c0, c1 FROM tmp WHERE " + testCase.duckDbFilter);
-      // The host decides every filter here, so cuDF's pass runs only when the
-      // host test is off, over the six row groups of the two files.
-      expectStrides(
-          task,
-          testCase.expectedSkippedStrides,
-          6 - testCase.expectedSkippedStrides,
-          hostPruning ? 0 : 6);
-    }
+    SCOPED_TRACE(testCase.name);
+    const auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .splits(makeCudfHiveConnectorSplits(filePaths))
+            .assertResults(
+                "SELECT c0, c1 FROM tmp WHERE " + testCase.duckDbFilter);
+    expectStrides(
+        task,
+        testCase.expectedSkippedStrides,
+        6 - testCase.expectedSkippedStrides,
+        0);
   }
 }
 
@@ -1005,16 +971,13 @@ TEST_F(TableScanTest, hostRowGroupPruningBesideCudf) {
               std::make_unique<common::BigintRange>(10'000, 60'000, false))
           .add("c1", std::make_unique<common::BigintRange>(4, 100, false))
           .build());
-  for (const bool hostPruning : {true, false}) {
-    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    const auto task =
-        hostPruningQuery(
-            plan, makeCudfHiveConnectorSplits({filePath}), hostPruning)
-            .assertResults(
-                "SELECT c0, c1 FROM tmp WHERE c0 BETWEEN 1.0000 AND 6.0000 "
-                "AND c1 BETWEEN 4 AND 100");
-    expectStrides(task, 2, 1, 3);
-  }
+  const auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .splits(makeCudfHiveConnectorSplits({filePath}))
+          .assertResults(
+              "SELECT c0, c1 FROM tmp WHERE c0 BETWEEN 1.0000 AND 6.0000 "
+              "AND c1 BETWEEN 4 AND 100");
+  expectStrides(task, 2, 1, 3);
 }
 
 // A row group belongs to the byte-range split that holds its first byte, the
@@ -1079,33 +1042,24 @@ TEST_F(TableScanTest, hostRowGroupPruningPerSplit) {
       {2, 1, between(3 * kRowsPerGroup + 1, kUpper)},
       {1, 0, "false"},
   };
-  for (const bool hostPruning : {true, false}) {
-    for (size_t index = 0; index < splitCases.size(); ++index) {
-      SCOPED_TRACE(
-          fmt::format("host pruning {}, split {}", hostPruning, index));
-      const auto& [numOwned, numKept, duckDbFilter] = splitCases[index];
-      const auto task =
-          hostPruningQuery(plan, {makeSplit(index)}, hostPruning)
-              .assertResults("SELECT c0 FROM tmp WHERE " + duckDbFilter);
-      // With the host test off, cuDF's pass tests the row groups its own
-      // byte-range rule gives the split.
-      expectStrides(
-          task, numOwned - numKept, numKept, hostPruning ? 0 : numOwned);
-    }
-
-    SCOPED_TRACE(fmt::format("host pruning {}, all splits", hostPruning));
+  for (size_t index = 0; index < splitCases.size(); ++index) {
+    SCOPED_TRACE(index);
+    const auto& [numOwned, numKept, duckDbFilter] = splitCases[index];
     const auto task =
-        hostPruningQuery(
-            plan, {makeSplit(0), makeSplit(1), makeSplit(2)}, hostPruning)
-            .assertResults(
-                "SELECT c0 FROM tmp WHERE " + between(kLower, kUpper));
-    expectStrides(task, 4, 2, hostPruning ? 0 : 6);
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .splits({makeSplit(index)})
+            .assertResults("SELECT c0 FROM tmp WHERE " + duckDbFilter);
+    expectStrides(task, numOwned - numKept, numKept, 0);
   }
+
+  const auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .splits({makeSplit(0), makeSplit(1), makeSplit(2)})
+          .assertResults("SELECT c0 FROM tmp WHERE " + between(kLower, kUpper));
+  expectStrides(task, 4, 2, 0);
 }
 
-// With file column names read as lower case, cuDF's reader finds the column
-// of a table name whatever its case, and so does the host row-group test: a
-// filter on such a column prunes the same row groups either way.
+// Host pruning respects case-insensitive file column lookup.
 TEST_F(TableScanTest, hostRowGroupPruningMixedCaseTableNames) {
   const auto rowType = ROW("C0", BIGINT());
   // Three row groups of three ascending values.
@@ -1124,19 +1078,16 @@ TEST_F(TableScanTest, hostRowGroupPruningMixedCaseTableNames) {
       SubfieldFiltersBuilder()
           .add("C0", std::make_unique<common::BigintRange>(4, 6, false))
           .build());
-  for (const bool hostPruning : {true, false}) {
-    SCOPED_TRACE(fmt::format("host pruning {}", hostPruning));
-    const auto task =
-        hostPruningQuery(
-            plan, makeCudfHiveConnectorSplits({filePath}), hostPruning)
-            .connectorSessionProperty(
-                kCudfHiveConnectorId,
-                facebook::velox::connector::hive::HiveConfig::
-                    kFileColumnNamesReadAsLowerCaseSession,
-                "true")
-            .assertResults("SELECT C0 FROM tmp WHERE C0 BETWEEN 4 AND 6");
-    expectStrides(task, 2, 1, hostPruning ? 0 : 3);
-  }
+  const auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .splits(makeCudfHiveConnectorSplits({filePath}))
+          .connectorSessionProperty(
+              kCudfHiveConnectorId,
+              facebook::velox::connector::hive::HiveConfig::
+                  kFileColumnNamesReadAsLowerCaseSession,
+              "true")
+          .assertResults("SELECT C0 FROM tmp WHERE C0 BETWEEN 4 AND 6");
+  expectStrides(task, 2, 1, 0);
 }
 
 // Table schemas use lowercase names while the file keeps mixed-case names. The

@@ -731,9 +731,7 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
   // Iceberg column is identified by its field id
   // (velox-foundation/velox#20173). Code the two data sources share must not
   // set it.
-  if (!subfieldFilters_.empty() && !remainingFilterRejectsAllRows_ &&
-      cudfHiveConfig_->hostRowGroupPruningSession(
-          connectorQueryCtx_->sessionProperties())) {
+  if (!subfieldFilters_.empty() && !remainingFilterRejectsAllRows_) {
     if (!hostRowGroupPruningFilters_.has_value()) {
       hostRowGroupPruningFilters_ =
           prepareRowGroupPruningFilters(subfieldFilters_, *getTableRowType());
