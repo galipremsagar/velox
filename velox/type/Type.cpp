@@ -376,8 +376,24 @@ const TypePtr& ArrayType::childAt(uint32_t idx) const {
   return elementType();
 }
 
+namespace {
+
+// Treats a null child as free of UNKNOWN, so that RowType's constructor can
+// reject it with its own error.
+bool childContainsUnknown(const TypePtr& child) {
+  return child != nullptr && child->containsUnknown();
+}
+
+bool anyChildContainsUnknown(const std::vector<TypePtr>& children) {
+  return std::any_of(children.begin(), children.end(), childContainsUnknown);
+}
+
+} // namespace
+
 ArrayType::ArrayType(TypePtr child)
-    : child_{std::move(child)}, parameter_{child_} {}
+    : TypeBase<TypeKind::ARRAY>{childContainsUnknown(child)},
+      child_{std::move(child)},
+      parameter_{child_} {}
 
 bool ArrayType::equivalent(const Type& other) const {
   if (&other == this) {
@@ -436,7 +452,9 @@ const char* MapType::nameOf(uint32_t idx) const {
 }
 
 MapType::MapType(TypePtr keyType, TypePtr valueType)
-    : keyType_{std::move(keyType)},
+    : TypeBase<TypeKind::MAP>(
+          childContainsUnknown(keyType) || childContainsUnknown(valueType)),
+      keyType_{std::move(keyType)},
       valueType_{std::move(valueType)},
       parameters_{TypeParameter(keyType_), TypeParameter(valueType_)} {}
 
@@ -497,7 +515,9 @@ std::string namesAndTypesToString(
 } // namespace
 
 RowType::RowType(std::vector<std::string>&& names, std::vector<TypePtr>&& types)
-    : names_{std::move(names)}, children_{std::move(types)} {
+    : TypeBase<TypeKind::ROW>{anyChildContainsUnknown(types)},
+      names_{std::move(names)},
+      children_{std::move(types)} {
   VELOX_CHECK_EQ(
       names_.size(),
       children_.size(),
@@ -938,7 +958,10 @@ bool MapType::equals(const Type& other) const {
 FunctionType::FunctionType(
     std::vector<std::shared_ptr<const Type>>&& argumentTypes,
     std::shared_ptr<const Type> returnType)
-    : children_(allChildren(std::move(argumentTypes), returnType)),
+    : TypeBase<TypeKind::FUNCTION>(
+          anyChildContainsUnknown(argumentTypes) ||
+          childContainsUnknown(returnType)),
+      children_(allChildren(std::move(argumentTypes), returnType)),
       parameters_{createTypeParameters(children_)} {}
 
 bool FunctionType::equivalent(const Type& other) const {
@@ -1251,18 +1274,6 @@ template <>
 TypePtr createType<TypeKind::OPAQUE>(std::vector<TypePtr>&& /*children*/) {
   std::string name{TypeTraits<TypeKind::OPAQUE>::name};
   VELOX_USER_FAIL("Not supported for kind: {}", name);
-}
-
-bool Type::containsUnknown() const {
-  if (kind_ == TypeKind::UNKNOWN) {
-    return true;
-  }
-  for (auto i = 0; i < size(); ++i) {
-    if (childAt(i)->containsUnknown()) {
-      return true;
-    }
-  }
-  return false;
 }
 
 std::string Type::toSummaryString(TypeSummaryOptions options) const {

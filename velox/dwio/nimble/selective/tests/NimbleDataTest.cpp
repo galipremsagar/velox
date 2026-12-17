@@ -301,6 +301,55 @@ TEST_F(NimbleDataTest, rebindNullsDecoder) {
   }
 }
 
+// readSkippedNulls() decodes the nulls of the rows a skip moves past, as
+// readNulls() does, into a buffer it reuses across calls.
+TEST_F(NimbleDataTest, readSkippedNulls) {
+  constexpr vector_size_t kNumRows{40};
+  const auto file = test::createNimbleFile(
+      *rootPool(),
+      makeRowVector({
+          makeArrayVector<int64_t>(
+              kNumRows,
+              [](auto row) { return 1 + row % 3; },
+              [](auto index) { return index; },
+              nullEvery(3)),
+          makeRowVector({makeFlatIdentityVector<int32_t>(kNumRows)}),
+      }));
+  const auto readerBase = makeReaderBase(file);
+  const auto& schema = readerBase->nimbleSchema()->asRow();
+  const EncodingFactory encodingFactory;
+  StripeStreams streams(readerBase);
+  streams.setStripe(0);
+  NimbleData arrayData(
+      schema.childAt(0),
+      streams,
+      *pool(),
+      /*inMapDecoder=*/nullptr,
+      encodingFactory);
+  NimbleData rowData(
+      schema.childAt(1),
+      streams,
+      *pool(),
+      /*inMapDecoder=*/nullptr,
+      encodingFactory);
+  streams.load();
+
+  const auto* firstNulls = arrayData.readSkippedNulls(30);
+  ASSERT_NE(firstNulls, nullptr);
+  for (vector_size_t row = 0; row < 30; ++row) {
+    EXPECT_EQ(bits::isBitNull(firstNulls, row), row % 3 == 0) << "row " << row;
+  }
+  const auto* secondNulls = arrayData.readSkippedNulls(10);
+  EXPECT_EQ(secondNulls, firstNulls);
+  for (vector_size_t row = 0; row < 10; ++row) {
+    EXPECT_EQ(bits::isBitNull(secondNulls, row), (30 + row) % 3 == 0)
+        << "row " << (30 + row);
+  }
+
+  // A row column without null rows has no nulls stream.
+  EXPECT_EQ(rowData.readSkippedNulls(kNumRows), nullptr);
+}
+
 // Reads the elements of an array column through one scalar decoder across
 // stripes. A stripe whose arrays are all empty has no elements stream, so
 // rebindScalarDecoder() fails there, and the next stripe rebinds the decoder.
@@ -354,6 +403,68 @@ TEST_F(NimbleDataTest, rebindScalarDecoder) {
     }
   }
 }
+
+// Builds the params of an array column and of its elements. Both refer to the
+// types of the file schema, so building them changes no reference count.
+TEST_F(NimbleDataTest, paramsReferToSchemaTypes) {
+  const auto readerBase = makeReaderBase(
+      test::createNimbleFile(
+          *rootPool(),
+          makeRowVector({makeArrayVector<int32_t>({{1, 2}, {3}})})));
+  const auto& arrayType = readerBase->nimbleSchema()->asRow().childAt(0);
+  const auto& elementsType = arrayType->asArray().elements();
+  const auto arrayUseCount = arrayType.use_count();
+  const auto elementsUseCount = elementsType.use_count();
+  const EncodingFactory encodingFactory;
+  StripeStreams streams(readerBase);
+  streams.setStripe(0);
+  dwio::common::SplitStats splitStats{dwio::common::FileFormat::NIMBLE};
+  NimbleParams params(
+      *pool(),
+      splitStats,
+      arrayType,
+      streams,
+      /*rowSizeTracker=*/nullptr,
+      encodingFactory);
+  const auto childParams = params.makeChildParams(elementsType);
+  EXPECT_EQ(&params.nimbleType(), &arrayType);
+  EXPECT_EQ(&childParams.nimbleType(), &elementsType);
+  EXPECT_EQ(arrayType.use_count(), arrayUseCount);
+  EXPECT_EQ(elementsType.use_count(), elementsUseCount);
+}
+
+template <typename T>
+concept CanMakeChildParams = requires(NimbleParams& params, T&& type) {
+  params.makeChildParams(std::forward<T>(type));
+};
+
+// The params refer to their type, so they reject a temporary one.
+static_assert(!std::is_constructible_v<
+              NimbleParams,
+              memory::MemoryPool&,
+              dwio::common::SplitStats&,
+              std::shared_ptr<const Type>,
+              StripeStreams&,
+              RowSizeTracker*,
+              const EncodingFactory&>);
+static_assert(!std::is_constructible_v<
+              NimbleParams,
+              memory::MemoryPool&,
+              dwio::common::SplitStats&,
+              const std::shared_ptr<const ArrayType>&,
+              StripeStreams&,
+              RowSizeTracker*,
+              const EncodingFactory&>);
+static_assert(std::is_constructible_v<
+              NimbleParams,
+              memory::MemoryPool&,
+              dwio::common::SplitStats&,
+              const std::shared_ptr<const Type>&,
+              StripeStreams&,
+              RowSizeTracker*,
+              const EncodingFactory&>);
+static_assert(!CanMakeChildParams<std::shared_ptr<const Type>>);
+static_assert(CanMakeChildParams<const std::shared_ptr<const Type>&>);
 
 // ----- TrackedColumnLoader tests (exercised through lazy-loaded struct
 // columns) -----
