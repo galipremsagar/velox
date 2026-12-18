@@ -16,8 +16,16 @@
 
 #include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 
+#include "velox/dwio/common/tests/utils/DataFiles.h"
+
+#include <cudf/utilities/error.hpp>
+
 #include <gtest/gtest.h>
 
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <filesystem>
 #include <thread>
 
 namespace facebook::velox::cudf_velox::connector::hive {
@@ -25,76 +33,120 @@ namespace {
 
 using Key = ParquetFooterCache::Key;
 
-ParquetFooterCache::MetadataPtr makeFooter(int64_t numRows) {
-  auto metadata = std::make_shared<ParquetFooterCache::Metadata>(1);
-  metadata->front().num_rows = numRows;
-  return metadata;
+std::unique_ptr<cudf::io::datasource> makeSource() {
+  const std::string relativePath =
+      "../../../dwio/parquet/tests/examples/int.parquet";
+  auto path = ::facebook::velox::test::getDataFilePath(
+      "velox/experimental/cudf/tests", relativePath);
+  // CI builds and runs this executable on different hosts.
+  return cudf::io::datasource::create(
+      std::filesystem::exists(path) ? path : relativePath);
 }
 
 TEST(ParquetFooterCacheTest, fileVersion) {
+  auto source = makeSource();
   ParquetFooterCache cache(1 << 20);
   const Key key{{"a"}, 100, 7};
-  EXPECT_EQ(cache.find(key), nullptr);
-  const auto footer = makeFooter(1);
-  cache.insert(key, footer);
-  cache.insert(key, makeFooter(2));
-  EXPECT_EQ(cache.find(key), footer);
-  EXPECT_EQ(cache.find({{"b"}, 100, 7}), nullptr);
-  EXPECT_EQ(cache.find({{"a"}, 101, 7}), nullptr);
-  EXPECT_EQ(cache.find({{"a"}, 100, 8}), nullptr);
-  EXPECT_EQ(cache.stats().numElements, 1);
+  bool parsed;
+  const auto first = cache.generate(key, source.get(), &parsed);
+  EXPECT_TRUE(parsed);
+  EXPECT_TRUE(first.cached());
+  EXPECT_EQ(first->metadata.front().num_rows, 10);
+  EXPECT_EQ(cache.generate(key, source.get(), &parsed).get(), first.get());
+  EXPECT_FALSE(parsed);
+  for (const auto& other :
+       {Key{{"b"}, 100, 7}, Key{{"a"}, 101, 7}, Key{{"a"}, 100, 8}}) {
+    EXPECT_NE(cache.generate(other, source.get(), &parsed).get(), first.get());
+    EXPECT_TRUE(parsed);
+  }
 }
 
 TEST(ParquetFooterCacheTest, evictByBytes) {
+  auto source = makeSource();
   const Key a{{"a"}, 100, 7};
   const Key b{{"b"}, 100, 7};
   const Key c{{"c"}, 100, 7};
+  bool parsed;
   ParquetFooterCache sample(1 << 20);
-  sample.insert(a, makeFooter(1));
-  const auto bytes = sample.stats().curSize;
+  const auto bytes = sample.generate(a, source.get(), &parsed)->estimatedBytes;
   ASSERT_GT(bytes, 0);
   ParquetFooterCache cache(2 * bytes);
-  cache.insert(a, makeFooter(1));
-  cache.insert(b, makeFooter(2));
-  const auto borrowed = cache.find(b);
-  ASSERT_NE(borrowed, nullptr);
-  ASSERT_NE(cache.find(a), nullptr);
-  EXPECT_EQ(cache.insert(c, makeFooter(3)), 1);
-  EXPECT_EQ(cache.stats().curSize, 2 * bytes);
-  EXPECT_NE(cache.find(a), nullptr);
-  EXPECT_EQ(cache.find(b), nullptr);
-  EXPECT_EQ(borrowed->front().num_rows, 2);
-  EXPECT_NE(cache.find(c), nullptr);
+  {
+    const auto pinned = cache.generate(a, source.get(), &parsed);
+    EXPECT_TRUE(cache.generate(b, source.get(), &parsed).cached());
+    // Although A is the least recently used entry, it is pinned. Evict B.
+    EXPECT_TRUE(cache.generate(c, source.get(), &parsed).cached());
+    EXPECT_EQ(cache.generate(a, source.get(), &parsed).get(), pinned.get());
+    EXPECT_FALSE(parsed);
+    EXPECT_TRUE(cache.generate(b, source.get(), &parsed).cached());
+    EXPECT_TRUE(parsed);
+  }
 
-  // A large statistics payload must not displace the remaining entries.
-  auto large = std::make_shared<ParquetFooterCache::Metadata>(1);
-  large->front().row_groups.resize(1);
-  auto& columns = large->front().row_groups.front().columns;
-  columns.resize(1);
-  columns.front().meta_data.statistics.min_value.emplace(3 * bytes, 0);
-  EXPECT_EQ(cache.insert(b, large), 0);
-  EXPECT_EQ(cache.find(b), nullptr);
-  EXPECT_EQ(cache.stats().numElements, 2);
+  // The size of the key also counts against the budget. A rejected entry
+  // remains readable by the caller and does not evict another entry.
+  const Key large{{std::string(2 * bytes, 'x')}, 100, 7};
+  const auto rejected = cache.generate(large, source.get(), &parsed);
+  EXPECT_FALSE(rejected.cached());
+  EXPECT_EQ(rejected->metadata.front().num_rows, 10);
+  EXPECT_TRUE(cache.generate(a, source.get(), &parsed).fromCache());
+  EXPECT_TRUE(cache.generate(b, source.get(), &parsed).fromCache());
+}
+
+TEST(ParquetFooterCacheTest, oversizedFooter) {
+  auto source = makeSource();
+  ParquetFooterCache cache(1);
+  const Key key{{"a"}, 100, 7};
+  for (int i = 0; i < 2; ++i) {
+    bool parsed;
+    const auto entry = cache.generate(key, source.get(), &parsed);
+    EXPECT_TRUE(parsed);
+    EXPECT_FALSE(entry.cached());
+    EXPECT_EQ(entry->metadata.front().num_rows, 10);
+  }
+}
+
+TEST(ParquetFooterCacheTest, failedReadCanRetry) {
+  ParquetFooterCache cache(1 << 20);
+  const Key key{{"a"}, 100, 7};
+  const std::array<std::byte, 8> truncated{};
+  auto bad = cudf::io::datasource::create(
+      cudf::host_span<const std::byte>{truncated.data(), truncated.size()});
+  bool parsed;
+  EXPECT_THROW(cache.generate(key, bad.get(), &parsed), cudf::logic_error);
+
+  auto source = makeSource();
+  EXPECT_TRUE(cache.generate(key, source.get(), &parsed).cached());
+  EXPECT_TRUE(parsed);
+  EXPECT_TRUE(cache.generate(key, source.get(), &parsed).fromCache());
+  EXPECT_FALSE(parsed);
 }
 
 TEST(ParquetFooterCacheTest, concurrentReaders) {
   ParquetFooterCache cache(1 << 20);
+  const Key key{{"a"}, 100, 7};
+  constexpr int kReaders = 8;
+  std::barrier start{kReaders};
+  std::atomic<int> parses{0};
+  std::array<ParquetFooterCache::Handle, kReaders> handles;
   std::vector<std::thread> threads;
-  for (int i = 0; i < 8; ++i) {
-    threads.emplace_back([&] {
-      for (int64_t row = 1; row <= 100; ++row) {
-        const Key key{{"a"}, row, 7};
-        cache.insert(key, makeFooter(row));
-        auto entry = cache.find(key);
-        ASSERT_NE(entry, nullptr);
-        EXPECT_EQ(entry->front().num_rows, row);
+  for (int i = 0; i < kReaders; ++i) {
+    threads.emplace_back([&, i, source = makeSource()] {
+      start.arrive_and_wait();
+      bool parsed;
+      handles[i] = cache.generate(key, source.get(), &parsed);
+      if (parsed) {
+        ++parses;
       }
     });
   }
   for (auto& thread : threads) {
     thread.join();
   }
-  EXPECT_EQ(cache.stats().numElements, 100);
+  EXPECT_EQ(parses, 1);
+  for (const auto& handle : handles) {
+    EXPECT_TRUE(handle.cached());
+    EXPECT_EQ(handle.get(), handles.front().get());
+  }
 }
 
 } // namespace

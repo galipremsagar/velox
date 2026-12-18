@@ -1759,7 +1759,7 @@ Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
 These configurations apply to the cuDF Hive connector (Parquet reader/writer via cuDF).
 Connector config is initialized on velox runtime startup and is shared among queries as the default config.
-Each query can override the config by setting the corresponding session property.
+A query can override settings that have a corresponding session property.
 Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_ (used with the chunked reader when applicable).
 
 .. list-table::
@@ -1791,6 +1791,11 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - bool
      - false
      - Whether to serialize I/O submission batches to prevent requests from concurrent splits from interleaving.
+   * - cudf.hive.parsed-footer-cache-bytes
+     - N/A
+     - integer
+     - 0
+     - Maximum estimated host bytes of parsed Parquet footers retained per cuDF Hive connector. Zero disables caching. No Velox memory pool tracks this memory. Only cacheable splits with a known file size and a positive modification time qualify. Custom open options, remote KvikIO reads and scans that ignore missing files bypass the cache. The cache does not apply to Iceberg.
    * - parquet.reader.use-pandas-metadata
      - parquet.reader.use_pandas_metadata
      - bool

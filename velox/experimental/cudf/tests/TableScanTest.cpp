@@ -2014,8 +2014,14 @@ TEST_F(TableScanTest, parsedFooterCache) {
   createDuckDbTable(vectors);
   auto plan = tableScanNode();
   const auto size = file->fileSize();
-  auto read = [&](int64_t mtime, bool ignoreMissing = false) {
+  const auto read = [&](int64_t mtime,
+                        bool useBufferedInput = true,
+                        bool ignoreMissing = false) {
     return AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .connectorSessionProperty(
+            kCudfHiveConnectorId,
+            CudfHiveConfig::kUseBufferedInputSession,
+            useBufferedInput ? "true" : "false")
         .connectorSessionProperty(
             kCudfHiveConnectorId,
             hive::HiveConfig::kIgnoreMissingFilesSession,
@@ -2027,10 +2033,13 @@ TEST_F(TableScanTest, parsedFooterCache) {
 
   auto expectCache = [&](const std::shared_ptr<Task>& task,
                          int hits,
-                         int misses) {
+                         int misses,
+                         int rejects = 0) {
     EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanFooterCacheHits"), hits);
     EXPECT_EQ(
         getTableScanRuntimeStat(task, "cudfScanFooterCacheMisses"), misses);
+    EXPECT_EQ(
+        getTableScanRuntimeStat(task, "cudfScanFooterCacheRejects"), rejects);
   };
   expectCache(read(7), 0, 0);
   auto options = std::make_shared<config::ConfigBase>(
@@ -2040,8 +2049,19 @@ TEST_F(TableScanTest, parsedFooterCache) {
   expectCache(read(7), 0, 1);
   expectCache(read(7), 1, 0);
   expectCache(read(8), 0, 1);
-  expectCache(read(8, true), 0, 0);
-  expectCache(read(-1), 0, 0);
+
+  // Buffered input and KvikIO share local footers in either direction.
+  expectCache(read(8, /*useBufferedInput=*/false), 1, 0);
+  expectCache(read(9, /*useBufferedInput=*/false), 0, 1);
+  expectCache(read(9), 1, 0);
+  for (const bool useBufferedInput : {true, false}) {
+    SCOPED_TRACE(useBufferedInput);
+    expectCache(read(8, useBufferedInput, /*ignoreMissing=*/true), 0, 0);
+    // Coordinators may report zero for an unknown modification time.
+    expectCache(read(0, useBufferedInput), 0, 0);
+    expectCache(read(-1, useBufferedInput), 0, 0);
+  }
+
   auto uncacheable =
       hive::HiveConnectorSplitBuilder(file->getPath())
           .connectorId(kCudfHiveConnectorId)
@@ -2057,17 +2077,6 @@ TEST_F(TableScanTest, parsedFooterCache) {
       0,
       0);
 
-  // The direct reader must not reuse an entry from the buffered path.
-  expectCache(
-      AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .connectorSessionProperty(
-              kCudfHiveConnectorId,
-              CudfHiveConfig::kUseBufferedInputSession,
-              "false")
-          .split(makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size))
-          .assertResults("SELECT * FROM tmp"),
-      0,
-      0);
   auto withOptions = hive::HiveConnectorSplitBuilder(file->getPath())
                          .connectorId(kCudfHiveConnectorId)
                          .fileFormat(dwio::common::FileFormat::PARQUET)
@@ -2093,19 +2102,28 @@ TEST_F(TableScanTest, parsedFooterCache) {
   expectCache(task, 1, 0);
   EXPECT_EQ(getTableScanRuntimeStat(task, "cudfScanSplitsWithoutRowGroups"), 1);
 
+  const auto readTwice = [&](int32_t drivers, int32_t preload) {
+    return AssertQueryBuilder(plan, duckDbQueryRunner_)
+        .config(QueryConfig::kMaxSplitPreloadPerDriver, std::to_string(preload))
+        .maxDrivers(drivers)
+        .splits(
+            {makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size),
+             makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size)})
+        .assertResults("SELECT * FROM tmp UNION ALL SELECT * FROM tmp");
+  };
   // Prepared splits transfer their counters to the reading driver.
-  task =
-      AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .config(QueryConfig::kMaxSplitPreloadPerDriver, "4")
-          .maxDrivers(1)
-          .splits(
-              {makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size),
-               makeCudfHiveConnectorSplit(file->getPath(), size, 8, 0, size)})
-          .assertResults("SELECT * FROM tmp UNION ALL SELECT * FROM tmp");
-  expectCache(task, 2, 0);
+  expectCache(readTwice(/*drivers=*/1, /*preload=*/4), 2, 0);
 
+  // Two drivers sharing a cold cache need only one footer parse.
   resetCudfHiveConnector(options);
-  expectCache(read(8), 0, 1);
+  expectCache(readTwice(/*drivers=*/2, /*preload=*/0), 1, 1);
+
+  // An oversized footer is still usable, but each split must parse it.
+  resetCudfHiveConnector(
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{
+              {CudfHiveConfig::kParsedFooterCacheBytes, "1"}}));
+  expectCache(readTwice(/*drivers=*/1, /*preload=*/0), 0, 2, 2);
 }
 
 TEST_F(TableScanTest, deletedFileWithCachedFooter) {
@@ -2244,6 +2262,22 @@ TEST_F(TableScanTest, splitCarriesFileSize) {
                      ->fileSize()
                      .has_value())
         << notASize;
+  }
+}
+
+TEST_F(TableScanTest, splitFileModificationTime) {
+  const auto mtime = [](int64_t property, const std::string& info) {
+    return CudfHiveConnectorSplitBuilder("/data/file.parquet")
+        .fileProperties(FileProperties{.modificationTime = property})
+        .infoColumn("$file_modified_time", info)
+        .build()
+        ->fileModificationTime();
+  };
+
+  EXPECT_EQ(mtime(7, "8"), 7);
+  EXPECT_EQ(mtime(0, "8"), 8);
+  for (const auto* invalid : {"0", "-1", "", "abc"}) {
+    EXPECT_FALSE(mtime(0, invalid).has_value()) << invalid;
   }
 }
 

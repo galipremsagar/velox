@@ -117,7 +117,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_parquet_footer_cache_test
   SOURCES ParquetFooterCacheTest.cpp
-  LIBS velox_cudf_hive_connector
+  LIBS velox_cudf_hive_connector velox_dwio_common_test_utils
 )
 
 velox_add_cudf_test(

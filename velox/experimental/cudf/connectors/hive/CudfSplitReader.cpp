@@ -69,6 +69,8 @@ using namespace facebook::velox::connector::hive;
 
 namespace {
 
+constexpr int64_t kParquetTrailerBytes = 8;
+
 // Checks whether the `path` uses an ABFS scheme
 bool isAbfsPath([[maybe_unused]] const std::string_view path) {
 #ifdef VELOX_ENABLE_ABFS
@@ -570,7 +572,7 @@ void CudfSplitReader::resetSplit() {
   passState_.reset();
   dataSource_.reset();
   fileMetaDatas_.clear();
-  cachedMetadata_.reset();
+  cachedMetadata_ = {};
   pushdownFilterExpr_ = subfieldFilterAst_;
   hasSplitSpecificPushdownFilter_ = false;
   emptySplit_ = false;
@@ -621,7 +623,7 @@ void CudfSplitReader::markSplitEmpty() {
   emptySplit_ = true;
   dataSource_.reset();
   fileMetaDatas_.clear();
-  cachedMetadata_.reset();
+  cachedMetadata_ = {};
 }
 
 void CudfSplitReader::setupCudfDataSource() {
@@ -798,10 +800,40 @@ rmm::device_async_resource_ref CudfSplitReader::determineCudfMemoryResource()
   return get_output_mr();
 }
 
+std::optional<ParquetFooterCache::Key> CudfSplitReader::footerCacheKey() const {
+  if (!footerCache_ || ignoreMissingFiles()) {
+    return std::nullopt;
+  }
+
+  const auto& properties = split_->properties;
+  if (properties &&
+      (!properties->fileReadOps.empty() || properties->extraFileInfo ||
+       properties->readRangeHint)) {
+    return std::nullopt;
+  }
+
+  // KvikIO and BufferedInput can share a local file. For remote URIs,
+  // KvikIO can use a different endpoint and credentials than Velox.
+  if (!split_->filePath.starts_with('/') &&
+      !dynamic_cast<BufferedInputDataSource*>(dataSource_.get())) {
+    return std::nullopt;
+  }
+
+  const auto size = split_->fileSize();
+  const auto mtime = split_->fileModificationTime();
+  if (!size || *size < kParquetTrailerBytes || !mtime) {
+    return std::nullopt;
+  }
+  return ParquetFooterCache::Key{
+      .file = {split_->filePath, connectorQueryCtx_->fsTokenProvider()},
+      .fileSize = *size,
+      .modificationTime = *mtime};
+}
+
 const std::vector<cudf::io::parquet::FileMetaData>&
 CudfSplitReader::fileMetaDatas() {
-  if (cachedMetadata_) {
-    return *cachedMetadata_;
+  if (cachedMetadata_.get()) {
+    return cachedMetadata_->metadata;
   }
   if (!fileMetaDatas_.empty() || emptySplit_) {
     return fileMetaDatas_;
@@ -818,50 +850,33 @@ CudfSplitReader::fileMetaDatas() {
       dataSource_,
       "CudfSplitReader does not have a datasource. Call setupCudfDataSource() first");
 
-  // Open the file first, then cache only reads using the Velox backend
-  // without extra per-open options. Direct reads and KvikIO fallbacks
-  // must not share entries with a buffered scan.
-  std::optional<ParquetFooterCache::Key> key;
-  const auto& properties = split_->properties;
-  if (footerCache_ && !ignoreMissingFiles() &&
-      dynamic_cast<BufferedInputDataSource*>(dataSource_.get()) &&
-      (!properties ||
-       (properties->fileReadOps.empty() && !properties->extraFileInfo &&
-        !properties->readRangeHint))) {
-    const auto size = split_->fileSize();
-    const auto mtime = split_->fileModificationTime();
-    constexpr int64_t kTrailerBytes = 8;
-    if (size && *size >= kTrailerBytes && mtime) {
-      key.emplace(
-          ParquetFooterCache::Key{
-              .file = {split_->filePath, connectorQueryCtx_->fsTokenProvider()},
-              .fileSize = *size,
-              .modificationTime = *mtime});
-      cachedMetadata_ = footerCache_->find(*key);
-      if (ioStats_) {
-        ioStats_->addCounter(
-            cachedMetadata_ ? "cudfScanFooterCacheHits"
-                            : "cudfScanFooterCacheMisses",
-            RuntimeCounter(1));
-      }
-      if (cachedMetadata_) {
-        // A remote open with a known size may do no I/O. Check access to
-        // the Parquet trailer through this split's input even when no
-        // column chunks will be read, as in a count(*) or an empty range.
-        const auto trailer =
-            dataSource_->host_read(*size - kTrailerBytes, kTrailerBytes);
-        VELOX_CHECK_EQ(trailer->size(), kTrailerBytes, "Short Parquet trailer");
-        return *cachedMetadata_;
+  // Parse the footer on a cache miss or when this split skips the cache.
+  if (const auto key = footerCacheKey()) {
+    bool parsed = false;
+    auto footer = footerCache_->generate(*key, dataSource_.get(), &parsed);
+    if (!parsed) {
+      // A remote open with a known size may do no I/O. Even a split that
+      // waited for another reader to parse the footer must check access
+      // through its own input before using the cached row count or schema.
+      const auto trailer = dataSource_->host_read(
+          key->fileSize - kParquetTrailerBytes, kParquetTrailerBytes);
+      VELOX_CHECK_EQ(
+          trailer->size(), kParquetTrailerBytes, "Short Parquet trailer");
+    }
+    if (ioStats_) {
+      ioStats_->addCounter(
+          parsed ? "cudfScanFooterCacheMisses" : "cudfScanFooterCacheHits",
+          RuntimeCounter(1));
+      if (!footer.cached()) {
+        ioStats_->addCounter("cudfScanFooterCacheRejects", RuntimeCounter(1));
       }
     }
+    cachedMetadata_ = std::move(footer);
+    return cachedMetadata_->metadata;
   }
 
-  // Only a miss or a bypass reaches the parser. Cache its FileMetaData
-  // output so later splits can inspect the schema and row groups directly.
-  std::vector<std::unique_ptr<cudf::io::datasource>> sources;
-  sources.push_back(cudf::io::datasource::create(dataSource_.get()));
   try {
-    fileMetaDatas_ = cudf::io::read_parquet_footers(sources);
+    fileMetaDatas_ = ParquetFooterCache::readFooter(dataSource_.get());
   } catch (const VeloxRuntimeError& e) {
     // An open that knows the file size sends no request to the storage, so a
     // missing file first shows at this read.
@@ -870,17 +885,6 @@ CudfSplitReader::fileMetaDatas() {
       return fileMetaDatas_;
     }
     throw;
-  }
-  VELOX_CHECK_EQ(fileMetaDatas_.size(), 1, "Expected one Parquet footer");
-  if (key) {
-    cachedMetadata_ = std::make_shared<const ParquetFooterCache::Metadata>(
-        std::move(fileMetaDatas_));
-    const auto evictions = footerCache_->insert(*key, cachedMetadata_);
-    if (evictions && ioStats_) {
-      ioStats_->addCounter(
-          "cudfScanFooterCacheEvictions", RuntimeCounter(evictions));
-    }
-    return *cachedMetadata_;
   }
   return fileMetaDatas_;
 }
@@ -912,14 +916,14 @@ void CudfSplitReader::createCudfReader() {
   serializeIoRequests_ =
       cudfHiveConfig_->serializeIoRequestsSession(sessionProperties);
 
-  if (cachedMetadata_) {
-    // The pinned hybrid_scan_multifile accepts pre-parsed footers via a
-    // const span. It makes a private copy for mutable page-index setup.
-    // Its hybrid_scan_metadata overload requires a newer cuDF.
+  if (cachedMetadata_.get()) {
+    // The reader copies the footer, so the cached entry stays immutable.
+    // TODO: Share the footer without a copy once the pinned cuDF has
+    // https://github.com/NVIDIA/cudf/pull/25435.
     splitReader_ = std::make_unique<CudfParquetReader>(
         cudf::host_span<const cudf::io::parquet::FileMetaData>{metadatas},
         readerOptions_);
-    cachedMetadata_.reset();
+    cachedMetadata_ = {};
   } else {
     splitReader_ = std::make_unique<CudfParquetReader>(
         std::move(fileMetaDatas_), readerOptions_);

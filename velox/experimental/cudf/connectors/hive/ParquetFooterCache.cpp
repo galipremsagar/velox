@@ -16,10 +16,12 @@
 
 #include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 
+#include <cudf/io/parquet_metadata.hpp>
+
 #include <folly/hash/Hash.h>
 
+#include <array>
 #include <functional>
-#include <utility>
 #include <vector>
 
 namespace facebook::velox::cudf_velox::connector::hive {
@@ -102,9 +104,8 @@ uint64_t columnChunkBytes(const cudf::io::parquet::ColumnChunk& chunk) {
 }
 
 uint64_t estimateBytes(const cudf::io::parquet::FileMetaData& footer) {
-  // The footer itself and the control block of its shared pointer.
-  uint64_t bytes =
-      sizeof(cudf::io::parquet::FileMetaData) + 2 * kBlockOverheadBytes;
+  // The footer's vector allocation and the allocation for the cache entry.
+  uint64_t bytes = sizeof(footer) + 2 * kBlockOverheadBytes;
   bytes += vectorBytes(footer.schema);
   for (const auto& element : footer.schema) {
     bytes += stringBytes(element.name);
@@ -137,37 +138,43 @@ size_t ParquetFooterCache::KeyHash::operator()(const Key& key) const {
       std::hash<FileHandleKey>{}(key.file), key.fileSize, key.modificationTime);
 }
 
-ParquetFooterCache::MetadataPtr ParquetFooterCache::find(const Key& key) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto* value = cache_.get(key);
-  if (value == nullptr) {
-    return nullptr;
-  }
-  auto metadata = *value;
-  cache_.release(key);
+ParquetFooterCache::ParquetFooterCache(size_t maxBytes)
+    : factory_(
+          std::make_unique<Cache>(maxBytes),
+          std::make_unique<Generator>()) {}
+
+ParquetFooterCache::Metadata ParquetFooterCache::readFooter(
+    cudf::io::datasource* source) {
+  const std::array sources{cudf::io::datasource::create(source)};
+  auto metadata = cudf::io::read_parquet_footers(sources);
+  VELOX_CHECK_EQ(metadata.size(), 1, "Expected one Parquet footer");
   return metadata;
 }
 
-size_t ParquetFooterCache::insert(const Key& key, MetadataPtr metadata) {
-  VELOX_CHECK_NOT_NULL(metadata);
-  VELOX_CHECK_EQ(metadata->size(), 1);
-  // SimpleLRUCache keeps two copies of its key. Estimate variable-size
-  // fields outside the lock, including statistics and nested page indexes.
-  const auto bytes = estimateBytes(metadata->front()) + sizeof(Metadata) +
-      2 * (sizeof(Key) + key.file.filename.size()) + sizeof(MetadataPtr);
-  auto entry = std::make_unique<MetadataPtr>(std::move(metadata));
-  std::lock_guard<std::mutex> lock(mutex_);
-  const auto count = cache_.stats().numElements;
-  if (!cache_.add(key, entry.get(), bytes)) {
-    return 0;
-  }
-  entry.release();
-  return count + 1 - cache_.stats().numElements;
+std::unique_ptr<const ParquetFooterCache::Entry>
+ParquetFooterCache::Generator::operator()(
+    const Key& key,
+    const Properties* properties,
+    bool* parsed) const {
+  *parsed = true;
+  auto entry = std::make_unique<Entry>();
+  entry->metadata = readFooter(properties->source);
+  // SimpleLRUCache stores two copies of the key. Include both copies of
+  // the path as well as the variable-size statistics and page indexes.
+  entry->estimatedBytes = sizeof(Entry) +
+      estimateBytes(entry->metadata.front()) +
+      2 * (sizeof(Key) + stringBytes(key.file.filename));
+  return entry;
 }
 
-SimpleLRUCacheStats ParquetFooterCache::stats() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return cache_.stats();
+ParquetFooterCache::Handle ParquetFooterCache::generate(
+    const Key& key,
+    cudf::io::datasource* source,
+    bool* parsed) {
+  // CachedPtr::fromCache() is false for waiters as well as the generator.
+  *parsed = false;
+  const Properties properties{source};
+  return factory_.generate(key, &properties, parsed);
 }
 
 } // namespace facebook::velox::cudf_velox::connector::hive

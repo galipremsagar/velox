@@ -96,8 +96,11 @@ class CudfHiveConfig {
   static constexpr const char* kSerializeIoRequestsSession =
       "cudf.hive.serialize_io_requests";
 
-  /// Maximum estimated host bytes retained by the parsed Parquet footer
-  /// cache for this connector. Zero (the default) disables the cache.
+  /// Maximum estimated host bytes of parsed Parquet footers per Hive
+  /// connector. Zero (the default) disables caching. Only cacheable splits
+  /// with a known size and positive modification time qualify. Custom open
+  /// options, ignored missing files and remote KvikIO reads bypass the cache.
+  /// No memory pool tracks this memory.
   static constexpr const char* kParsedFooterCacheBytes =
       "cudf.hive.parsed-footer-cache-bytes";
 

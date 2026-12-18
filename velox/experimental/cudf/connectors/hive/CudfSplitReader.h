@@ -19,6 +19,7 @@
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReaderByteFetch.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
 
 #include "velox/common/io/IoStatistics.h"
@@ -44,8 +45,6 @@
 namespace facebook::velox::cudf_velox::connector::hive {
 
 using namespace facebook::velox::connector;
-
-class ParquetFooterCache;
 
 using CudfParquetReader =
     cudf::io::parquet::experimental::hybrid_scan_multifile;
@@ -88,6 +87,7 @@ class CudfSplitReader : public NvtxHelper {
 
   /// Enables caching for this split. Call before reading the footer.
   void setFooterCache(std::shared_ptr<ParquetFooterCache> cache) {
+    VELOX_CHECK_NULL(cachedMetadata_.get());
     footerCache_ = std::move(cache);
   }
 
@@ -272,6 +272,9 @@ class CudfSplitReader : public NvtxHelper {
     ByteRangeFetch fetch;
   };
 
+  // Returns no key if this split cannot safely reuse a parsed footer.
+  std::optional<ParquetFooterCache::Key> footerCacheKey() const;
+
   // Setup the cuDF reader options
   void setupReaderOptions();
 
@@ -310,10 +313,9 @@ class CudfSplitReader : public NvtxHelper {
   const cudf::ast::expression* subfieldFilterAst_;
   cudf::ast::expression const* pushdownFilterExpr_;
   bool hasSplitSpecificPushdownFilter_{false};
-  // Hold immutable metadata until a reader needs its own mutable copy.
+  // The handle releases its pin before the cache is destroyed.
   std::shared_ptr<ParquetFooterCache> footerCache_;
-  std::shared_ptr<const std::vector<cudf::io::parquet::FileMetaData>>
-      cachedMetadata_;
+  ParquetFooterCache::Handle cachedMetadata_;
   bool emptySplit_{false};
 
   struct TotalScanTimeCallbackData {

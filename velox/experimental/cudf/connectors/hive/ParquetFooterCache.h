@@ -16,13 +16,14 @@
 
 #pragma once
 
+#include "velox/common/caching/CachedFactory.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/caching/SimpleLRUCache.h"
 
+#include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet_schema.hpp>
 
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace facebook::velox::cudf_velox::connector::hive {
@@ -33,7 +34,6 @@ namespace facebook::velox::cudf_velox::connector::hive {
 class ParquetFooterCache {
  public:
   using Metadata = std::vector<cudf::io::parquet::FileMetaData>;
-  using MetadataPtr = std::shared_ptr<const Metadata>;
 
   struct Key {
     FileHandleKey file;
@@ -43,24 +43,58 @@ class ParquetFooterCache {
     bool operator==(const Key&) const = default;
   };
 
-  explicit ParquetFooterCache(size_t maxBytes) : cache_(maxBytes) {}
-
-  /// The caller can keep reading an entry after it is evicted.
-  MetadataPtr find(const Key& key);
-
-  /// Retains the first value for a key on concurrent misses. Returns the
-  /// number of entries evicted to accommodate this footer.
-  size_t insert(const Key& key, MetadataPtr metadata);
-
-  SimpleLRUCacheStats stats() const;
+  struct Entry {
+    Metadata metadata;
+    size_t estimatedBytes;
+  };
 
  private:
   struct KeyHash {
     size_t operator()(const Key& key) const;
   };
 
-  mutable std::mutex mutex_;
-  SimpleLRUCache<Key, MetadataPtr, std::equal_to<Key>, KeyHash> cache_;
+ public:
+  using Handle = CachedPtr<Key, const Entry, std::equal_to<Key>, KeyHash>;
+
+  explicit ParquetFooterCache(size_t maxBytes);
+
+  /// Returns a pinned footer or an owned one if admission failed. The cache
+  /// must outlive the handle. 'parsed' is true only for the caller that read
+  /// the footer, so callers that waited for it can check their own access.
+  Handle generate(const Key& key, cudf::io::datasource* source, bool* parsed);
+
+  /// Parse a single footer, including when a split bypasses the cache.
+  static Metadata readFooter(cudf::io::datasource* source);
+
+ private:
+  struct Properties {
+    cudf::io::datasource* source;
+  };
+
+  struct Generator {
+    std::unique_ptr<const Entry> operator()(
+        const Key& key,
+        const Properties* properties,
+        bool* parsed) const;
+  };
+
+  struct Sizer {
+    size_t operator()(const Entry& entry) const {
+      return entry.estimatedBytes;
+    }
+  };
+
+  using Cache = SimpleLRUCache<Key, const Entry, std::equal_to<Key>, KeyHash>;
+  CachedFactory<
+      Key,
+      const Entry,
+      Generator,
+      Properties,
+      bool,
+      Sizer,
+      std::equal_to<Key>,
+      KeyHash>
+      factory_;
 };
 
 } // namespace facebook::velox::cudf_velox::connector::hive

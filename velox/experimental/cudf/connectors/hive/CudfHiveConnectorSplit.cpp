@@ -66,13 +66,13 @@ std::optional<int64_t> CudfHiveConnectorSplit::fileSize() const {
 }
 
 std::optional<int64_t> CudfHiveConnectorSplit::fileModificationTime() const {
-  if (properties && properties->modificationTime.value_or(-1) >= 0) {
+  if (properties && properties->modificationTime.value_or(0) > 0) {
     return properties->modificationTime;
   }
   if (const auto it = infoColumns.find("$file_modified_time");
       it != infoColumns.end()) {
     const auto parsed = folly::tryTo<int64_t>(it->second);
-    if (parsed.hasValue() && parsed.value() >= 0) {
+    if (parsed.hasValue() && parsed.value() > 0) {
       return parsed.value();
     }
   }
