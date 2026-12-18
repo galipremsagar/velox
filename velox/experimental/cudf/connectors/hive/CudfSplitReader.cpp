@@ -396,6 +396,12 @@ void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
     prepareSplitInternal(runtimeStats);
   }
 
+  // A metadata-only split has its row count. Release the footer before
+  // the prepared split waits in the preload queue.
+  if (cachedMetadata_.get()) {
+    cachedMetadata_ = {};
+  }
+
   // Update runtime stats.
   if (isSplitSkipped()) {
     runtimeStats.skippedSplits++;

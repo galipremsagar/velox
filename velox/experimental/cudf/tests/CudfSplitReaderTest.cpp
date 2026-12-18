@@ -125,7 +125,15 @@ TEST_F(CudfSplitReaderTest, reusesParsedFooterAcrossProjections) {
   FileHandleFactory handles(
       std::make_unique<FileHandleCache>(1000),
       std::make_unique<FileHandleGenerator>());
-  auto cache = std::make_shared<ParquetFooterCache>(1 << 20);
+  // Make room for exactly one version of this file.
+  ParquetFooterCache::Key key{
+      {file->getPath()}, file->fileSize(), file->fileModifiedTime()};
+  auto source = cudf::io::datasource::create(file->getPath());
+  bool parsed;
+  ParquetFooterCache sample(1 << 20);
+  const auto bytes =
+      sample.generate(key, source.get(), &parsed)->estimatedBytes;
+  auto cache = std::make_shared<ParquetFooterCache>(bytes);
   const auto table = makeTableHandle("parquet_table", asRowType(input->type()));
   const auto makeReader = [&](const RowTypePtr& output) {
     auto split = CudfHiveConnectorSplitBuilder(file->getPath())
@@ -155,7 +163,9 @@ TEST_F(CudfSplitReaderTest, reusesParsedFooterAcrossProjections) {
   auto count = makeReader(ROW({}, {}));
   dwio::common::RuntimeStats stats;
   count->prepareSplit(stats);
-  const auto& footer = count->fileMetaDatas();
+  auto entry = cache->generate(key, source.get(), &parsed);
+  ASSERT_FALSE(parsed);
+  const auto& footer = entry->metadata;
   ASSERT_EQ(footer.size(), 1);
   EXPECT_EQ(footer.front().num_rows, 3);
   ASSERT_EQ(footer.front().row_groups.size(), 1);
@@ -176,6 +186,17 @@ TEST_F(CudfSplitReaderTest, reusesParsedFooterAcrossProjections) {
   };
   checkProjection(ROW({"b"}, {DOUBLE()}), cudf::type_id::FLOAT64);
   checkProjection(ROW({"a"}, {BIGINT()}), cudf::type_id::INT64);
+
+  // The prepared count is still waiting to be consumed. It must not pin
+  // the first version or need its footer after eviction.
+  entry = {};
+  ++key.modificationTime;
+  EXPECT_TRUE(cache->generate(key, source.get(), &parsed).cached());
+  EXPECT_TRUE(parsed);
+  const auto chunk = count->next(3);
+  ASSERT_TRUE(chunk.has_value());
+  EXPECT_EQ(chunk->numRows, 3);
+  EXPECT_FALSE(count->next(3).has_value());
 }
 
 TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {
