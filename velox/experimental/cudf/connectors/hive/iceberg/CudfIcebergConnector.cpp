@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/ParquetFooterCache.h"
 #include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergConnector.h"
 #include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergDataSource.h"
 
@@ -51,7 +52,12 @@ CudfIcebergConnector::CudfIcebergConnector(
       cudfHiveConfig_(std::make_shared<CudfHiveConfig>(config)),
       icebergConfig_(
           std::make_shared<velox::connector::hive::iceberg::IcebergConfig>(
-              connectorConfig())) {
+              connectorConfig())),
+      footerCache_(
+          cudfHiveConfig_->parsedFooterCacheBytes() == 0
+              ? nullptr
+              : std::make_shared<ParquetFooterCache>(
+                    cudfHiveConfig_->parsedFooterCacheBytes())) {
   registerIcebergInternalFunctions(icebergConfig_->functionPrefix());
   VLOG(1) << "cuDF Iceberg connector created";
 }
@@ -83,7 +89,8 @@ std::unique_ptr<DataSource> CudfIcebergConnector::createDataSource(
       ioExecutor_,
       connectorQueryCtx,
       cudfHiveConfig_,
-      hiveConfig_);
+      hiveConfig_,
+      footerCache_);
 }
 
 std::shared_ptr<Connector> CudfIcebergConnectorFactory::newConnector(

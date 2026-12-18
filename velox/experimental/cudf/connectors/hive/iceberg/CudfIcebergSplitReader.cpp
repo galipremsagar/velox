@@ -185,9 +185,6 @@ const cudf::ast::expression* CudfIcebergSplitReader::deferredFilter() const {
 
 void CudfIcebergSplitReader::prepareSplitInternal(
     dwio::common::RuntimeStats& runtimeStats) {
-  // Read file metadata and cache schema information
-  cacheSchemaFromMetadata();
-
   // Detect info, (Hive-migrated) partition, and schema-evolution columns;
   // remove them from `readColumnNames_` so the parquet reader skips them, and
   // record them for post-read injection.

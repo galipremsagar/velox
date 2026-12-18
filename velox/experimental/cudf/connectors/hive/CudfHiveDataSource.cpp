@@ -498,9 +498,8 @@ CudfHiveDataSource::CudfHiveDataSource(
           executor,
           connectorQueryCtx,
           cudfHiveConfig,
-          PartitionKeySource::kDataSource) {
-  footerCache_ = std::move(footerCache);
-}
+          PartitionKeySource::kDataSource,
+          std::move(footerCache)) {}
 
 CudfHiveDataSource::CudfHiveDataSource(
     const RowTypePtr& outputType,
@@ -510,12 +509,14 @@ CudfHiveDataSource::CudfHiveDataSource(
     folly::Executor* executor,
     const ConnectorQueryCtx* connectorQueryCtx,
     const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
-    PartitionKeySource partitionKeySource)
+    PartitionKeySource partitionKeySource,
+    std::shared_ptr<ParquetFooterCache> footerCache)
     : NvtxHelper(
           nvtx3::rgb{80, 171, 241}, // CudfHive blue,
           std::nullopt,
           fmt::format("[{}]", tableHandle->name())),
       cudfHiveConfig_(cudfHiveConfig),
+      footerCache_(std::move(footerCache)),
       fileHandleFactory_(fileHandleFactory),
       executor_(executor),
       connectorQueryCtx_(connectorQueryCtx),

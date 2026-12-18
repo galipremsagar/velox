@@ -141,7 +141,8 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
       folly::Executor* executor,
       const ConnectorQueryCtx* connectorQueryCtx,
       const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
-      PartitionKeySource partitionKeySource);
+      PartitionKeySource partitionKeySource,
+      std::shared_ptr<ParquetFooterCache> footerCache);
 
   // Virtual method to create a `CudfSplitReader` or subclass for the data
   // source.
@@ -156,7 +157,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
       tableHandle_;
 
   const std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
-  std::shared_ptr<ParquetFooterCache> footerCache_;
+  const std::shared_ptr<ParquetFooterCache> footerCache_;
   facebook::velox::FileHandleFactory* const fileHandleFactory_;
   folly::Executor* const executor_;
   const ConnectorQueryCtx* const connectorQueryCtx_;

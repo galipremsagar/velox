@@ -113,6 +113,32 @@ class CudfIcebergReadTest : public CudfIcebergTestBase {
  protected:
   static constexpr int rowCount = 20000;
 
+  void resetIcebergConnector(size_t footerCacheBytes) {
+    auto& registry = facebook::velox::connector::ConnectorRegistry::global();
+    registry.erase(kCudfIcebergConnectorId);
+    connector::hive::iceberg::CudfIcebergConnectorFactory factory;
+    auto config = std::make_shared<facebook::velox::config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{
+            {connector::hive::CudfHiveConfig::kParsedFooterCacheBytes,
+             std::to_string(footerCacheBytes)}});
+    registry.insert(
+        kCudfIcebergConnectorId,
+        factory.newConnector(
+            kCudfIcebergConnectorId, config, ioExecutor_.get()));
+  }
+
+  static IcebergSplitBuilder versionedSplit(
+      const std::shared_ptr<TempFilePath>& file) {
+    IcebergSplitBuilder split(file->getPath());
+    split.connectorId(kCudfIcebergConnectorId)
+        .fileFormat(dwio::common::FileFormat::PARQUET)
+        .infoColumns({
+            {"$file_size", std::to_string(file->fileSize())},
+            {"$file_modified_time", std::to_string(file->fileModifiedTime())},
+        });
+    return split;
+  }
+
   void writeCompactDecimalParquet(
       const std::string& filePath,
       const RowVectorPtr& vector) {
@@ -527,6 +553,105 @@ TEST_F(CudfIcebergReadTest, ignoreMissingFiles) {
     EXPECT_FALSE(stats.hasCustomStat("skippedSplits"));
     EXPECT_FALSE(stats.hasCustomStat("skippedSplitBytes"));
     EXPECT_EQ(stats.customSum("processedSplits"), 1);
+  }
+}
+
+TEST_F(CudfIcebergReadTest, parsedFooterCache) {
+  auto file = TempFilePath::create();
+  const auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  writeToFile(file->getPath(), data);
+  const auto plan = makeTableScanPlan(data->rowType());
+  const auto scan = [&]() {
+    auto task = AssertQueryBuilder(plan)
+                    .split(versionedSplit(file).build())
+                    .assertResults({data});
+    return PlanNodeStats::extract(task->taskStats(), plan->id());
+  };
+
+  // Disabled by default, even when the split carries a file version.
+  const auto disabled = scan();
+  EXPECT_FALSE(disabled.hasCustomStat("cudfScanFooterCacheHits"));
+  EXPECT_FALSE(disabled.hasCustomStat("cudfScanFooterCacheMisses"));
+
+  resetIcebergConnector(1 << 20);
+  EXPECT_EQ(scan().customSum("cudfScanFooterCacheMisses"), 1);
+
+  // Without a file version even a warm cache must be bypassed.
+  const auto unversioned = AssertQueryBuilder(plan)
+                               .splits(makeIcebergSplits(file->getPath()))
+                               .assertResults({data});
+  const auto bypass =
+      PlanNodeStats::extract(unversioned->taskStats(), plan->id());
+  EXPECT_FALSE(bypass.hasCustomStat("cudfScanFooterCacheHits"));
+  EXPECT_FALSE(bypass.hasCustomStat("cudfScanFooterCacheMisses"));
+
+  // Reuse the data footer with a new projection and a different delete set.
+  // Neither schema evolution nor the deletes belong to the cached entry.
+  auto deletes = TempFilePath::create();
+  writeDeleteFile(
+      DeleteFileFormat::PARQUET,
+      deletes->getPath(),
+      {makeRowVector({"c0"}, {makeFlatVector<int64_t>({2})})});
+  IcebergDeleteFile deleteFile(
+      FileContent::kEqualityDeletes,
+      deletes->getPath(),
+      dwio::common::FileFormat::PARQUET,
+      1,
+      deletes->fileSize(),
+      /*equalityFieldIds=*/{1});
+  const auto expected = makeRowVector(
+      {"c0", "added"},
+      {makeFlatVector<int64_t>({1, 3}), makeNullConstant(TypeKind::BIGINT, 2)});
+  const auto evolved = makeTableScanPlan(expected->rowType());
+  const auto task =
+      AssertQueryBuilder(evolved)
+          .split(versionedSplit(file).deleteFiles({deleteFile}).build())
+          .assertResults({expected});
+  const auto stats = PlanNodeStats::extract(task->taskStats(), evolved->id());
+  EXPECT_EQ(stats.customSum("cudfScanFooterCacheHits"), 1);
+  EXPECT_FALSE(stats.hasCustomStat("cudfScanFooterCacheMisses"));
+
+  // The original projection still sees the unmodified file.
+  EXPECT_EQ(scan().customSum("cudfScanFooterCacheHits"), 1);
+  resetIcebergConnector(1 << 20);
+  EXPECT_EQ(scan().customSum("cudfScanFooterCacheMisses"), 1);
+}
+
+TEST_F(CudfIcebergReadTest, emptyRangeSkipsDeleteFiles) {
+  auto file = TempFilePath::create();
+  const auto data = makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  writeToFile(file->getPath(), data);
+  const auto plan = makeTableScanPlan(data->rowType());
+  // Opening this delete file would fail. A range past the last row group
+  // has no rows to delete, even if the cache is disabled.
+  const auto emptySplit = [&]() {
+    return versionedSplit(file)
+        .start(file->fileSize())
+        .length(1)
+        .deleteFiles({IcebergDeleteFile(
+            FileContent::kPositionalDeletes,
+            file->getPath() + ".missing-delete",
+            dwio::common::FileFormat::DWRF,
+            1,
+            1024)})
+        .build();
+  };
+  for (const auto cacheBytes : {0, 1 << 20}) {
+    SCOPED_TRACE(cacheBytes);
+    resetIcebergConnector(cacheBytes);
+    auto task = AssertQueryBuilder(plan)
+                    .maxDrivers(1)
+                    .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "0")
+                    .splits({emptySplit(), emptySplit()})
+                    .assertEmptyResults();
+    const auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
+    EXPECT_EQ(stats.customSum("cudfScanSplitsWithoutRowGroups"), 2);
+    EXPECT_EQ(stats.customSum("processedSplits"), 2);
+    EXPECT_FALSE(stats.hasCustomStat("skippedSplits"));
+    if (cacheBytes != 0) {
+      EXPECT_EQ(stats.customSum("cudfScanFooterCacheMisses"), 1);
+      EXPECT_EQ(stats.customSum("cudfScanFooterCacheHits"), 1);
+    }
   }
 }
 

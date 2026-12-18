@@ -56,7 +56,8 @@ class CudfIcebergDataSource : public ::facebook::velox::cudf_velox::connector::
       folly::Executor* executor,
       const velox_connector::ConnectorQueryCtx* connectorQueryCtx,
       const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
-      const std::shared_ptr<const velox_hive::HiveConfig>& hiveConfig);
+      const std::shared_ptr<const velox_hive::HiveConfig>& hiveConfig,
+      std::shared_ptr<ParquetFooterCache> footerCache = nullptr);
 
   // Override to also adopt the Iceberg split of the background-prepared
   // source.

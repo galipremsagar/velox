@@ -293,16 +293,6 @@ CudfSplitReader::~CudfSplitReader() {
 
 void CudfSplitReader::prepareSplitInternal(
     dwio::common::RuntimeStats& /*runtimeStats*/) {
-  // Read file metadata and cache schema information
-  cacheSchemaFromMetadata();
-  if (splitRowCount_ == 0) {
-    if (ioStats_) {
-      ioStats_->addCounter("cudfScanSplitsWithoutRowGroups", RuntimeCounter(1));
-    }
-    markSplitEmpty();
-    return;
-  }
-
   // No columns to read (e.g. `count(*)`): take the row count from the footer.
   noColumnsToRead_ = readColumnNames_.empty();
   if (noColumnsToRead_) {
@@ -395,7 +385,16 @@ void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
   if (emptySplit_) {
     return;
   }
-  prepareSplitInternal(runtimeStats);
+  // An empty range needs neither a data reader nor Iceberg delete files.
+  cacheSchemaFromMetadata();
+  if (splitRowCount_ == 0) {
+    if (ioStats_) {
+      ioStats_->addCounter("cudfScanSplitsWithoutRowGroups", RuntimeCounter(1));
+    }
+    markSplitEmpty();
+  } else {
+    prepareSplitInternal(runtimeStats);
+  }
 
   // Update runtime stats.
   if (isSplitSkipped()) {

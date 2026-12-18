@@ -38,7 +38,8 @@ CudfIcebergDataSource::CudfIcebergDataSource(
     folly::Executor* executor,
     const velox_connector::ConnectorQueryCtx* connectorQueryCtx,
     const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
-    const std::shared_ptr<const velox_hive::HiveConfig>& hiveConfig)
+    const std::shared_ptr<const velox_hive::HiveConfig>& hiveConfig,
+    std::shared_ptr<ParquetFooterCache> footerCache)
     : CudfHiveDataSource(
           outputType,
           tableHandle,
@@ -48,7 +49,8 @@ CudfIcebergDataSource::CudfIcebergDataSource(
           connectorQueryCtx,
           cudfHiveConfig,
           // The Iceberg split reader resolves partition columns per data file.
-          PartitionKeySource::kSplitReader),
+          PartitionKeySource::kSplitReader,
+          std::move(footerCache)),
       hiveConfig_(hiveConfig) {
   const auto recordColumn =
       [this](const ::facebook::velox::connector::FileColumnHandle& handle) {

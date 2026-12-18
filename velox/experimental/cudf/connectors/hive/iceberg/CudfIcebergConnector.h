@@ -20,6 +20,10 @@
 #include "velox/connectors/hive/HiveConnector.h"
 #include "velox/connectors/hive/iceberg/IcebergConnector.h"
 
+namespace facebook::velox::cudf_velox::connector::hive {
+class ParquetFooterCache;
+}
+
 namespace facebook::velox::cudf_velox::connector::hive::iceberg {
 
 using namespace facebook::velox::connector;
@@ -64,6 +68,7 @@ class CudfIcebergConnector final
   const std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
   const std::shared_ptr<velox::connector::hive::iceberg::IcebergConfig>
       icebergConfig_;
+  const std::shared_ptr<ParquetFooterCache> footerCache_;
 };
 
 /// Factory for creating CudfIcebergConnector instances.
