@@ -377,6 +377,14 @@ void setFilter(GpuDecode* step, ColumnReader* reader, Stream* stream) {
           reinterpret_cast<const common::BigintRange*>(veloxFilter)->upper();
       break;
     }
+    case common::FilterKind::kBoolValue: {
+      // BOOLEAN values are 0 or 1 on the device.
+      const int64_t value = veloxFilter->testBool(true) ? 1 : 0;
+      step->filterKind = WaveFilterKind::kBigintRange;
+      step->filter._.int64Range[0] = value;
+      step->filter._.int64Range[1] = value;
+      break;
+    }
     case common::FilterKind::kIsNull:
       step->filterKind = WaveFilterKind::kNull;
       break;
@@ -535,8 +543,10 @@ std::unique_ptr<GpuDecode> FormatData::makeStep(
     if (blockIdx == 0) {
       VELOX_CHECK_GE(op.waveVector->size(), op.rows.size());
     }
-    step->result =
-        op.waveVector->values<char>() + kindSize * blockIdx * rowsPerBlock;
+    // A struct has only nulls.
+    step->result = op.waveVector->type()->isRow()
+        ? nullptr
+        : op.waveVector->values<char>() + kindSize * blockIdx * rowsPerBlock;
     step->resultNulls = op.waveVector->nulls()
         ? op.waveVector->nulls() + blockIdx * rowsPerBlock
         : nullptr;

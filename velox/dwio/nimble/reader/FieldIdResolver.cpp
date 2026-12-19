@@ -50,7 +50,7 @@ std::optional<int32_t> fieldIdOf(
 
 std::optional<TypePtr> resolveExposedType(
     const TypePtr& requestedType,
-    const dwio::common::ParquetFieldId& requestedFieldId,
+    const dwio::common::FieldId& requestedFieldId,
     const facebook::nimble::Type& fileType,
     std::string_view fieldIdAttributeKey) {
   switch (requestedType->kind()) {
@@ -196,15 +196,15 @@ std::optional<TypePtr> resolveExposedType(
 
 std::optional<FieldIdSchemaResolution> resolveSchema(
     const RowTypePtr& requestedSchema,
-    const std::vector<dwio::common::ParquetFieldId>& requestedFieldIds,
+    const std::vector<dwio::common::FieldId>& requestedFieldIds,
     const facebook::nimble::Type& fileSchema,
     std::string_view fieldIdAttributeKey) {
-  // Synthesize a top-level ParquetFieldId wrapping the per-column
+  // Synthesize a top-level FieldId wrapping the per-column
   // field-id tree, mirroring the wrapper shape produced by
   // `IcebergDataSink::createWriterOptions`. The wrapper's own `fieldId`
   // is never matched -- only its `children` are consumed by the Row
   // dispatch arm below.
-  dwio::common::ParquetFieldId rootFieldId{
+  dwio::common::FieldId rootFieldId{
       .fieldId = -1, .children = requestedFieldIds};
   auto exposed = resolveExposedType(
       requestedSchema, rootFieldId, fileSchema, fieldIdAttributeKey);

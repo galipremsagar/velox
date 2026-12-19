@@ -16,7 +16,7 @@
 
 #include <gtest/gtest.h>
 
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/reader/FieldIdResolver.h"
@@ -71,7 +71,7 @@ Attrs icebergId(int32_t id) {
 // the NIMBLE reader wires into the generic FieldIdResolver.
 std::optional<FieldIdSchemaResolution> resolveByFieldId(
     const RowTypePtr& requestedSchema,
-    const std::vector<dwio::common::ParquetFieldId>& requestedFieldIds,
+    const std::vector<dwio::common::FieldId>& requestedFieldIds,
     const facebook::nimble::Type& fileSchema) {
   return resolveSchema(
       requestedSchema, requestedFieldIds, fileSchema, "iceberg.id");
@@ -134,10 +134,10 @@ std::shared_ptr<const Type> fileSchema(
   return rowWithoutId(std::move(names), std::move(children));
 }
 
-dwio::common::ParquetFieldId pf(
+dwio::common::FieldId pf(
     int32_t fieldId,
-    std::vector<dwio::common::ParquetFieldId> children = {}) {
-  return dwio::common::ParquetFieldId{
+    std::vector<dwio::common::FieldId> children = {}) {
+  return dwio::common::FieldId{
       .fieldId = fieldId, .children = std::move(children)};
 }
 
@@ -415,7 +415,7 @@ TEST_F(FieldIdResolverTest, nestedFileColumnWithoutIcebergIdKept) {
       std::vector<std::string>({"name", "age"}));
 }
 
-// ParquetFieldId children count mismatch at MAP level: a MAP must have
+// FieldId children count mismatch at MAP level: a MAP must have
 // exactly two children in [key, value] order. Anything else bails.
 TEST_F(FieldIdResolverTest, mapFieldIdChildrenCountMismatch) {
   auto file = fileSchema(
@@ -427,7 +427,7 @@ TEST_F(FieldIdResolverTest, mapFieldIdChildrenCountMismatch) {
 }
 
 // Requested schema / fieldId count mismatch at the top level. Top-level
-// is wrapped in a synthesized ParquetFieldId, so the size check happens
+// is wrapped in a synthesized FieldId, so the size check happens
 // inside the Row dispatch arm against `requestedRow.size()`.
 TEST_F(FieldIdResolverTest, topLevelChildrenCountMismatch) {
   auto file = fileSchema({"a", "b"}, {scalar(100), scalar(200)});

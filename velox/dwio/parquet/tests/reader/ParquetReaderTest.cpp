@@ -212,18 +212,13 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
 
   ParquetWriterOptions writerOptions;
   writerOptions.parquetFieldIds = {
-      ParquetFieldId{10, {}},
-      ParquetFieldId{20, {}},
-      ParquetFieldId{30, {}},
-      ParquetFieldId{
-          40,
-          {ParquetFieldId{
-              41, {ParquetFieldId{42, {}}, ParquetFieldId{43, {}}}}}},
-      ParquetFieldId{
+      FieldId{10, {}},
+      FieldId{20, {}},
+      FieldId{30, {}},
+      FieldId{40, {FieldId{41, {FieldId{42, {}}, FieldId{43, {}}}}}},
+      FieldId{
           50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{
-               52, {ParquetFieldId{53, {}}, ParquetFieldId{54, {}}}}}},
+          {FieldId{51, {}}, FieldId{52, {FieldId{53, {}}, FieldId{54, {}}}}}},
   };
   auto* sink = write(data, writerOptions);
 
@@ -241,17 +236,12 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
   readerOptions.setFileSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
   readerOptions.setFieldIds({
-      ParquetFieldId{20, {}},
-      ParquetFieldId{
-          40,
-          {ParquetFieldId{
-              41, {ParquetFieldId{43, {}}, ParquetFieldId{42, {}}}}}},
-      ParquetFieldId{
+      FieldId{20, {}},
+      FieldId{40, {FieldId{41, {FieldId{43, {}}, FieldId{42, {}}}}}},
+      FieldId{
           50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{
-               52, {ParquetFieldId{54, {}}, ParquetFieldId{53, {}}}}}},
-      ParquetFieldId{10, {}},
+          {FieldId{51, {}}, FieldId{52, {FieldId{54, {}}, FieldId{53, {}}}}}},
+      FieldId{10, {}},
   });
 
   auto readerBundle =
@@ -296,11 +286,8 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
   projectedReaderOptions.setColumnMappingMode(
       ColumnMappingMode::kParquetFieldId);
   projectedReaderOptions.setFieldIds({
-      ParquetFieldId{40, {ParquetFieldId{41, {ParquetFieldId{43, {}}}}}},
-      ParquetFieldId{
-          50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{52, {ParquetFieldId{54, {}}}}}},
+      FieldId{40, {FieldId{41, {FieldId{43, {}}}}}},
+      FieldId{50, {FieldId{51, {}}, FieldId{52, {FieldId{54, {}}}}}},
   });
 
   auto projectedReaderBundle = readerBuilder(*sink, projectedOutputType)
@@ -343,8 +330,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
       {makeFlatVector<int32_t>({1, 2}),
        makeFlatVector<std::string>({"x", "y"})});
   ParquetWriterOptions writerOptions;
-  writerOptions.parquetFieldIds = {
-      ParquetFieldId{1, {}}, ParquetFieldId{2, {}}};
+  writerOptions.parquetFieldIds = {FieldId{1, {}}, FieldId{2, {}}};
   auto* sink = write(data, writerOptions);
 
   // Read back with output schema [z(fid=3), a(fid=1), b(fid=2)].
@@ -355,8 +341,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
   readerOptions.setFileSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
-  readerOptions.setFieldIds(
-      {ParquetFieldId{3, {}}, ParquetFieldId{1, {}}, ParquetFieldId{2, {}}});
+  readerOptions.setFieldIds({FieldId{3, {}}, FieldId{1, {}}, FieldId{2, {}}});
 
   auto readerBundle =
       readerBuilder(*sink, outputType).options(readerOptions).build();
@@ -884,7 +869,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
   auto buildReader = [this](
                          const std::string& filePath,
                          const RowTypePtr& outputType,
-                         std::vector<ParquetFieldId> fieldIds) {
+                         std::vector<FieldId> fieldIds) {
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
     readerOptions.setFileSchema(outputType);
     readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
@@ -911,14 +896,14 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
         filePath,
         outputType,
         {
-            ParquetFieldId{
+            FieldId{
                 1,
-                {ParquetFieldId{
+                {FieldId{
                     2,
                     {
-                        ParquetFieldId{4, {}},
-                        ParquetFieldId{99, {}},
-                        ParquetFieldId{3, {}},
+                        FieldId{4, {}},
+                        FieldId{99, {}},
+                        FieldId{3, {}},
                     }}}},
         });
 
@@ -961,7 +946,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
         filePath,
         outputType,
         {
-            ParquetFieldId{1, {ParquetFieldId{2, {ParquetFieldId{3, {}}}}}},
+            FieldId{1, {FieldId{2, {FieldId{3, {}}}}}},
         });
     EXPECT_EQ(
         readerBundle.reader->rowType()->toString(), outputType->toString());

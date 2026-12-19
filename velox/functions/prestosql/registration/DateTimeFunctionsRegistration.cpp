@@ -115,6 +115,11 @@ void registerSimpleFunctions(
       {prefix + "date"}, {}, true, defaultOwner);
   registerFunction<DateFunction, Date, TimestampWithTimezone>(
       {prefix + "date"}, {}, true, defaultOwner);
+  registerFunction<
+      DateFunction,
+      Date,
+      TimestampWithTimezone,
+      Constant<Varchar>>({prefix + "date"}, {}, true, defaultOwner);
   registerFunction<TimeZoneHourFunction, int64_t, TimestampWithTimezone>(
       {prefix + "timezone_hour"}, {}, true, defaultOwner);
 
@@ -237,6 +242,11 @@ void registerSimpleFunctions(
       {prefix + "hour"}, {}, true, defaultOwner);
   registerFunction<HourFunction, int64_t, TimestampWithTimezone>(
       {prefix + "hour"}, {}, true, defaultOwner);
+  registerFunction<
+      HourFunction,
+      int64_t,
+      TimestampWithTimezone,
+      Constant<Varchar>>({prefix + "hour"}, {}, true, defaultOwner);
   registerFunction<HourFunction, int64_t, Time>(
       {prefix + "hour"}, {}, true, defaultOwner);
   registerFunction<HourFromIntervalFunction, int64_t, IntervalDayTime>(
@@ -291,6 +301,12 @@ void registerSimpleFunctions(
       TimestampWithTimezone,
       Varchar,
       TimestampWithTimezone>({prefix + "date_trunc"}, {}, true, defaultOwner);
+  registerFunction<
+      DateTruncFunction,
+      TimestampWithTimezone,
+      Varchar,
+      TimestampWithTimezone,
+      Constant<Varchar>>({prefix + "date_trunc"}, {}, true, defaultOwner);
   registerFunction<DateTruncFunction, Time, Varchar, Time>(
       {prefix + "date_trunc"}, {}, true, defaultOwner);
   registerFunction<DateAddFunction, Date, Varchar, int64_t, Date>(
@@ -321,6 +337,12 @@ void registerSimpleFunctions(
       {prefix + "date_format"}, {}, true, defaultOwner);
   registerFunction<DateFormatFunction, Varchar, TimestampWithTimezone, Varchar>(
       {prefix + "date_format"}, {}, true, defaultOwner);
+  registerFunction<
+      DateFormatFunction,
+      Varchar,
+      TimestampWithTimezone,
+      Varchar,
+      Constant<Varchar>>({prefix + "date_format"}, {}, true, defaultOwner);
   registerFunction<FormatDateTimeFunction, Varchar, Timestamp, Varchar>(
       {prefix + "format_datetime"}, {}, true, defaultOwner);
   registerFunction<
@@ -328,6 +350,12 @@ void registerSimpleFunctions(
       Varchar,
       TimestampWithTimezone,
       Varchar>({prefix + "format_datetime"}, {}, true, defaultOwner);
+  registerFunction<
+      FormatDateTimeFunction,
+      Varchar,
+      TimestampWithTimezone,
+      Varchar,
+      Constant<Varchar>>({prefix + "format_datetime"}, {}, true, defaultOwner);
   registerFunction<
       ParseDateTimeFunction,
       TimestampWithTimezone,

@@ -430,6 +430,11 @@ class Filter : public velox::ISerializable {
   between(std::string min, std::string max, bool nullAllowed = false);
   static std::unique_ptr<BytesRange>
   betweenExclusive(std::string min, std::string max, bool nullAllowed = false);
+  /// Accepts values in [min, max).
+  static std::unique_ptr<BytesRange> betweenUpperExclusive(
+      std::string min,
+      std::string max,
+      bool nullAllowed = false);
   static std::unique_ptr<NegatedBytesRange>
   notBetween(std::string min, std::string max, bool nullAllowed = false);
   static std::unique_ptr<NegatedBytesRange> notBetweenExclusive(

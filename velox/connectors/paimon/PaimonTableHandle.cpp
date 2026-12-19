@@ -591,12 +591,13 @@ PaimonTableHandle::PaimonTableHandle(
     : connector::FileTableHandle(
           std::move(connectorId),
           std::move(tableName),
+          std::move(dbName),
           std::move(subfieldFilters),
           std::move(remainingFilter),
           storedDataColumns(rowType, partitionKeys),
           /*tableParameters=*/{},
           sampleRate,
-          std::move(dbName)),
+          /*requiredSubfieldsComplete=*/false),
       schemaId_(schemaId),
       rowType_(std::move(rowType)),
       fieldIds_(std::move(fieldIds)),
@@ -628,7 +629,7 @@ std::string PaimonTableHandle::toString() const {
   return fmt::format(
       "PaimonTableHandle[table {}, schemaId {}, tableType {}, dataColumns {}, "
       "sampleRate {}]",
-      tableName(),
+      name(),
       schemaId_,
       tableType_,
       dataColumns()->toString(),
@@ -641,14 +642,14 @@ folly::dynamic PaimonTableHandle::serialize() const {
         filter,
         "Null filter for subfield '{}' in table '{}'",
         subfield.toString(),
-        tableName());
+        name());
   }
   for (size_t i = 0; i < filterColumnHandles_.size(); ++i) {
     VELOX_USER_CHECK_NOT_NULL(
         filterColumnHandles_[i],
         "Null filter column handle at index {} in table '{}'",
         i,
-        tableName());
+        name());
   }
 
   folly::dynamic obj = serializeFileFields("PaimonTableHandle");

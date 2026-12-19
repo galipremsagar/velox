@@ -65,6 +65,10 @@ const std::unordered_set<std::string>& prestoSkippedFunctions() {
       "plus(timestamp,interval year to month) -> timestamp",
       "plus(interval year to month,timestamp) -> timestamp",
       "minus(timestamp,interval year to month) -> timestamp",
+      // Zone overloads that Presto Java does not have yet.
+      "date(timestamp with time zone,constant varchar) -> date",
+      "hour(timestamp with time zone,constant varchar) -> bigint",
+      "date_trunc(varchar,timestamp with time zone,constant varchar) -> timestamp with time zone",
       // https://github.com/facebookincubator/velox/issues/8438#issuecomment-1907234044
       "regexp_extract",
       "regexp_extract_all",

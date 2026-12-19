@@ -37,10 +37,10 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/ColumnSelector.h"
 #include "velox/dwio/common/ErrorTolerance.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/FlatMapHelper.h"
 #include "velox/dwio/common/FlushPolicy.h"
 #include "velox/dwio/common/InputStream.h"
-#include "velox/dwio/common/ParquetFieldId.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/UnitLoader.h"
 #include "velox/dwio/common/encryption/Encryption.h"
@@ -129,22 +129,25 @@ enum class ColumnMappingMode {
   /// mode instead of interpreting it as a generic column identity mechanism.
   kParquetFieldId,
 
-  /// Matches physical fields to requested columns by Iceberg field id carried
-  /// as per-type string attributes ("iceberg.id") in the file schema.
+  /// Matches physical fields to requested columns by field id carried as
+  /// per-type string attributes in the file schema, under the key that
+  /// ReaderOptions::fieldIdAttributeKey() names, such as "iceberg.id" for
+  /// Iceberg or "paimon.id" for Paimon. The DWRF reader reads "iceberg.id"
+  /// when the key is empty.
   ///
-  /// Use this mode for DWRF/ORC files written for Iceberg, where a column's
-  /// identity is its field id rather than its name or position. Unlike
-  /// kParquetFieldId (which reads physical Parquet field_id metadata), this
-  /// mode
-  /// reads the ORC-spec attribute convention that DWRF/ORC writers stamp onto
-  /// each schema node. The caller provides ReaderOptions::fieldIds() describing
-  /// the requested (table) schema's field ids, aligned to fileSchema() at every
-  /// row-typed level. The reader renames the file's columns to the requested
-  /// names that share their field id, so a downstream name-based read resolves
-  /// renames, reorders, deletions, and drop/re-add-with-same-name correctly.
-  /// Physical nodes without an "iceberg.id" attribute do not match any positive
-  /// requested field id and are surfaced as missing (the connector materializes
-  /// them as null or the table format's default value).
+  /// Use this mode for DWRF, ORC and Nimble files of table formats such as
+  /// Iceberg and Paimon, where a column's identity is its field id rather than
+  /// its name or position. Unlike kParquetFieldId (which reads physical Parquet
+  /// field_id metadata), this mode reads the attributes that DWRF, ORC and
+  /// Nimble writers stamp onto each schema node. The caller provides
+  /// ReaderOptions::fieldIds() describing the requested (table) schema's field
+  /// ids, aligned to fileSchema() at every row-typed level. The reader renames
+  /// the file's columns to the requested names that share their field id, so a
+  /// downstream name-based read resolves renames, reorders, deletions, and
+  /// drop/re-add-with-same-name correctly. Physical nodes without the attribute
+  /// do not match any positive requested field id and are surfaced as missing
+  /// (the connector materializes them as null or the table format's default
+  /// value).
   kFieldId,
 };
 
@@ -803,9 +806,9 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Sets the requested (table) schema field ids for
-  /// ColumnMappingMode::kFieldId, one ParquetFieldId tree per top-level column,
+  /// ColumnMappingMode::kFieldId, one FieldId tree per top-level column,
   /// aligned to fileSchema().
-  ReaderOptions& setFieldIds(std::vector<ParquetFieldId> fieldIds) {
+  ReaderOptions& setFieldIds(std::vector<FieldId> fieldIds) {
     fieldIds_ = std::move(fieldIds);
     return *this;
   }
@@ -858,7 +861,7 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Gets the requested schema field ids for ColumnMappingMode::kFieldId.
-  const std::vector<ParquetFieldId>& fieldIds() const {
+  const std::vector<FieldId>& fieldIds() const {
     return fieldIds_;
   }
 
@@ -1115,7 +1118,7 @@ class ReaderOptions : public io::ReaderOptions {
   uint64_t tailLocation_{std::numeric_limits<uint64_t>::max()};
   FileFormat fileFormat_{FileFormat::UNKNOWN};
   RowTypePtr fileSchema_;
-  std::vector<ParquetFieldId> fieldIds_;
+  std::vector<FieldId> fieldIds_;
   std::string fieldIdAttributeKey_;
   SerDeOptions serDeOptions_;
   std::unordered_map<std::string, std::string> properties_{};

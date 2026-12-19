@@ -131,6 +131,17 @@ class StreamDataParser {
   template <typename Callback>
   void iterateStreams(Callback&& callback) {
     decompressBlob();
+    if (!legacyHeaderless_) {
+      // The trailer readers have only the end pointer. A truncated payload can
+      // claim a size below their sanity cap but larger than the whole body.
+      const auto bodySize = static_cast<size_t>(end_ - pos_);
+      NIMBLE_CHECK_FILE_GE(
+          bodySize, sizeof(uint32_t), "Body is too small for its trailer size");
+      NIMBLE_CHECK_FILE_LE(
+          detail::readTrailerSize(end_),
+          bodySize - sizeof(uint32_t),
+          "Trailer size sanity cap exceeded: trailer is larger than its body");
+    }
     if (legacyHeaderless_) {
       // Legacy headerless format: streams in order with inline u32 sizes.
       uint32_t offset = 0;

@@ -16,6 +16,8 @@
 
 #include "velox/dwio/common/Reader.h"
 
+#include <fmt/format.h>
+
 namespace facebook::velox::dwio::common {
 
 using namespace velox::common;
@@ -354,6 +356,96 @@ TypePtr Reader::updateColumnNames(
     const TypePtr& fileType,
     const TypePtr& tableType) {
   return updateColumnNamesImpl(fileType, tableType, "", "");
+}
+
+// static
+TypePtr Reader::renameColumnsByFieldId(
+    const TypeWithId& fileType,
+    const std::function<std::optional<int32_t>(uint32_t nodeId)>&
+        getFileFieldId,
+    const TypePtr& tableType,
+    const std::vector<FieldId>& tableFieldIds,
+    std::string_view unmatchedPrefix) {
+  const auto& type = fileType.type();
+  // The branches below read 'tableType' as the kind of 'type'. A node of
+  // another kind, such as an INTEGER column the table widened to BIGINT, keeps
+  // its file type, and the reader's type compatibility check then accepts the
+  // promotion or fails the read.
+  if (type->kind() != tableType->kind()) {
+    return type;
+  }
+
+  if (type->isRow()) {
+    const auto& tableRow = tableType->asRow();
+    const auto numTableFields =
+        std::min<size_t>(tableRow.size(), tableFieldIds.size());
+    folly::F14FastMap<int32_t, column_index_t> tableFieldByFieldId;
+    tableFieldByFieldId.reserve(numTableFields);
+    for (column_index_t i = 0; i < numTableFields; ++i) {
+      tableFieldByFieldId.emplace(tableFieldIds[i].fieldId, i);
+    }
+
+    std::vector<std::string> names;
+    std::vector<TypePtr> types;
+    names.reserve(fileType.size());
+    types.reserve(fileType.size());
+    for (uint32_t i = 0; i < fileType.size(); ++i) {
+      const auto& field = *fileType.childAt(i);
+      std::optional<column_index_t> tableField;
+      if (const auto fieldId = getFileFieldId(field.id())) {
+        if (const auto it = tableFieldByFieldId.find(*fieldId);
+            it != tableFieldByFieldId.end()) {
+          tableField = it->second;
+        }
+      }
+      if (!tableField.has_value()) {
+        names.push_back(fmt::format("{}{}", unmatchedPrefix, field.id()));
+        types.push_back(field.type());
+        continue;
+      }
+      names.push_back(tableRow.nameOf(*tableField));
+      types.push_back(renameColumnsByFieldId(
+          field,
+          getFileFieldId,
+          tableRow.childAt(*tableField),
+          tableFieldIds[*tableField].children,
+          unmatchedPrefix));
+    }
+    return ROW(std::move(names), std::move(types));
+  }
+
+  if (type->isArray()) {
+    if (tableFieldIds.empty() || fileType.size() == 0) {
+      return type;
+    }
+    return ARRAY(renameColumnsByFieldId(
+        *fileType.childAt(0),
+        getFileFieldId,
+        tableType->asArray().elementType(),
+        tableFieldIds[0].children,
+        unmatchedPrefix));
+  }
+
+  if (type->isMap()) {
+    if (tableFieldIds.size() < 2 || fileType.size() < 2) {
+      return type;
+    }
+    auto keyType = renameColumnsByFieldId(
+        *fileType.childAt(0),
+        getFileFieldId,
+        tableType->asMap().keyType(),
+        tableFieldIds[0].children,
+        unmatchedPrefix);
+    auto valueType = renameColumnsByFieldId(
+        *fileType.childAt(1),
+        getFileFieldId,
+        tableType->asMap().valueType(),
+        tableFieldIds[1].children,
+        unmatchedPrefix);
+    return MAP(std::move(keyType), std::move(valueType));
+  }
+
+  return type;
 }
 
 } // namespace facebook::velox::dwio::common

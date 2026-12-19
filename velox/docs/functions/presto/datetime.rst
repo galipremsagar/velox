@@ -139,6 +139,18 @@ When :doc:`adjust_timestamp_to_session_timezone <../../configs>` is false,
 extraction functions can violate the coercion invariant for these values,
 including wall clocks skipped by daylight-saving transitions.
 
+:func:`date`, :func:`date_format`, :func:`date_trunc`, :func:`format_datetime`
+and :func:`hour` accept a ``TIMESTAMP WITH TIME ZONE`` followed by a ``zone``
+argument. They read the value's instant in ``zone``. The result depends only on
+the instant and ``zone``, so it is the same with either
+``ignore_time_zone_label`` setting and any session time zone::
+
+    SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'UTC');           -- 2
+    SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'Asia/Kolkata');  -- 8
+
+``zone`` is a constant zone name or offset such as ``+05:30``. An unknown
+zone is an error.
+
 .. function:: at_timezone(value, zone)
 
     Renders ``value`` in ``zone``. Date-time function registration selects the
@@ -188,6 +200,11 @@ including wall clocks skipped by daylight-saving transitions.
 .. function:: date(x) -> date
 
     This is an alias for ``CAST(x AS date)``.
+
+.. function:: date(x, zone) -> date
+   :noindex:
+
+    Returns the date of ``x`` in ``zone``. ``x`` is a timestamp with time zone.
 
 .. function:: from_iso8601_date(string) -> date
 
@@ -333,6 +350,12 @@ The above examples use the timestamp ``2001-08-22 03:04:05.321`` as the input.
 
     Returns ``x`` truncated to ``unit``. The supported types for ``x`` are TIMESTAMP, DATE, and TIMESTAMP WITH TIME ZONE.
 
+.. function:: date_trunc(unit, x, zone) -> timestamp with time zone
+   :noindex:
+
+    Returns the instant that starts the ``unit`` containing ``x`` in ``zone``,
+    labeled with ``zone``. ``x`` is a timestamp with time zone.
+
 Interval Functions
 ------------------
 
@@ -446,6 +469,12 @@ Specifier Description
 
     Formats ``x`` as a string using ``format``. ``x`` is a timestamp or a timestamp with time zone.
 
+.. function:: date_format(x, format, zone) -> varchar
+   :noindex:
+
+    Formats ``x`` in ``zone`` as a string using ``format``. ``x`` is a
+    timestamp with time zone.
+
 .. function:: date_parse(string, format) -> timestamp
 
     Parses ``string`` into a timestamp using ``format``.
@@ -467,6 +496,12 @@ of GMT.
 .. function:: format_datetime(timestamp, format) -> varchar
 
     Formats ``timestamp`` as a string using ``format``.
+
+.. function:: format_datetime(timestamp, format, zone) -> varchar
+   :noindex:
+
+    Formats ``timestamp`` in ``zone`` as a string using ``format``. Time zone
+    fields print ``zone``. ``timestamp`` is a timestamp with time zone.
 
 .. function:: parse_datetime(string, format) -> timestamp with time zone
 
@@ -515,6 +550,12 @@ arbitrary large timestamps.
     Returns the hour of the day from ``x``. The value ranges from 0 to 23.
     Supported types for ``x`` are: DATE, TIMESTAMP, TIMESTAMP WITH TIME ZONE,
     INTERVAL DAY TO SECOND¶.
+
+.. function:: hour(x, zone) -> bigint
+   :noindex:
+
+    Returns the hour of the day of ``x`` in ``zone``. ``x`` is a timestamp with
+    time zone.
 
 .. function:: last_day_of_month(x) -> date
 

@@ -111,6 +111,27 @@ class DateTimeFunctionsTest : public functions::test::FunctionBaseTest {
     });
   }
 
+  // Runs 'check' with an America/Los_Angeles session under every combination
+  // of 'ignore_time_zone_label' and 'adjust_timestamp_to_session_timezone'.
+  void testAllTimestampModes(const std::function<void()>& check) {
+    for (const auto* ignoreTimeZoneLabel : {"false", "true"}) {
+      for (const auto* adjustTimestampToTimezone : {"false", "true"}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "ignore_time_zone_label={}, adjust_timestamp_to_session_timezone={}",
+                ignoreTimeZoneLabel,
+                adjustTimestampToTimezone));
+        queryCtx_->testingOverrideConfigUnsafe({
+            {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+            {core::QueryConfig::kIgnoreTimeZoneLabel, ignoreTimeZoneLabel},
+            {core::QueryConfig::kAdjustTimestampToTimezone,
+             adjustTimestampToTimezone},
+        });
+        check();
+      }
+    }
+  }
+
   void setQuerySessionStartTime(int64_t sessionStartTime) {
     queryCtx_->testingOverrideConfigUnsafe({
         {core::QueryConfig::kSessionStartTime,
@@ -208,12 +229,16 @@ bool operator==(
 
 TEST_F(DateTimeFunctionsTest, dateTruncSignatures) {
   auto signatures = getSignatureStrings("date_trunc");
-  ASSERT_EQ(4, signatures.size());
+  ASSERT_EQ(5, signatures.size());
 
   ASSERT_EQ(
       1,
       signatures.count(
           "(varchar,timestamp with time zone) -> timestamp with time zone"));
+  ASSERT_EQ(
+      1,
+      signatures.count(
+          "(varchar,timestamp with time zone,constant varchar) -> timestamp with time zone"));
   ASSERT_EQ(1, signatures.count("(varchar,date) -> date"));
   ASSERT_EQ(1, signatures.count("(varchar,timestamp) -> timestamp"));
   ASSERT_EQ(1, signatures.count("(varchar,time) -> time"));
@@ -1033,6 +1058,76 @@ TEST_F(DateTimeFunctionsTest, hourTimestampWithTimezoneLegacyDefault) {
   EXPECT_EQ(
       1,
       hourTimestampWithTimezone(TimestampWithTimezone(28'800'000, "-07:00")));
+}
+
+TEST_F(DateTimeFunctionsTest, hourInZone) {
+  // Instants labeled New York; the zone argument decides the result.
+  // 2027-03-14 02:30 UTC: 02:30 does not exist in the Los Angeles session.
+  const auto springForward =
+      packTimestampWithTimeZone(1'804'991'400'000, "America/New_York");
+  // 2027-11-07 08:30 and 09:30 UTC: both read 01:30 in Los Angeles.
+  const auto firstOneThirty =
+      packTimestampWithTimeZone(1'825'576'200'000, "America/New_York");
+  const auto secondOneThirty =
+      packTimestampWithTimeZone(1'825'579'800'000, "America/New_York");
+  // 2027-03-14 10:30 UTC reads 03:30 in Los Angeles, just after it skips 02:xx.
+  const auto afterLosAngelesGap =
+      packTimestampWithTimeZone(1'805'020'200'000, "America/New_York");
+
+  testAllTimestampModes([&] {
+    const auto hour = [&](int64_t timestampWithTimezone,
+                          std::string_view zone) {
+      return evaluateOnce<int64_t>(
+          fmt::format("hour(c0, '{}')", zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(timestampWithTimezone));
+    };
+    EXPECT_EQ(2, hour(springForward, "UTC"));
+    EXPECT_EQ(8, hour(springForward, "Asia/Kolkata"));
+    EXPECT_EQ(21, hour(springForward, "America/New_York"));
+    EXPECT_EQ(18, hour(springForward, "America/Los_Angeles"));
+    EXPECT_EQ(1, hour(firstOneThirty, "America/Los_Angeles"));
+    EXPECT_EQ(1, hour(secondOneThirty, "America/Los_Angeles"));
+    EXPECT_EQ(3, hour(afterLosAngelesGap, "America/Los_Angeles"));
+
+    const auto data = makeRowVector({makeNullableFlatVector<int64_t>(
+        {springForward, std::nullopt}, TIMESTAMP_WITH_TIME_ZONE())});
+    assertEqualVectors(
+        makeNullableFlatVector<int64_t>({8, std::nullopt}),
+        evaluate("hour(c0, '+05:30')", data));
+    assertEqualVectors(
+        makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt}),
+        evaluate("hour(c0, CAST(NULL AS VARCHAR))", data));
+  });
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<int64_t>(
+          "hour(c0, 'Mars/Olympus')",
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(springForward)),
+      "Unknown time zone: 'Mars/Olympus'");
+}
+
+TEST_F(DateTimeFunctionsTest, zoneArgumentMustBeConstant) {
+  const auto data = makeRowVector({
+      makeFlatVector<int64_t>(
+          {packTimestampWithTimeZone(0, "UTC")}, TIMESTAMP_WITH_TIME_ZONE()),
+      makeFlatVector<std::string>({"UTC"}),
+  });
+  for (const auto& [expression, position] :
+       std::vector<std::pair<std::string, int>>{
+           {"date(c0, c1)", 2},
+           {"hour(c0, c1)", 2},
+           {"date_trunc('day', c0, c1)", 3},
+           {"date_format(c0, '%H', c1)", 3},
+           {"format_datetime(c0, 'HH', c1)", 3}}) {
+    SCOPED_TRACE(expression);
+    const auto name = expression.substr(0, expression.find('('));
+    VELOX_ASSERT_USER_THROW(
+        evaluate(expression, data),
+        fmt::format(
+            "Argument must be constant: {}, position {}", name, position));
+  }
 }
 
 TEST_F(DateTimeFunctionsTest, hourDate) {
@@ -3119,6 +3214,75 @@ TEST_F(DateTimeFunctionsTest, dateTruncTimestampWithTimezoneLegacyDefault) {
       14400.0, truncDayEpoch(TimestampWithTimezone(28'800'000, "-04:00")));
   EXPECT_EQ(
       25200.0, truncDayEpoch(TimestampWithTimezone(28'800'000, "-07:00")));
+}
+
+TEST_F(DateTimeFunctionsTest, dateTruncInZone) {
+  // The result is the instant that starts the unit in the zone argument,
+  // labeled with that zone.
+  testAllTimestampModes([&] {
+    const auto dateTrunc = [&](std::string_view unit,
+                               int64_t millis,
+                               std::string_view zone) {
+      return evaluateOnce<int64_t>(
+          fmt::format("date_trunc('{}', c0, '{}')", unit, zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(packTimestampWithTimeZone(millis, "America/New_York")));
+    };
+    // 2026-12-14 20:00 UTC: 12-15 01:30 in Kolkata, 12-14 14:00 in Chicago.
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'797'273'000'000, "Asia/Kolkata"),
+        dateTrunc("day", 1'797'278'400'000, "Asia/Kolkata"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'796'104'800'000, "America/Chicago"),
+        dateTrunc("month", 1'797'278'400'000, "America/Chicago"));
+    // 2027-03-14 02:45 UTC is 08:15 in Kolkata.
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'804'991'400'000, "Asia/Kolkata"),
+        dateTrunc("hour", 1'804'992'300'000, "Asia/Kolkata"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'804'992'300'000, "Asia/Kolkata"),
+        dateTrunc("second", 1'804'992'300'123, "Asia/Kolkata"));
+    // 2027-11-07 08:30 and 09:30 UTC: both read 01:30 in Los Angeles.
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'825'574'400'000, "America/Los_Angeles"),
+        dateTrunc("hour", 1'825'576'200'000, "America/Los_Angeles"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'825'578'000'000, "America/Los_Angeles"),
+        dateTrunc("hour", 1'825'579'800'000, "America/Los_Angeles"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'825'570'800'000, "America/Los_Angeles"),
+        dateTrunc("day", 1'825'579'800'000, "America/Los_Angeles"));
+    // 2027-03-14 10:30 UTC is 03:30 in Los Angeles, just after it skips 02:xx.
+    // That day starts at 08:00 UTC and is 23 hours long.
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'805'018'400'000, "America/Los_Angeles"),
+        dateTrunc("hour", 1'805'020'200'000, "America/Los_Angeles"));
+    EXPECT_EQ(
+        packTimestampWithTimeZone(1'805'011'200'000, "America/Los_Angeles"),
+        dateTrunc("day", 1'805'020'200'000, "America/Los_Angeles"));
+
+    const auto input =
+        packTimestampWithTimeZone(1'797'278'400'000, "America/New_York");
+    const auto data = makeRowVector({makeNullableFlatVector<int64_t>(
+        {input, std::nullopt}, TIMESTAMP_WITH_TIME_ZONE())});
+    assertEqualVectors(
+        makeNullableFlatVector<int64_t>(
+            {packTimestampWithTimeZone(1'797'273'000'000, "Asia/Kolkata"),
+             std::nullopt},
+            TIMESTAMP_WITH_TIME_ZONE()),
+        evaluate("date_trunc('day', c0, 'Asia/Kolkata')", data));
+    assertEqualVectors(
+        makeNullableFlatVector<int64_t>(
+            {std::nullopt, std::nullopt}, TIMESTAMP_WITH_TIME_ZONE()),
+        evaluate("date_trunc('day', c0, CAST(NULL AS VARCHAR))", data));
+  });
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<int64_t>(
+          "date_trunc('day', c0, 'Mars/Olympus')",
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(packTimestampWithTimeZone(1'797'278'400'000, "UTC"))),
+      "Unknown time zone: 'Mars/Olympus'");
 }
 
 TEST_F(DateTimeFunctionsTest, dateAddDate) {
@@ -5299,10 +5463,12 @@ TEST_F(DateTimeFunctionsTest, formatDateTime) {
           parseTimestamp("1970-01-01 00:00:00"), "YYYY-MM-dd HH:mm:ss"));
 
   // User format errors or unsupported errors.
-  EXPECT_THROW(
-      formatDatetime(parseTimestamp("1970-01-01"), "q"), VeloxUserError);
-  EXPECT_THROW(
-      formatDatetime(parseTimestamp("1970-01-01"), "'abcd"), VeloxUserError);
+  VELOX_ASSERT_THROW(
+      formatDatetime(parseTimestamp("1970-01-01"), "q"),
+      "Specifier q is not supported.");
+  VELOX_ASSERT_THROW(
+      formatDatetime(parseTimestamp("1970-01-01"), "'abcd"),
+      "No closing single quote for literal");
 
   // Time zone name patterns aren't supported when there isn't a time zone
   // available.
@@ -5398,6 +5564,66 @@ TEST_F(
       "01:00",
       formatDatetimeTimestampWithTimezone(
           TimestampWithTimezone(28'800'000, "-07:00")));
+}
+
+TEST_F(DateTimeFunctionsTest, formatDatetimeInZone) {
+  // 2027-03-14 02:30 UTC: 02:30 does not exist in the Los Angeles session.
+  const auto springForward =
+      packTimestampWithTimeZone(1'804'991'400'000, "America/New_York");
+  // 2027-03-13 21:00 UTC is 02:30 on 03-14 in Kolkata.
+  const auto kolkata =
+      packTimestampWithTimeZone(1'804'971'600'000, "America/New_York");
+  // 2027-11-07 08:30 and 09:30 UTC: both read 01:30 in Los Angeles.
+  const auto firstOneThirty =
+      packTimestampWithTimeZone(1'825'576'200'000, "UTC");
+  const auto secondOneThirty =
+      packTimestampWithTimeZone(1'825'579'800'000, "UTC");
+
+  testAllTimestampModes([&] {
+    const auto formatDatetime = [&](int64_t timestampWithTimezone,
+                                    std::string_view format,
+                                    std::string_view zone) {
+      return evaluateOnce<std::string>(
+          fmt::format("format_datetime(c0, '{}', '{}')", format, zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(timestampWithTimezone));
+    };
+    // Zone fields render the zone argument.
+    EXPECT_EQ(
+        "2027-03-14 02:30 UTC",
+        formatDatetime(springForward, "yyyy-MM-dd HH:mm ZZZ", "UTC"));
+    EXPECT_EQ(
+        "2027-03-14 02:30 AM +05:30",
+        formatDatetime(kolkata, "yyyy-MM-dd hh:mm a ZZ", "Asia/Kolkata"));
+    EXPECT_EQ(
+        "2027-03-13 21:30 America/New_York",
+        formatDatetime(
+            springForward, "yyyy-MM-dd HH:mm ZZZ", "America/New_York"));
+    EXPECT_EQ(
+        "01:30 -07:00",
+        formatDatetime(firstOneThirty, "HH:mm ZZ", "America/Los_Angeles"));
+    EXPECT_EQ(
+        "01:30 -08:00",
+        formatDatetime(secondOneThirty, "HH:mm ZZ", "America/Los_Angeles"));
+
+    const auto data = makeRowVector({makeNullableFlatVector<int64_t>(
+        {springForward, std::nullopt}, TIMESTAMP_WITH_TIME_ZONE())});
+    assertEqualVectors(
+        makeNullableFlatVector<std::string>(
+            {"08:00 Asia/Kolkata", std::nullopt}),
+        evaluate("format_datetime(c0, 'HH:mm ZZZ', 'Asia/Kolkata')", data));
+    assertEqualVectors(
+        makeNullableFlatVector<std::string>({std::nullopt, std::nullopt}),
+        evaluate(
+            "format_datetime(c0, 'HH:mm ZZZ', CAST(NULL AS VARCHAR))", data));
+  });
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<std::string>(
+          "format_datetime(c0, 'HH:mm', 'Mars/Olympus')",
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(springForward)),
+      "Unknown time zone: 'Mars/Olympus'");
 }
 
 TEST_F(DateTimeFunctionsTest, dateFormat) {
@@ -5740,6 +5966,47 @@ TEST_F(DateTimeFunctionsTest, dateFormatTimestampWithTimezoneLegacyDefault) {
       "01:00",
       dateFormatTimestampWithTimezone(
           TimestampWithTimezone(28'800'000, "-07:00")));
+}
+
+TEST_F(DateTimeFunctionsTest, dateFormatInZone) {
+  // 2027-03-14 02:30 UTC: 02:30 does not exist in the Los Angeles session.
+  const auto springForward =
+      packTimestampWithTimeZone(1'804'991'400'000, "America/New_York");
+  // 2027-03-13 21:00 UTC is 02:30 on 03-14 in Kolkata.
+  const auto kolkata =
+      packTimestampWithTimeZone(1'804'971'600'000, "America/New_York");
+
+  testAllTimestampModes([&] {
+    const auto dateFormat = [&](int64_t timestampWithTimezone,
+                                std::string_view format,
+                                std::string_view zone) {
+      return evaluateOnce<std::string>(
+          fmt::format("date_format(c0, '{}', '{}')", format, zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(timestampWithTimezone));
+    };
+    EXPECT_EQ("2027-03-14+02", dateFormat(springForward, "%Y-%m-%d+%H", "UTC"));
+    EXPECT_EQ(
+        "2027-03-14 02:30:00 AM",
+        dateFormat(kolkata, "%Y-%m-%d %h:%i:%s %p", "Asia/Kolkata"));
+
+    const auto data = makeRowVector({makeNullableFlatVector<int64_t>(
+        {springForward, std::nullopt}, TIMESTAMP_WITH_TIME_ZONE())});
+    assertEqualVectors(
+        makeNullableFlatVector<std::string>({"03-14 08:00", std::nullopt}),
+        evaluate("date_format(c0, '%m-%d %H:%i', 'Asia/Kolkata')", data));
+    assertEqualVectors(
+        makeNullableFlatVector<std::string>({std::nullopt, std::nullopt}),
+        evaluate(
+            "date_format(c0, '%m-%d %H:%i', CAST(NULL AS VARCHAR))", data));
+  });
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<std::string>(
+          "date_format(c0, '%H:%i', 'Mars/Olympus')",
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(springForward)),
+      "Unknown time zone: 'Mars/Olympus'");
 }
 
 TEST_F(DateTimeFunctionsTest, testWeekYear) {
@@ -6343,6 +6610,47 @@ TEST_F(DateTimeFunctionsTest, dateTimestampWithTimezoneLegacyDefault) {
   EXPECT_EQ(
       1,
       dateTimestampWithTimezone(TimestampWithTimezone(93'600'000, "+05:00")));
+}
+
+TEST_F(DateTimeFunctionsTest, dateInZone) {
+  // 2027-03-13 21:00 UTC is 02:30 on 03-14 in Kolkata.
+  const auto kolkataNextDay =
+      packTimestampWithTimeZone(1'804'971'600'000, "America/Los_Angeles");
+  // 2027-03-14 04:30 UTC is 23:30 on 03-13 in New York.
+  const auto newYorkPreviousDay =
+      packTimestampWithTimeZone(1'804'998'600'000, "Asia/Kolkata");
+
+  testAllTimestampModes([&] {
+    const auto date = [&](int64_t timestampWithTimezone,
+                          std::string_view zone) {
+      return evaluateOnce<int32_t>(
+          fmt::format("date(c0, '{}')", zone),
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(timestampWithTimezone));
+    };
+    EXPECT_EQ(parseDate("2027-03-14"), date(kolkataNextDay, "Asia/Kolkata"));
+    EXPECT_EQ(parseDate("2027-03-13"), date(kolkataNextDay, "UTC"));
+    EXPECT_EQ(
+        parseDate("2027-03-13"), date(newYorkPreviousDay, "America/New_York"));
+    EXPECT_EQ(parseDate("2027-03-14"), date(newYorkPreviousDay, "UTC"));
+
+    const auto data = makeRowVector({makeNullableFlatVector<int64_t>(
+        {kolkataNextDay, std::nullopt}, TIMESTAMP_WITH_TIME_ZONE())});
+    assertEqualVectors(
+        makeNullableFlatVector<int32_t>(
+            {parseDate("2027-03-14"), std::nullopt}, DATE()),
+        evaluate("date(c0, 'Asia/Kolkata')", data));
+    assertEqualVectors(
+        makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt}, DATE()),
+        evaluate("date(c0, CAST(NULL AS VARCHAR))", data));
+  });
+
+  VELOX_ASSERT_USER_THROW(
+      evaluateOnce<int32_t>(
+          "date(c0, 'Mars/Olympus')",
+          TIMESTAMP_WITH_TIME_ZONE(),
+          std::optional(kolkataNextDay)),
+      "Unknown time zone: 'Mars/Olympus'");
 }
 
 TEST_F(DateTimeFunctionsTest, castDateForDateFunction) {

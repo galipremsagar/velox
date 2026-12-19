@@ -166,6 +166,16 @@ class NimbleFormatData : public FormatData {
       char* aux,
       std::vector<std::unique_ptr<GpuDecode>>& program);
 
+  // Appends the prepare op of node 'nodeIdx', or of one of the
+  // GpuDecode::Encoded node constants, to 'program'.
+  void addPrepareStep(
+      ColumnOp& op,
+      ResultStaging& deviceStaging,
+      SplitStaging& staging,
+      ReadStream& stream,
+      int32_t nodeIdx,
+      std::vector<std::unique_ptr<GpuDecode>>& program);
+
   // Returns the size of the aux data of the element starts, null flags and,
   // for an array with offsets, element ends of the rows of a lengths stream.
   int32_t lengthsAuxBytes() const;
@@ -177,9 +187,6 @@ class NimbleFormatData : public FormatData {
   // and which dictionaries get an alphabet filter prepare op.
   void setFilterPreparation();
 
-  // Returns the size of the aux data of 'node'.
-  int32_t auxBytes(const NimbleNode& node) const;
-
   // Sets the device address of the bitmap or hash table of an IN or NOT IN
   // filter or of the strings of a string filter in 'step'.
   void setFilterValues(GpuDecode& step, SplitStaging& staging) const;
@@ -187,7 +194,7 @@ class NimbleFormatData : public FormatData {
   // Sets the device addresses of the stream, the 'numChunks' chunks from
   // 'firstChunk', the nodes and the aux data in 'nimble'.
   void setPointers(
-      GpuDecode::Nimble& nimble,
+      GpuDecode::Encoded& nimble,
       int32_t firstChunk,
       int32_t numChunks,
       SplitStaging& staging) const;

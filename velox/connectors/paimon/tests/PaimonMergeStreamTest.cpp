@@ -46,13 +46,14 @@ class MergeTableHandle final : public connector::FileTableHandle {
       RowTypePtr mergeType)
       : connector::FileTableHandle(
             tableHandle.connectorId(),
-            tableHandle.tableName(),
+            tableHandle.name(),
+            tableHandle.dbName(),
             /*subfieldFilters=*/{},
             /*remainingFilter=*/nullptr,
             std::move(mergeType),
             tableHandle.tableParameters(),
             /*sampleRate=*/1.0,
-            tableHandle.dbName()) {}
+            /*requiredSubfieldsComplete=*/false) {}
 
   std::vector<connector::FileColumnHandlePtr> filterColumnHandles()
       const override {

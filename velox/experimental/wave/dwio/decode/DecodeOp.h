@@ -103,9 +103,10 @@ struct alignas(16) WaveFilterBase {
   bool upperExclusive;
 };
 
-/// Node of a Nimble encoding tree in device memory. Offsets are relative to
-/// the start of the stream so that the descriptors have no pointers.
-struct NimbleNode {
+/// Node of an encoding tree in device memory, e.g. of a Nimble stream or a
+/// Parquet page. Offsets are relative to the start of the column's data so
+/// that the descriptors have no pointers.
+struct EncodingNode {
   /// Baseline of FixedBitWidth, Varint and SimdForBitpack, value of Constant.
   /// Physical bits, zero extended. BlockBitPacking: rows per block in the low
   /// 32 bits and rows of the first block in the high 32 bits. DeltaBlock: rows
@@ -142,12 +143,12 @@ struct NimbleNode {
   uint8_t encoding;
   /// Nimble DataType.
   uint8_t dataType;
-  /// Bits of NimbleNodeFlags.
+  /// Bits of EncodingNodeFlags.
   uint8_t flags;
 };
 
-/// Flags of a NimbleNode.
-struct NimbleNodeFlags {
+/// Flags of a EncodingNode.
+struct EncodingNodeFlags {
   /// The filter of the column was evaluated on the host for 'value' of a
   /// Constant or the common value of a MainlyConstant.
   static constexpr uint8_t kHasVerdict = 1;
@@ -163,7 +164,7 @@ struct NimbleNodeFlags {
 constexpr int32_t kMaxLevels = 3;
 
 /// A separately encoded range of rows of a column in device memory, e.g. a
-/// chunk of a Nimble stream.
+/// chunk of a Nimble stream or a Parquet page.
 struct ChunkDesc {
   /// First row of the chunk in the column.
   int32_t firstRow;
@@ -269,11 +270,12 @@ enum class DecodeStep {
   kFlatMapNode,
   kRowCountNoFilter,
   kCountBits,
-  /// Encoding of a selective op over Nimble encoding trees. See
-  /// GpuDecode::Nimble.
-  kNimble,
-  /// Makes the aux data of one node of a Nimble stream. See NimbleNode::aux.
-  kNimblePrepare,
+  /// Encoding of a selective op over encoding trees (Nimble streams, Parquet
+  /// pages). See GpuDecode::Encoded.
+  kEncoded,
+  /// Makes the aux data of one node of a column of encoding trees. See
+  /// EncodingNode::aux.
+  kEncodedPrepare,
   /// Reads the element range and null flag of arrays and maps or the null
   /// flag of structs at the rows of the op from the aux data made by the
   /// prepare ops. Format independent. See ColumnAccess.
@@ -286,6 +288,11 @@ enum class DecodeStep {
   /// of the structs that enclose it, which are the levels of the column.
   /// Writes the passing rows and no values. Format independent.
   kStructNullFilter,
+  /// Writes the null flags of a whole struct column at the rows of the op:
+  /// a row is null if the struct or a struct that encloses it is null. The
+  /// nulls are the levels of the column, as for kStructNullFilter. Format
+  /// independent.
+  kStructNulls,
   kUnsupported,
 };
 
@@ -578,18 +585,19 @@ struct alignas(16) GpuDecode {
     uint8_t* sourceNull;
   };
 
-  /// Selective decode of a Nimble stream. Each row is read from the chunk
+  /// Selective decode of a column of encoding trees, e.g. a Nimble stream or
+  /// the pages of a Parquet column chunk. Each row is read from the chunk
   /// that contains it, with the accessor of the chunk's encoding tree.
-  struct Nimble {
+  struct Encoded {
     ColumnAccess column;
     /// All nodes of the stream.
-    const NimbleNode* nodes;
+    const EncodingNode* nodes;
     /// kArrayOffsets: the element starts of the distinct arrays and the end
     /// of the last. See prepareLengths().
     const int32_t* arrayStarts;
     /// kArrayOffsets: the number of distinct arrays.
     int32_t numArrays;
-    /// The node to prepare in a kNimblePrepare op. kStructNulls for the nulls
+    /// The node to prepare in a kEncodedPrepare op. kStructNulls for the nulls
     /// stream of a struct, kLengths for the lengths stream of an array or
     /// map and kArrayOffsets for the offsets stream of an array with offsets,
     /// whose chunks are in 'column.chunks'.
@@ -615,7 +623,7 @@ struct alignas(16) GpuDecode {
   };
 
   union {
-    Nimble nimble;
+    Encoded encoded;
     ExpandLengths expandLengths;
     Trivial trivial;
     MainlyConstant mainlyConstant;
@@ -634,10 +642,10 @@ struct alignas(16) GpuDecode {
   /// The format independent part of the data of a column op. It is the first
   /// member of the op data of each file format.
   WAVE_DEVICE_HOST ColumnAccess& column() {
-    return data.nimble.column;
+    return data.encoded.column;
   }
   WAVE_DEVICE_HOST const ColumnAccess& column() const {
-    return data.nimble.column;
+    return data.encoded.column;
   }
 
   /// True if 'nulls' is a bitmap of nulls. False if 'nulls' an array of uint8_t

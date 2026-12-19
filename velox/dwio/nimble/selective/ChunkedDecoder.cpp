@@ -17,6 +17,7 @@
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
 #include "velox/common/testutil/TestValue.h"
+#include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/compression/Compression.h"
@@ -283,15 +284,15 @@ void ChunkedDecoder::nextIndices(
     int32_t* data,
     int64_t count,
     const uint64_t* incomingNulls) {
-  velox::BufferPtr nullsBuffer;
+  uint64_t* rawNulls{nullptr};
   if (incomingNulls != nullptr) {
-    nullsBuffer = velox::allocateNulls(count, pool_, velox::bits::kNull);
+    // The encoding writes the nulls of the scattered values somewhere. They
+    // equal 'incomingNulls', so nothing reads them.
+    velox::dwio::common::ensureCapacity<bool>(indicesNulls_, count, pool_);
+    rawNulls = indicesNulls_->asMutable<uint64_t>();
   }
   decodeNullable(
-      incomingNulls ? nullsBuffer->asMutable<uint64_t>() : nullptr,
-      reinterpret_cast<uint32_t*>(data),
-      count,
-      incomingNulls);
+      rawNulls, reinterpret_cast<uint32_t*>(data), count, incomingNulls);
 }
 
 void ChunkedDecoder::skip(

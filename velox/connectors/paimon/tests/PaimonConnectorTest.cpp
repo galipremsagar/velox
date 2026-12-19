@@ -1052,6 +1052,122 @@ TEST_F(PaimonConnectorTest, leadingPhysicalPartitionColumn) {
   }
 }
 
+TEST_F(PaimonConnectorTest, timestampPartitionValueIsWallClock) {
+  // Paimon timestamps have no time zone, so a partition value must read as
+  // written whatever the local time zone, like the timestamps in data files.
+  // Timestamp::defaultTimezone() is always America/Los_Angeles, so this fails
+  // without the fix on any host.
+  const auto rowType = ROW({{"id", BIGINT()}, {"p", TIMESTAMP()}});
+  const auto table = makePaimonTableHandle(rowType, {}, nullptr, {"p"});
+  const ColumnHandleMap assignments{
+      {"id",
+       std::make_shared<PaimonColumnHandle>(
+           "id",
+           10,
+           connector::FileColumnHandle::ColumnType::kRegular,
+           BIGINT())},
+      {"p",
+       std::make_shared<PaimonColumnHandle>(
+           "p",
+           11,
+           connector::FileColumnHandle::ColumnType::kPartitionKey,
+           TIMESTAMP())}};
+  const auto plan = exec::test::PlanBuilder()
+                        .startTableScan()
+                        .connectorId(kPaimonConnectorId)
+                        .outputType(rowType)
+                        .tableHandle(table)
+                        .assignments(assignments)
+                        .endTableScan()
+                        .planNode();
+  const auto input = makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 2})});
+  const auto expected = makeRowVector(
+      {"id", "p"},
+      {input->childAt(0),
+       makeFlatVector<Timestamp>(
+           {Timestamp(1704070923, 456'000'000),
+            Timestamp(1704070923, 456'000'000)})});
+  const auto files = makeFilePaths(1);
+  writeToFile(files[0]->getPath(), {input});
+  exec::test::AssertQueryBuilder(plan)
+      .split(makePaimonSplit(
+          {files[0]->getPath()},
+          PaimonTableType::kAppendOnly,
+          dwio::common::FileFormat::DWRF,
+          {{"p", "2024-01-01 01:02:03.456"}}))
+      .assertResults(expected);
+
+  // A filter on the partition value keeps the file whose value matches.
+  common::SubfieldFilters filters;
+  filters.emplace(
+      common::Subfield("p"),
+      std::make_unique<common::TimestampRange>(
+          Timestamp(1704070923, 456'000'000),
+          Timestamp(1704070923, 456'000'000),
+          false));
+  const auto filteredPlan =
+      exec::test::PlanBuilder()
+          .startTableScan()
+          .connectorId(kPaimonConnectorId)
+          .outputType(rowType)
+          .tableHandle(makePaimonTableHandle(
+              rowType, std::move(filters), nullptr, {"p"}))
+          .assignments(assignments)
+          .endTableScan()
+          .planNode();
+  exec::test::AssertQueryBuilder(filteredPlan)
+      .split(makePaimonSplit(
+          {files[0]->getPath()},
+          PaimonTableType::kAppendOnly,
+          dwio::common::FileFormat::DWRF,
+          {{"p", "2024-01-01 01:02:03.456"}}))
+      .assertResults(expected);
+}
+
+TEST_F(PaimonConnectorTest, appendFileColumnsMissingFromTableSchema) {
+  // The table schema of a scan leaves out columns of types the engine cannot
+  // read, so append files must bind the columns after them by name.
+  const auto rowType = ROW({{"id", BIGINT()}, {"value", VARCHAR()}});
+  const auto table = makePaimonTableHandle(rowType, {}, nullptr);
+  const ColumnHandleMap assignments{
+      {"id",
+       std::make_shared<PaimonColumnHandle>(
+           "id",
+           10,
+           connector::FileColumnHandle::ColumnType::kRegular,
+           BIGINT())},
+      {"value",
+       std::make_shared<PaimonColumnHandle>(
+           "value",
+           12,
+           connector::FileColumnHandle::ColumnType::kRegular,
+           VARCHAR())}};
+  const auto plan = exec::test::PlanBuilder()
+                        .startTableScan()
+                        .connectorId(kPaimonConnectorId)
+                        .outputType(rowType)
+                        .tableHandle(table)
+                        .assignments(assignments)
+                        .endTableScan()
+                        .planNode();
+  const auto input = makeRowVector(
+      {"id", "hidden", "value"},
+      {makeFlatVector<int64_t>({1, 2}),
+       makeFlatVector<int64_t>({10, 20}),
+       makeFlatVector<std::string>({"a", "b"})});
+  const auto expected =
+      makeRowVector({"id", "value"}, {input->childAt(0), input->childAt(2)});
+  for (auto format : fileFormats()) {
+    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+    const auto files = makeFilePaths(1);
+    writeFile(files[0]->getPath(), input, format);
+    exec::test::AssertQueryBuilder(plan)
+        .split(makePaimonSplit(
+            {files[0]->getPath()}, PaimonTableType::kAppendOnly, format))
+        .assertResults(expected);
+  }
+}
+
 TEST_F(PaimonConnectorTest, tableHandleFiltersAndProjection) {
   const auto rowType = ROW({{"id", BIGINT()}, {"value", BIGINT()}});
   const auto input = makeRowVector(

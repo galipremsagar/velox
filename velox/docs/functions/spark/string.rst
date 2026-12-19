@@ -253,9 +253,11 @@ String Functions
 
 .. spark:function:: initcap(string) -> varchar
 
-   The ``initcap`` function converts the first character of each word to uppercase
+   The ``initcap`` function converts the first character of each word to titlecase
    and all other characters in the word to lowercase. It supports UTF-8 multibyte
-   characters, up to four bytes per character.
+   characters, up to four bytes per character. The titlecase conversion uses Unicode
+   full case mapping, where one character can become several, as Spark does with
+   ``spark.sql.icu.caseMappings.enabled`` set to true, its default since Spark 4.0.
 
    A *word* is defined as a sequence of characters separated by whitespace. ::
 
@@ -620,6 +622,7 @@ String Functions
     of the final delimiter (counting from the right). If ``count`` is 0 or ``delim`` is empty,
     returns empty string.
     If ``delim`` is not found or found fewer times than ``count``, returns the original input string.
+    Spark 3.5 to 4.2 throw ``NegativeArraySizeException`` instead when ``count`` is -2147483648.
     ``delim`` is case-sensitive. It also takes into account overlapping strings. ::
 
         SELECT substring_index('Spark.SQL', '.', 1); -- "Spark"
@@ -697,9 +700,11 @@ String Functions
 
 .. spark:function:: upper(string) -> string
 
-    Returns string with all characters changed to uppercase. ::
+    Returns string with all characters changed to uppercase. Uses Unicode full
+    case mapping, where one character can become several. ::
 
         SELECT upper('SparkSql'); -- SPARKSQL
+        SELECT upper('straße'); -- STRASSE
 
 .. spark:function:: varchar_type_write_side_check(string, limit) -> varchar
 

@@ -20,11 +20,11 @@
 #include "velox/common/compression/Compression.h"
 #include "velox/common/config/Config.h"
 #include "velox/dwio/common/DataBuffer.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/FileMetadata.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/common/FlushPolicy.h"
 #include "velox/dwio/common/Options.h"
-#include "velox/dwio/common/ParquetFieldId.h"
 #include "velox/dwio/common/Writer.h"
 #include "velox/dwio/common/WriterFactory.h"
 #include "velox/dwio/parquet/writer/arrow/Metadata.h"
@@ -172,7 +172,7 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   /// If provided, the writer will use these IDs for the schema fields.
   /// If not provided, the field_id will be -1.
   /// The structure should match the schema hierarchy with nested children.
-  std::vector<ParquetFieldId> parquetFieldIds;
+  std::vector<dwio::common::FieldId> parquetFieldIds;
 };
 
 // Writes Velox vectors into  a DataSink using Arrow Parquet writer.
@@ -256,7 +256,7 @@ class Writer : public dwio::common::Writer {
 
   std::shared_ptr<ArrowContext> arrowContext_;
 
-  std::vector<ParquetFieldId> parquetFieldIds_;
+  std::vector<dwio::common::FieldId> parquetFieldIds_;
 
   std::unique_ptr<DefaultFlushPolicy> flushPolicy_;
   const uint64_t maxTargetFileSizeBytes_{0};

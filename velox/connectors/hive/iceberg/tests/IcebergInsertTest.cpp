@@ -83,7 +83,7 @@ class IcebergInsertTest : public test::IcebergTestBase {
     for (auto i = 0; i < rowType->size(); ++i) {
       const auto& name = rowType->nameOf(i);
       const auto& type = rowType->childAt(i);
-      const parquet::ParquetFieldId field{static_cast<int32_t>(i + 1), {}};
+      const dwio::common::FieldId field{static_cast<int32_t>(i + 1), {}};
       const auto it = writeDefaults.find(name);
       const auto writeDefault = it != writeDefaults.end()
           ? std::make_optional(it->second)
@@ -765,13 +765,13 @@ TEST_F(IcebergInsertTest, writeDefaultPartitionedTable) {
           "id",
           connector::FileColumnHandle::ColumnType::kPartitionKey,
           BIGINT(),
-          parquet::ParquetFieldId{1, {}}));
+          dwio::common::FieldId{1, {}}));
   columnHandles.push_back(
       std::make_shared<const IcebergColumnHandle>(
           "country",
           connector::FileColumnHandle::ColumnType::kRegular,
           VARCHAR(),
-          parquet::ParquetFieldId{2, {}},
+          dwio::common::FieldId{2, {}},
           /*requiredSubfields=*/std::vector<common::Subfield>{},
           /*initialDefaultValue=*/std::nullopt,
           /*icebergMetadata=*/IcebergFieldMetadata{},
@@ -892,7 +892,7 @@ TEST_F(IcebergInsertTest, columnHandleToStringIncludesWriteDefault) {
       "country",
       connector::FileColumnHandle::ColumnType::kRegular,
       VARCHAR(),
-      parquet::ParquetFieldId{3, {}},
+      dwio::common::FieldId{3, {}},
       /*requiredSubfields=*/std::vector<common::Subfield>{},
       /*initialDefaultValue=*/std::nullopt,
       /*icebergMetadata=*/IcebergFieldMetadata{},
@@ -916,7 +916,7 @@ TEST_F(IcebergInsertTest, writeDefaultOnPartitionColumn) {
           "region",
           connector::FileColumnHandle::ColumnType::kPartitionKey,
           VARCHAR(),
-          parquet::ParquetFieldId{1, {}},
+          dwio::common::FieldId{1, {}},
           /*requiredSubfields=*/std::vector<common::Subfield>{},
           /*initialDefaultValue=*/std::nullopt,
           /*icebergMetadata=*/IcebergFieldMetadata{},
@@ -927,7 +927,7 @@ TEST_F(IcebergInsertTest, writeDefaultOnPartitionColumn) {
           "value",
           connector::FileColumnHandle::ColumnType::kRegular,
           BIGINT(),
-          parquet::ParquetFieldId{2, {}}));
+          dwio::common::FieldId{2, {}}));
 
   const std::vector<IcebergPartitionSpec::Field> fields = {
       {"region", VARCHAR(), TransformType::kIdentity, std::nullopt}};

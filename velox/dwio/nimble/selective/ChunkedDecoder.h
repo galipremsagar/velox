@@ -998,6 +998,8 @@ class ChunkedDecoder {
   velox::BufferPtr inputBuffer_;
   velox::BufferPtr decompressed_;
   velox::BufferPtr nullableValues_;
+  // Nulls that nextIndices() decodes and drops, kept to reuse the buffer.
+  velox::BufferPtr indicesNulls_;
   std::vector<velox::BufferPtr> currentStringBuffers_;
 
   std::unique_ptr<Encoding> encoding_;

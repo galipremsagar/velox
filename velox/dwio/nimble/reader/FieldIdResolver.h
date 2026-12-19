@@ -19,7 +19,7 @@
 #include <string_view>
 #include <vector>
 
-#include "velox/dwio/common/ParquetFieldId.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/type/Type.h"
 
@@ -100,7 +100,7 @@ std::optional<int32_t> fieldIdOf(
 //         BIGINT) is surfaced later by the selector.
 std::optional<TypePtr> resolveExposedType(
     const TypePtr& requestedType,
-    const dwio::common::ParquetFieldId& requestedFieldId,
+    const dwio::common::FieldId& requestedFieldId,
     const facebook::nimble::Type& fileType,
     std::string_view fieldIdAttributeKey);
 
@@ -129,7 +129,7 @@ struct FieldIdSchemaResolution {
 // `resolveExposedType`.
 std::optional<FieldIdSchemaResolution> resolveSchema(
     const RowTypePtr& requestedSchema,
-    const std::vector<dwio::common::ParquetFieldId>& requestedFieldIds,
+    const std::vector<dwio::common::FieldId>& requestedFieldIds,
     const facebook::nimble::Type& fileSchema,
     std::string_view fieldIdAttributeKey);
 

@@ -418,7 +418,7 @@ void SelectiveStructColumnReaderBase::next(
           BaseVector::wrapInConstant(numValues, 0, childSpec->constantValue());
       if (childSpec->deltaUpdate()) {
         VELOX_CHECK(!childSpec->hasFilter());
-        childSpec->deltaUpdate()->update(rows, childField);
+        childSpec->deltaUpdate()->update(outputRows(), childField);
       }
     } else if (
         childSpec->columnType() ==
@@ -507,6 +507,7 @@ void SelectiveStructColumnReaderBase::read(
         rows.back(), rows.size() - 1, "Top level should have a dense row set");
     fillOutputRowsFromMutation(rows.size());
     if (outputRows_.empty()) {
+      recordParentNullsInChildren(offset, rows);
       readOffset_ = offset + rows.back() + 1;
       return;
     }

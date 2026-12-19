@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/io/IOBuf.h>
+
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/caching/ScanTracker.h"
 #include "velox/common/io/IoStatistics.h"
@@ -41,6 +43,13 @@ class DirectInputStream : public SeekableInputStream {
       cache::TrackingId trackingId,
       uint64_t groupId,
       int32_t loadQuantum);
+
+  ~DirectInputStream() override;
+
+  DirectInputStream(const DirectInputStream&) = delete;
+  DirectInputStream& operator=(const DirectInputStream&) = delete;
+  DirectInputStream(DirectInputStream&&) = delete;
+  DirectInputStream& operator=(DirectInputStream&&) = delete;
 
   bool Next(const void** data, int* size) override;
   void BackUp(int count) override;
@@ -68,6 +77,12 @@ class DirectInputStream : public SeekableInputStream {
   // Synchronously sets 'loadedData_' to cover 'loadedRegion_'.
   void loadSync();
 
+  // Like loadSync(), but keeps the IOBufs the file returns.
+  void loadIOBufSync();
+
+  // Points the current run at the IOBuf segment holding 'offsetInData'.
+  void positionInIOBuf(uint64_t offsetInData);
+
   DirectBufferedInput* const bufferedInput_;
   IoStatistics* const ioStats_;
   const std::shared_ptr<ReadFileInputStream> input_;
@@ -85,7 +100,7 @@ class DirectInputStream : public SeekableInputStream {
   // start.
   velox::common::Region loadedRegion_;
 
-  // The loaded bytes for 'loadedRegion_', held in exactly one of three
+  // The loaded bytes for 'loadedRegion_', held in exactly one of four
   // representations.
   struct LoadedData {
     // Allocation with loaded data. Has space for region.length or loadQuantum_
@@ -101,9 +116,28 @@ class DirectInputStream : public SeekableInputStream {
     const char* sharedPtr{nullptr};
     std::shared_ptr<void> sharedHolder;
 
-    // Adopts the buffers of a completed coalesced load. 'load' is retained only
-    // when the bytes are a borrowed slice of that load's shared allocation, so
-    // the slice cannot outlive its owner.
+    // IOBuf chain kept by a zero-copy read: 'loadIOBuf' or 'ownedIOBuf'. Null
+    // for the other representations.
+    const folly::IOBuf* iobuf{nullptr};
+
+    // IOBufs taken from a coalesced load. The load is charged for them, so
+    // 'sharedHolder' keeps it alive while they are held.
+    folly::IOBuf loadIOBuf;
+
+    // IOBufs read by loadIOBufSync() and the bytes charged to 'iobufPool' for
+    // them.
+    folly::IOBuf ownedIOBuf;
+    int64_t ownedIOBufBytes{0};
+    memory::MemoryPool* iobufPool{nullptr};
+
+    // Segment of 'iobuf' that served the last position and its offset in the
+    // chain. Positions mostly move forward, so the search starts here.
+    const folly::IOBuf* segment{nullptr};
+    uint64_t segmentOffset{0};
+
+    // Adopts the buffers of a completed coalesced load. 'load' is retained when
+    // the bytes are a slice of that load's shared allocation, so the slice
+    // cannot outlive its owner, or IOBufs the load is charged for.
     void set(LoadedBuffer&& loaded, std::shared_ptr<void> load);
 
     // True when at most one representation holds bytes. The priority dispatch
@@ -111,10 +145,13 @@ class DirectInputStream : public SeekableInputStream {
     // silently masked rather than caught.
     bool valid() const;
 
-    // Drops the borrowed slice. 'owned' is deliberately left in place: an
-    // Allocation is only freeable through its pool, and loadSync() reuses it
-    // whenever it is already large enough, so clearing it here would force a
-    // fresh allocation on every quantum advance.
+    // Frees 'ownedIOBuf' and returns its bytes to 'iobufPool'.
+    void releaseOwnedIOBuf();
+
+    // Drops the borrowed slice or IOBufs. 'owned' is deliberately left in
+    // place: an Allocation is only freeable through its pool, and loadSync()
+    // reuses it whenever it is already large enough, so clearing it here would
+    // force a fresh allocation on every quantum advance.
     void resetShared();
 
     bool hasShared() const {

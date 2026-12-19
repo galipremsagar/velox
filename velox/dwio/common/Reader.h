@@ -18,12 +18,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <folly/container/F14Map.h>
 
 #include "velox/connectors/Connector.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/InputStream.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/Options.h"
@@ -427,6 +431,24 @@ class Reader {
   static TypePtr updateColumnNames(
       const TypePtr& fileType,
       const TypePtr& tableType);
+
+  /// Returns 'fileType' with the fields of each ROW renamed to the names of
+  /// the fields of the ROW at the same place in 'tableType' that have their
+  /// field IDs. Renames a field that matches no table field to
+  /// '<unmatchedPrefix><node ID>', a name no table column has, so that a
+  /// column added under the name of a dropped column reads as missing rather
+  /// than binding the dropped column. Walks the elements of arrays and the
+  /// keys and values of maps by position and keeps the types of the file.
+  /// 'getFileFieldId' returns the field ID of the node of 'fileType' with the
+  /// given node ID, or std::nullopt if the node has none. 'tableFieldIds' are
+  /// the field IDs of the fields of 'tableType'.
+  static TypePtr renameColumnsByFieldId(
+      const TypeWithId& fileType,
+      const std::function<std::optional<int32_t>(uint32_t nodeId)>&
+          getFileFieldId,
+      const TypePtr& tableType,
+      const std::vector<FieldId>& tableFieldIds,
+      std::string_view unmatchedPrefix);
 };
 
 } // namespace facebook::velox::dwio::common
