@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "velox/buffer/Buffer.h"
@@ -61,7 +62,8 @@ struct EncodedBatch {
 
 /// What a decoder gets besides the data of a batch. New fields can be added
 /// without changing the decoders that don't use them. Valid only during the
-/// call: the vector the decoder returns must not keep any of it.
+/// call: a decoder must not keep a pointer or reference to it, but may keep
+/// its fields. The vectors it allocates from 'pool' may outlive the call.
 struct CustomColumnDecoderContext {
   /// Type of the vector to build.
   velox::TypePtr targetType;
@@ -76,8 +78,23 @@ using CustomColumnDecoder = std::function<velox::VectorPtr(
     EncodedBatch batch,
     const CustomColumnDecoderContext& context)>;
 
-/// Returns whether a decoder can read a column of 'fileType'.
-using CustomColumnDecoderFilter = std::function<bool(const Type& fileType)>;
+/// What a filter gets to decide whether its decoder reads a column. New fields
+/// can be added without changing the filters that don't use them. Valid only
+/// during the call.
+struct CustomColumnDecoderFilterContext {
+  /// Schema of the column in the file. Not null.
+  const Type* fileType{nullptr};
+};
+
+/// Returns whether a decoder can read the column of 'context'.
+using CustomColumnDecoderFilter =
+    std::function<bool(const CustomColumnDecoderFilterContext& context)>;
+
+/// A registered decoder, with the filter of the columns it reads.
+struct RegisteredCustomColumnDecoder {
+  CustomColumnDecoder decoder;
+  CustomColumnDecoderFilter accepts;
+};
 
 /// Registers 'decoder' for columns requested as 'targetType', an OPAQUE type,
 /// whose schema in the file 'accepts' returns true for. Fails if a decoder is
@@ -91,11 +108,10 @@ void registerCustomColumnDecoder(
 /// registered.
 bool unregisterCustomColumnDecoder(const velox::TypePtr& targetType);
 
-/// Returns the decoder for columns requested as 'targetType', or an empty
-/// function if none is registered. Fails if the decoder doesn't accept
-/// 'fileType'.
-CustomColumnDecoder findCustomColumnDecoder(
-    const velox::Type& targetType,
-    const Type& fileType);
+/// Returns the decoder registered for columns requested as 'targetType', or
+/// std::nullopt if none is. The caller decides what to do with a column the
+/// decoder doesn't accept.
+std::optional<RegisteredCustomColumnDecoder> findCustomColumnDecoder(
+    const velox::Type& targetType);
 
 } // namespace facebook::nimble

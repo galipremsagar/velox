@@ -27,14 +27,10 @@ namespace facebook::nimble {
 
 namespace {
 
-struct RegisteredDecoder {
-  CustomColumnDecoder decoder;
-  CustomColumnDecoderFilter accepts;
-};
-
 // Decoders by the C++ type of their OPAQUE type, the key Velox uses for OPAQUE
 // serialization functions.
-using DecoderMap = folly::F14FastMap<std::type_index, RegisteredDecoder>;
+using DecoderMap =
+    folly::F14FastMap<std::type_index, RegisteredCustomColumnDecoder>;
 
 folly::Synchronized<DecoderMap>& decoders() {
   static folly::Synchronized<DecoderMap> instance;
@@ -55,13 +51,13 @@ void registerCustomColumnDecoder(
   NIMBLE_CHECK(
       accepts != nullptr, "Custom column decoder filter must not be empty");
 
-  const bool inserted =
-      decoders()
-          .wlock()
-          ->try_emplace(
-              targetType->asOpaque().typeIndex(),
-              RegisteredDecoder{std::move(decoder), std::move(accepts)})
-          .second;
+  const bool inserted = decoders()
+                            .wlock()
+                            ->try_emplace(
+                                targetType->asOpaque().typeIndex(),
+                                RegisteredCustomColumnDecoder{
+                                    std::move(decoder), std::move(accepts)})
+                            .second;
   NIMBLE_CHECK(
       inserted,
       "Custom column decoder is already registered for type: {}",
@@ -75,31 +71,19 @@ bool unregisterCustomColumnDecoder(const velox::TypePtr& targetType) {
   return decoders().wlock()->erase(targetType->asOpaque().typeIndex()) > 0;
 }
 
-CustomColumnDecoder findCustomColumnDecoder(
-    const velox::Type& targetType,
-    const Type& fileType) {
+std::optional<RegisteredCustomColumnDecoder> findCustomColumnDecoder(
+    const velox::Type& targetType) {
   if (targetType.kind() != velox::TypeKind::OPAQUE) {
-    return nullptr;
+    return std::nullopt;
   }
 
   // Copy the decoder so that a later unregistration cannot invalidate it.
-  RegisteredDecoder registered;
-  {
-    auto locked = decoders().rlock();
-    const auto it = locked->find(targetType.asOpaque().typeIndex());
-    if (it == locked->end()) {
-      return nullptr;
-    }
-    registered = it->second;
+  auto locked = decoders().rlock();
+  const auto it = locked->find(targetType.asOpaque().typeIndex());
+  if (it == locked->end()) {
+    return std::nullopt;
   }
-
-  // A registered decoder that can't read the column fails the read.
-  NIMBLE_USER_CHECK(
-      registered.accepts(fileType),
-      "Custom column decoder for {} doesn't accept the column's schema: {}",
-      targetType.toString(),
-      toString(fileType.kind()));
-  return std::move(registered.decoder);
+  return it->second;
 }
 
 } // namespace facebook::nimble

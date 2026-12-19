@@ -16,6 +16,7 @@ add_executable(
   ChunkedDecoderTest.cpp
   ColumnReaderTest.cpp
   CustomColumnDecoderTest.cpp
+  EncodedColumnReaderTest.cpp
   EncodedStreamReaderTest.cpp
   EncodedValuesDecoderTest.cpp
   # This requires VELOX_BUILD_TEST_UTILS=ON but it also requires

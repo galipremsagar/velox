@@ -35,12 +35,14 @@ VectorPtr makeNulls(
     EncodedBatch batch,
     const CustomColumnDecoderContext& context) {
   return BaseVector::createNullConstant(
-      context.targetType, batch.streams.at(0).rows.numRows(), context.pool);
+      context.targetType,
+      static_cast<vector_size_t>(batch.streams.at(0).rows.numRows()),
+      context.pool);
 }
 
 // Accepts scalar columns.
-bool acceptScalars(const Type& fileType) {
-  return fileType.isScalar();
+bool acceptScalars(const CustomColumnDecoderFilterContext& context) {
+  return context.fileType->isScalar();
 }
 
 class CustomColumnDecoderTest : public ::testing::Test {
@@ -65,31 +67,28 @@ class CustomColumnDecoderTest : public ::testing::Test {
 TEST_F(CustomColumnDecoderTest, registerAndFind) {
   registerCustomColumnDecoder(type_, makeNulls, acceptScalars);
 
-  // The registered decoder makes the vector of the batch.
-  const auto decoder = findCustomColumnDecoder(*type_, scalar_);
-  ASSERT_NE(decoder, nullptr);
+  // The registered decoder accepts the columns of its filter.
+  const auto registered = findCustomColumnDecoder(*type_);
+  ASSERT_TRUE(registered.has_value());
+  EXPECT_TRUE(registered->accepts({.fileType = &scalar_}));
+  EXPECT_FALSE(registered->accepts({.fileType = &array_}));
+
+  // It makes the vector of the batch.
   EncodedBatch batch;
   batch.streams.push_back(EncodedStream{.rows = RowRange{2, 5}});
-  const auto vector =
-      decoder(std::move(batch), {.targetType = type_, .pool = pool_.get()});
+  const auto vector = registered->decoder(
+      std::move(batch), {.targetType = type_, .pool = pool_.get()});
   EXPECT_EQ(vector->size(), 3);
   EXPECT_EQ(*vector->type(), *type_);
 
   // An unregistered type has no decoder.
   EXPECT_TRUE(unregisterCustomColumnDecoder(type_));
-  EXPECT_EQ(findCustomColumnDecoder(*type_, scalar_), nullptr);
+  EXPECT_FALSE(findCustomColumnDecoder(*type_).has_value());
   EXPECT_FALSE(unregisterCustomColumnDecoder(type_));
 }
 
-TEST_F(CustomColumnDecoderTest, rejectedSchema) {
-  registerCustomColumnDecoder(type_, makeNulls, acceptScalars);
-  NIMBLE_ASSERT_USER_THROW(
-      findCustomColumnDecoder(*type_, array_),
-      "doesn't accept the column's schema: Array");
-}
-
 TEST_F(CustomColumnDecoderTest, findNonOpaque) {
-  EXPECT_EQ(findCustomColumnDecoder(*ARRAY(BIGINT()), array_), nullptr);
+  EXPECT_FALSE(findCustomColumnDecoder(*ARRAY(BIGINT())).has_value());
 }
 
 TEST_F(CustomColumnDecoderTest, registerTwice) {

@@ -21,7 +21,10 @@
 #include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 
 #include "velox/dwio/common/TypeUtils.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/selective/ByteColumnReader.h"
+#include "velox/dwio/nimble/selective/CustomColumnDecoder.h"
+#include "velox/dwio/nimble/selective/EncodedColumnReader.h"
 #include "velox/dwio/nimble/selective/FlatMapColumnReader.h"
 #include "velox/dwio/nimble/selective/FloatingPointColumnReader.h"
 #include "velox/dwio/nimble/selective/HybridFlatMapColumnReader.h"
@@ -35,6 +38,44 @@
 namespace facebook::nimble {
 
 using namespace facebook::velox;
+
+namespace {
+
+// Returns a reader of a column whose requested type is OPAQUE while its file
+// type is not, when a decoder is registered for the OPAQUE type. Returns
+// nullptr otherwise, and the caller falls back to the normal type
+// compatibility check. Fails if the decoder doesn't accept the column.
+std::unique_ptr<dwio::common::SelectiveColumnReader>
+tryBuildEncodedColumnReader(
+    const TypePtr& requestedType,
+    const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+    NimbleParams& params,
+    common::ScanSpec& scanSpec) {
+  if (requestedType->kind() != TypeKind::OPAQUE ||
+      fileType->type()->kind() == TypeKind::OPAQUE) {
+    return nullptr;
+  }
+  auto registered = findCustomColumnDecoder(*requestedType);
+  if (!registered.has_value()) {
+    return nullptr;
+  }
+
+  // A registered decoder that can't read the column fails the read.
+  const auto& nimbleType = *params.nimbleType();
+  NIMBLE_USER_CHECK(
+      registered->accepts({.fileType = &nimbleType}),
+      "Custom column decoder for {} doesn't accept the column's schema: {}",
+      requestedType->toString(),
+      toString(nimbleType.kind()));
+  return createEncodedColumnReader(
+      requestedType,
+      fileType,
+      params,
+      scanSpec,
+      std::move(registered->decoder));
+}
+
+} // namespace
 
 std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
     const TypePtr& requestedType,
@@ -51,6 +92,13 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
 
   if (isRoot) {
     NIMBLE_CHECK(fileType->type()->isRow());
+  }
+  // A requested OPAQUE type with a registered decoder reads the column encoded,
+  // whatever its file type, so this runs before the type check.
+  if (auto reader = tryBuildEncodedColumnReader(
+          requestedType, fileType, params, scanSpec);
+      reader != nullptr) {
+    return reader;
   }
   dwio::common::typeutils::checkTypeCompatibility(
       *fileType->type(), *requestedType);

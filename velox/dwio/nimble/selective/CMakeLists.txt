@@ -16,6 +16,7 @@ add_library(
   ChunkedDecoder.cpp
   ColumnReader.cpp
   CustomColumnDecoder.cpp
+  EncodedColumnReader.cpp
   EncodedStreamReader.cpp
   EncodedValuesDecoder.cpp
   FlatMapColumnReader.cpp
@@ -54,6 +55,7 @@ add_library(
   CustomColumnDecoder.h
   ColumnReader.h
   ColumnLoader.h
+  EncodedColumnReader.h
   EncodedStreamReader.h
   EncodedValuesDecoder.h
   ChunkedDecoder.h
