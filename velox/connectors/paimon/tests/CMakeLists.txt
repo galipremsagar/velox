@@ -214,4 +214,54 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gtest_main
     fmt::fmt
   )
+
+  add_executable(velox_paimon_binary_row_test PaimonBinaryRowTest.cpp)
+  add_test(
+    NAME velox_paimon_binary_row_test
+    COMMAND velox_paimon_binary_row_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_binary_row_test
+    velox_paimon_binary_row
+    velox_dwio_common_test_utils
+    GTest::gtest
+    GTest::gtest_main
+    fmt::fmt
+  )
+
+  add_executable(velox_paimon_commit_message_test PaimonCommitMessageTest.cpp)
+  add_test(
+    NAME velox_paimon_commit_message_test
+    COMMAND velox_paimon_commit_message_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_commit_message_test
+    velox_paimon_commit_message
+    velox_paimon_binary_row
+    velox_dwio_common_test_utils
+    GTest::gtest
+    GTest::gtest_main
+  )
+
+  add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)
+  add_test(
+    NAME velox_paimon_bucket_function_test
+    COMMAND velox_paimon_bucket_function_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_bucket_function_test
+    velox_paimon_bucket_function
+    velox_dwio_common_test_utils
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fmt::fmt
+  )
 endif()

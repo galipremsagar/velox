@@ -40,6 +40,7 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <numeric>
 
 namespace facebook::nimble {
 
@@ -925,6 +926,51 @@ TEST_F(ChunkedDecoderDataTest, sharedDictionaryDecodesIndices) {
   decoder.nextIndices(
       result.data(), static_cast<int64_t>(result.size()), nullptr);
   EXPECT_EQ(result, expected);
+}
+
+TEST_F(ChunkedDecoderDataTest, nextIndicesWithIncomingNulls) {
+  // Every third row is null. The indices fill the other rows in order.
+  constexpr int64_t kNumRows{300};
+  std::vector<uint32_t> values(kNumRows);
+  std::iota(values.begin(), values.end(), 0);
+  const auto streamData = encodeChunkedStream<uint32_t>({values}).first;
+  std::vector<uint64_t> incomingNulls(velox::bits::nwords(kNumRows));
+  for (int64_t row = 0; row < kNumRows; ++row) {
+    velox::bits::setBit(incomingNulls.data(), row, row % 3 != 0);
+  }
+  const auto decoderPool = rootPool_->addLeafChild("decoder");
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      decoderPool.get());
+
+  // Reads 'numRows' rows and returns the indices of the non-null ones.
+  const auto readNonNullIndices = [&](int64_t numRows) {
+    std::vector<int32_t> indices(numRows);
+    decoder.nextIndices(indices.data(), numRows, incomingNulls.data());
+    std::vector<int32_t> nonNullIndices;
+    for (int64_t row = 0; row < numRows; ++row) {
+      if (velox::bits::isBitSet(incomingNulls.data(), row)) {
+        nonNullIndices.push_back(indices[row]);
+      }
+    }
+    return nonNullIndices;
+  };
+  // The first 150 rows hold 100 non-null rows, which take values 0 to 99.
+  std::vector<int32_t> expected(100);
+  std::iota(expected.begin(), expected.end(), 0);
+  EXPECT_EQ(readNonNullIndices(/*numRows=*/150), expected);
+
+  // A smaller read reuses the nulls buffer of the first read. Its 60 rows hold
+  // 40 non-null rows, which take the next values, 100 to 139.
+  const auto cumulativeBytes = decoderPool->stats().cumulativeBytes;
+  expected.resize(40);
+  std::iota(expected.begin(), expected.end(), 100);
+  EXPECT_EQ(readNonNullIndices(/*numRows=*/60), expected);
+  EXPECT_EQ(decoderPool->stats().cumulativeBytes, cumulativeBytes);
 }
 
 TEST_P(ChunkedDecoderDataTest, skipMultipleChunks) {

@@ -134,7 +134,6 @@ TEST_F(PaimonTableHandleTest, roundTrip) {
       "analytics");
   const connector::FileTableHandle& fileHandle = original;
   EXPECT_EQ(fileHandle.name(), "orders");
-  EXPECT_EQ(fileHandle.tableName(), "orders");
   EXPECT_EQ(fileHandle.dbName(), "analytics");
   EXPECT_EQ(fileHandle.sampleRate(), 0.5);
   EXPECT_EQ(fileHandle.remainingFilter(), remaining);

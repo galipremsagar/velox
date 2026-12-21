@@ -122,6 +122,10 @@ struct WriterOptions {
   uint32_t maxChunkStringStatSize{
       ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize};
 
+  /// Records the order of each stream's chunk bounds in each stripe. Only V2
+  /// chunk stats record it.
+  bool recordChunkBoundaryOrder{false};
+
   /// NOTE: !!! This is under experimentation and please do not turn on in
   /// production use case !!!
   /// Selects how per-stripe-group stream offsets/sizes are serialized:

@@ -120,16 +120,15 @@ struct FromUnixtimeFunction {
 
 namespace {
 
-// Returns the embedded zone's UTC offset at the represented instant.
-VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t
-getTimeZoneOffsetSeconds(int64_t timestampWithTimezone) {
-  const auto* embeddedZone =
-      tz::locateZone(unpackZoneKeyId(timestampWithTimezone));
-  auto inputTimestamp = unpackTimestampUtc(timestampWithTimezone);
-  inputTimestamp.toTimezone(*embeddedZone);
-  auto gmtTimestamp = inputTimestamp;
-  gmtTimestamp.toGMT(*embeddedZone);
-  return inputTimestamp.getSeconds() - gmtTimestamp.getSeconds();
+// Returns the UTC offset of 'zone' at the represented instant.
+VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t getTimeZoneOffsetSeconds(
+    int64_t timestampWithTimezone,
+    const tz::TimeZone& zone) {
+  return zone
+      .utcOffset(
+          std::chrono::seconds(
+              unpackTimestampUtc(timestampWithTimezone).getSeconds()))
+      .count();
 }
 
 template <typename T>
@@ -140,7 +139,15 @@ struct TimestampWithTimezoneSupport {
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
       const arg_type<TimestampWithTimezone>* /*timestampWithTimezone*/) {
-    initializeTimeZoneSupport(config);
+    initializeTimeZoneSupport(config, /*zone=*/nullptr);
+  }
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<TimestampWithTimezone>* /*timestampWithTimezone*/,
+      const arg_type<Varchar>* zone) {
+    initializeTimeZoneSupport(config, zone);
   }
 
   // Converts timestampWithTimezone to a timestamp representing the same
@@ -158,19 +165,21 @@ struct TimestampWithTimezoneSupport {
   }
 
  protected:
-  FOLLY_ALWAYS_INLINE void initializeTimeZoneSupport(
-      const core::QueryConfig& config) {
-    renderZone_.emplace(config);
-  }
-
+  // Renders every value in 'zone' when the function takes a zone argument, and
+  // as 'config' selects otherwise. A NULL zone is never looked up: default null
+  // handling skips call() for every row.
   FOLLY_ALWAYS_INLINE void initializeTimeZoneSupport(
       const core::QueryConfig& config,
-      TimestampWithTimeZoneRenderZone::SessionZoneResolution resolution) {
-    renderZone_.emplace(config, resolution);
+      const arg_type<Varchar>* zone) {
+    if (zone != nullptr) {
+      renderZone_.emplace(std::string_view(*zone));
+    } else {
+      renderZone_.emplace(config);
+    }
   }
 
-  // Returns the embedded zone under legacy behavior, the session zone
-  // otherwise.
+  // Returns the zone to read 'timestampWithTimezone' in; see
+  // TimestampWithTimeZoneRenderZone::get().
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE const tz::TimeZone* renderZone(
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) const {
     VELOX_CHECK(
@@ -189,6 +198,7 @@ struct TimestampWithTimezoneSupport {
 template <typename T>
 struct DateFunction : public TimestampWithTimezoneSupport<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
+  using TimestampWithTimezoneSupport<T>::initialize;
 
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
@@ -202,13 +212,6 @@ struct DateFunction : public TimestampWithTimezoneSupport<T> {
       const core::QueryConfig& config,
       const arg_type<Timestamp>* timestamp) {
     timeZone_ = getTimeZoneFromConfig(config);
-  }
-
-  FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& config,
-      const arg_type<TimestampWithTimezone>* /*timestampWithTimezone*/) {
-    this->initializeTimeZoneSupport(config);
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE Status
@@ -232,6 +235,13 @@ struct DateFunction : public TimestampWithTimezoneSupport<T> {
       out_type<Date>& result,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) {
     result = util::toDate(this->toTimestamp(timestampWithTimezone), nullptr);
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      out_type<Date>& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 
  private:
@@ -262,6 +272,13 @@ struct WeekFunction : public InitSessionTimezone<T>,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) {
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getWeek(timestamp, nullptr, false);
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 };
 
@@ -295,6 +312,13 @@ struct YearFunction : public InitSessionTimezone<T>,
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getYear(getDateTime(timestamp, nullptr));
   }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
+  }
 };
 
 template <typename T>
@@ -326,6 +350,13 @@ struct QuarterFunction : public InitSessionTimezone<T>,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) {
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getQuarter(getDateTime(timestamp, nullptr));
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 };
 
@@ -359,6 +390,13 @@ struct MonthFunction : public InitSessionTimezone<T>,
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getMonth(getDateTime(timestamp, nullptr));
   }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
+  }
 };
 
 template <typename T>
@@ -385,6 +423,13 @@ struct DayFunction : public InitSessionTimezone<T>,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) {
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getDateTime(timestamp, nullptr).tm_mday;
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 };
 
@@ -433,6 +478,13 @@ struct LastDayOfMonthFunction : public InitSessionTimezone<T>,
       VELOX_USER_FAIL(lastDayOfMonthSinceEpoch.error().message());
     }
     result = lastDayOfMonthSinceEpoch.value();
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      out_type<Date>& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 };
 
@@ -502,7 +554,7 @@ struct TimestampPlusInterval : public TimestampWithTimezoneSupport<T> {
       const core::QueryConfig& config,
       const arg_type<TimestampWithTimezone>*,
       const arg_type<IntervalYearMonth>*) {
-    this->initializeTimeZoneSupport(config);
+    this->initializeTimeZoneSupport(config, /*zone=*/nullptr);
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
@@ -568,7 +620,7 @@ struct IntervalPlusTimestamp : public TimestampWithTimezoneSupport<T> {
       const core::QueryConfig& config,
       const arg_type<IntervalYearMonth>*,
       const arg_type<TimestampWithTimezone>*) {
-    this->initializeTimeZoneSupport(config);
+    this->initializeTimeZoneSupport(config, /*zone=*/nullptr);
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
@@ -635,7 +687,7 @@ struct TimestampMinusInterval : public TimestampWithTimezoneSupport<T> {
       const core::QueryConfig& config,
       const arg_type<TimestampWithTimezone>*,
       const arg_type<IntervalYearMonth>*) {
-    this->initializeTimeZoneSupport(config);
+    this->initializeTimeZoneSupport(config, /*zone=*/nullptr);
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
@@ -740,6 +792,13 @@ struct DayOfWeekFunction : public InitSessionTimezone<T>,
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getDayOfWeek(getDateTime(timestamp, nullptr));
   }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
+  }
 };
 
 template <typename T>
@@ -771,6 +830,13 @@ struct DayOfYearFunction : public InitSessionTimezone<T>,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) {
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getDayOfYear(getDateTime(timestamp, nullptr));
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 };
 
@@ -821,6 +887,13 @@ struct YearOfWeekFunction : public InitSessionTimezone<T>,
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = computeYearOfWeek(getDateTime(timestamp, nullptr));
   }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
+  }
 };
 
 template <typename T>
@@ -847,6 +920,13 @@ struct HourFunction : public InitSessionTimezone<T>,
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) {
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getDateTime(timestamp, nullptr).tm_hour;
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
@@ -890,6 +970,13 @@ struct MinuteFunction : public InitSessionTimezone<T>,
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
       int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
       const arg_type<Time>& time) {
     VELOX_USER_CHECK(
         time >= 0 && time < kMillisInDay,
@@ -922,6 +1009,13 @@ struct SecondFunction : public TimestampWithTimezoneSupport<T> {
       const arg_type<TimestampWithTimezone>& timestampWithTimezone) {
     auto timestamp = this->toTimestamp(timestampWithTimezone);
     result = getDateTime(timestamp, nullptr).tm_sec;
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, timestampWithTimezone);
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
@@ -1067,20 +1161,23 @@ struct DateTruncFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& config,
+      const arg_type<Varchar>* unitString,
+      const arg_type<TimestampWithTimezone>* timestamp) {
+    initialize(inputTypes, config, unitString, timestamp, /*zone=*/nullptr);
+  }
+
+  FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
       const arg_type<Varchar>* unitString,
-      const arg_type<TimestampWithTimezone>* /*timestamp*/) {
+      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<Varchar>* zone) {
     if (unitString != nullptr) {
       unit_ = getTimestampUnit(*unitString);
-      if (unit_.has_value() && unit_.value() != DateTimeUnit::kSecond) {
-        this->initializeTimeZoneSupport(config);
-      }
-    } else {
-      this->initializeTimeZoneSupport(
-          config,
-          TimestampWithTimeZoneRenderZone::SessionZoneResolution::kOnDemand);
     }
+    this->initializeTimeZoneSupport(config, zone);
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
@@ -1144,34 +1241,23 @@ struct DateTruncFunction : public TimestampWithTimezoneSupport<T> {
       return;
     }
 
-    const auto timestamp = this->toTimestamp(timestampWithTimezone);
-    auto dateTime = getDateTime(timestamp, nullptr);
-    adjustDateTime(dateTime, unit);
+    result = pack(
+        truncateInTimeZone(
+            unit,
+            *timestampWithTimezone,
+            *this->renderZone(timestampWithTimezone)),
+        unpackZoneKeyId(*timestampWithTimezone));
+  }
 
-    uint64_t resultMillis;
-
-    if (unit < DateTimeUnit::kDay) {
-      // If the unit is less than a day, we compute the difference in
-      // milliseconds between the local timestamp and the truncated local
-      // timestamp. We then subtract this difference from the UTC timestamp,
-      // this handles things like ambiguous timestamps in the local time zone.
-      const auto millisDifference =
-          timestamp.toMillis() - calendar::calendarUtcToEpoch(dateTime) * 1000;
-
-      resultMillis = unpackMillisUtc(*timestampWithTimezone) - millisDifference;
-    } else {
-      // If the unit is at least a day, we do the truncation on the local
-      // timestamp and then convert it to a system time directly. This handles
-      // cases like when a time zone has daylight savings time, a "day" can be
-      // 25 or 23 hours at the transition points.
-      auto updatedTimestamp =
-          Timestamp::fromMillis(calendar::calendarUtcToEpoch(dateTime) * 1000);
-      updatedTimestamp.toGMT(*this->renderZone(timestampWithTimezone));
-
-      resultMillis = updatedTimestamp.toMillis();
-    }
-
-    result = pack(resultMillis, unpackZoneKeyId(*timestampWithTimezone));
+  /// Labels the result with 'zone'.
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      out_type<TimestampWithTimezone>& result,
+      const arg_type<Varchar>& unitString,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, unitString, timestampWithTimezone);
+    result = pack(
+        unpackMillisUtc(result), this->renderZone(timestampWithTimezone)->id());
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -1185,6 +1271,40 @@ struct DateTruncFunction : public TimestampWithTimezoneSupport<T> {
       unit = getTimeUnit(unitString).value();
     }
     result = truncateTime(time, unit);
+  }
+
+ private:
+  // Returns the UTC milliseconds of the start of the 'unit' that contains
+  // 'timestampWithTimezone' as read in 'timeZone'. 'unit' is longer than a
+  // second.
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE static int64_t truncateInTimeZone(
+      DateTimeUnit unit,
+      int64_t timestampWithTimezone,
+      const tz::TimeZone& timeZone) {
+    auto timestamp = unpackTimestampUtc(timestampWithTimezone);
+    timestamp.toTimezone(timeZone);
+    auto dateTime = getDateTime(timestamp, nullptr);
+    adjustDateTime(dateTime, unit);
+
+    if (unit < DateTimeUnit::kDay) {
+      // If the unit is less than a day, we compute the difference in
+      // milliseconds between the local timestamp and the truncated local
+      // timestamp. We then subtract this difference from the UTC timestamp,
+      // this handles things like ambiguous timestamps in the local time zone.
+      const auto millisDifference =
+          timestamp.toMillis() - calendar::calendarUtcToEpoch(dateTime) * 1000;
+
+      return unpackMillisUtc(timestampWithTimezone) - millisDifference;
+    }
+
+    // If the unit is at least a day, we do the truncation on the local
+    // timestamp and then convert it to a system time directly. This handles
+    // cases like when a time zone has daylight savings time, a "day" can be
+    // 25 or 23 hours at the transition points.
+    auto updatedTimestamp =
+        Timestamp::fromMillis(calendar::calendarUtcToEpoch(dateTime) * 1000);
+    updatedTimestamp.toGMT(timeZone);
+    return updatedTimestamp.toMillis();
   }
 };
 
@@ -1244,21 +1364,13 @@ struct DateAddFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
       const arg_type<Varchar>* unitString,
-      const int64_t* /*value*/,
-      const arg_type<TimestampWithTimezone>* /*timestamp*/) {
-    if (unitString != nullptr) {
-      unit_ = fromDateTimeUnitString(*unitString, /*throwIfInvalid=*/true);
-      if (unit_.value() >= DateTimeUnit::kDay) {
-        this->initializeTimeZoneSupport(config);
-      }
-    } else {
-      this->initializeTimeZoneSupport(
-          config,
-          TimestampWithTimeZoneRenderZone::SessionZoneResolution::kOnDemand);
-    }
+      const int64_t* value,
+      const arg_type<TimestampWithTimezone>* timestamp) {
+    initialize(
+        inputTypes, config, unitString, value, timestamp, /*zone=*/nullptr);
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
@@ -1282,6 +1394,31 @@ struct DateAddFunction : public TimestampWithTimezoneSupport<T> {
           static_cast<int32_t>(value),
           *this->renderZone(timestampWithTimezone));
     }
+  }
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Varchar>* unitString,
+      const int64_t* /*value*/,
+      const arg_type<TimestampWithTimezone>* /*timestamp*/,
+      const arg_type<Varchar>* zone) {
+    if (unitString != nullptr) {
+      unit_ = fromDateTimeUnitString(*unitString, /*throwIfInvalid=*/true);
+    }
+    this->initializeTimeZoneSupport(config, zone);
+  }
+
+  /// Labels the result with 'zone'.
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      out_type<TimestampWithTimezone>& result,
+      const arg_type<Varchar>& unitString,
+      const int64_t value,
+      const arg_type<TimestampWithTimezone>& timestampWithTimezone,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, unitString, value, timestampWithTimezone);
+    result = pack(
+        unpackMillisUtc(result), this->renderZone(timestampWithTimezone)->id());
   }
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
@@ -1348,21 +1485,18 @@ struct DateDiffFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
       const arg_type<Varchar>* unitString,
-      const arg_type<TimestampWithTimezone>* /*timestampWithTimezone1*/,
-      const arg_type<TimestampWithTimezone>* /*timestampWithTimezone2*/) {
-    if (unitString != nullptr) {
-      unit_ = fromDateTimeUnitString(*unitString, /*throwIfInvalid=*/true);
-      if (unit_.value() >= DateTimeUnit::kDay) {
-        this->initializeTimeZoneSupport(config);
-      }
-    } else {
-      this->initializeTimeZoneSupport(
-          config,
-          TimestampWithTimeZoneRenderZone::SessionZoneResolution::kOnDemand);
-    }
+      const arg_type<TimestampWithTimezone>* timestampWithTz1,
+      const arg_type<TimestampWithTimezone>* timestampWithTz2) {
+    initialize(
+        inputTypes,
+        config,
+        unitString,
+        timestampWithTz1,
+        timestampWithTz2,
+        /*zone=*/nullptr);
   }
 
   FOLLY_ALWAYS_INLINE void initialize(
@@ -1414,7 +1548,8 @@ struct DateDiffFunction : public TimestampWithTimezoneSupport<T> {
           unpackTimestampUtc(*timestampWithTz1),
           unpackTimestampUtc(*timestampWithTz2));
     } else {
-      // Legacy uses the first argument's zone; the session zone otherwise.
+      // Reads both values in one zone: the zone argument if given; otherwise
+      // the first value's stored zone in legacy mode, or the session zone.
       // Normalizing to UTC is incorrect across daylight saving boundaries.
       result = diffTimestampWithTimeZone(
           unit,
@@ -1422,6 +1557,28 @@ struct DateDiffFunction : public TimestampWithTimezoneSupport<T> {
           *timestampWithTz2,
           *this->renderZone(timestampWithTz1));
     }
+  }
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Varchar>* unitString,
+      const arg_type<TimestampWithTimezone>* /*timestampWithTz1*/,
+      const arg_type<TimestampWithTimezone>* /*timestampWithTz2*/,
+      const arg_type<Varchar>* zone) {
+    if (unitString != nullptr) {
+      unit_ = fromDateTimeUnitString(*unitString, /*throwIfInvalid=*/true);
+    }
+    this->initializeTimeZoneSupport(config, zone);
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<Varchar>& unitString,
+      const arg_type<TimestampWithTimezone>& timestampWithTz1,
+      const arg_type<TimestampWithTimezone>& timestampWithTz2,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, unitString, timestampWithTz1, timestampWithTz2);
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -1441,26 +1598,40 @@ struct DateDiffFunction : public TimestampWithTimezoneSupport<T> {
 };
 
 template <typename T>
-struct TimeZoneHourFunction {
+struct TimeZoneHourFunction : public TimestampWithTimezoneSupport<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
       int64_t& result,
       const arg_type<TimestampWithTimezone>& input) {
-    auto offset = getTimeZoneOffsetSeconds(*input);
-    result = offset / 3600;
+    result = getTimeZoneOffsetSeconds(*input, *this->renderZone(input)) / 3600;
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& input,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, input);
   }
 };
 
 template <typename T>
-struct TimeZoneMinuteFunction {
+struct TimeZoneMinuteFunction : public TimestampWithTimezoneSupport<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
       int64_t& result,
       const arg_type<TimestampWithTimezone>& input) {
-    auto offset = getTimeZoneOffsetSeconds(*input);
+    const auto offset =
+        getTimeZoneOffsetSeconds(*input, *this->renderZone(input));
     result = (offset / 60) % 60;
+  }
+
+  VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
+      int64_t& result,
+      const arg_type<TimestampWithTimezone>& input,
+      const arg_type<Varchar>& /*zone*/) {
+    call(result, input);
   }
 };
 

@@ -78,6 +78,16 @@ TEST_F(HashTest, string) {
   EXPECT_EQ(hash<std::string>(std::nullopt), 42);
 }
 
+TEST_F(HashTest, stringHighBytes) {
+  // Spark hashes each byte after the last 4-byte block as a signed byte.
+  // Expected values are from Paimon Java's BinaryString.hashCode, which hashes
+  // the same way with the same seed.
+  EXPECT_EQ(hash<std::string>("\x80"), 775'851'899);
+  EXPECT_EQ(hash<std::string>("\xff\xfe"), -552'689'488);
+  EXPECT_EQ(hash<std::string>("\x01\x02\x03\x90\xa0"), 27'507'454);
+  EXPECT_EQ(hash<std::string>("\xff\xff\xff\xff\x80\x81\x82"), 197'751'727);
+}
+
 TEST_F(HashTest, unalignedString) {
   // Non-inlined strings are stored back to back in the string buffer, so the
   // second string starts at an odd offset.

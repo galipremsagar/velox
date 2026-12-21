@@ -19,6 +19,7 @@
 #include <limits>
 
 #include "velox/connectors/paimon/PaimonRowKind.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/Reader.h"
 #include "velox/vector/FlatVector.h"
@@ -175,7 +176,10 @@ uint64_t PaimonFieldMergeSplitReader::next(uint64_t size, VectorPtr& output) {
 
   const auto maxRows = static_cast<vector_size_t>(
       std::min<uint64_t>(size, std::numeric_limits<vector_size_t>::max()));
-  auto merged = BaseVector::create<RowVector>(layout_.type, maxRows, pool_);
+  // The previous output shares the columns of merged_, and the caller is done
+  // with it.
+  output.reset();
+  auto* merged = ensureMergeVector(maxRows);
   numOutputRows_ = 0;
   uint64_t numFileRows{0};
   for (;;) {
@@ -207,8 +211,18 @@ uint64_t PaimonFieldMergeSplitReader::next(uint64_t size, VectorPtr& output) {
   dwio::common::Mutation mutation;
   mutation.randomSkip = baseReaderOpts_.randomSkip().get();
   output =
-      dwio::common::RowReader::projectColumns(merged, *scanSpec_, &mutation);
+      dwio::common::RowReader::projectColumns(merged_, *scanSpec_, &mutation);
   return numFileRows;
+}
+
+RowVector* PaimonFieldMergeSplitReader::ensureMergeVector(
+    vector_size_t numRows) {
+  if (merged_ == nullptr) {
+    merged_ = BaseVector::create<RowVector>(layout_.type, numRows, pool_);
+  } else {
+    BaseVector::prepareForReuse(merged_, numRows);
+  }
+  return merged_->asUnchecked<RowVector>();
 }
 
 namespace {
@@ -223,9 +237,13 @@ void writeSystemColumns(
     PaimonRowKind kind,
     vector_size_t row,
     RowVector& output) {
+  // Sequence numbers are BIGINT values without nulls.
   const auto sequenceNumberChannel = layout.sequenceNumberChannel();
+  const auto sequenceNumber = aggregate::valueAt<int64_t>(
+      *source.childAt(sequenceNumberChannel), sourceRow);
   output.childAt(sequenceNumberChannel)
-      ->copy(source.childAt(sequenceNumberChannel).get(), row, sourceRow, 1);
+      ->asChecked<FlatVector<int64_t>>()
+      ->set(row, sequenceNumber);
   output.childAt(layout.valueKindChannel())
       ->asChecked<FlatVector<int8_t>>()
       ->set(row, static_cast<int8_t>(kind));

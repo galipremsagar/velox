@@ -253,9 +253,11 @@ String Functions
 
 .. spark:function:: initcap(string) -> varchar
 
-   The ``initcap`` function converts the first character of each word to uppercase
+   The ``initcap`` function converts the first character of each word to titlecase
    and all other characters in the word to lowercase. It supports UTF-8 multibyte
-   characters, up to four bytes per character.
+   characters, up to four bytes per character. The titlecase conversion uses Unicode
+   full case mapping, where one character can become several, as Spark does with
+   ``spark.sql.icu.caseMappings.enabled`` set to true, its default since Spark 4.0.
 
    A *word* is defined as a sequence of characters separated by whitespace. ::
 
@@ -551,9 +553,20 @@ String Functions
     Note that ``delimiter`` is always interpreted as a regular expression if it contains regex metacharacters.
     An example pitfall is ``split(path, '.')`` splits on any character rather than literal dots.
 
+    Velox matches ``delimiter`` with RE2, while Spark uses Java regular expressions, so some results differ.
+    See :doc:`regexp`. For example, RE2 ends a line only at ``\n``, while Java also ends a line at ``\r``,
+    ``\r\n``, U+0085, U+2028 and U+2029, which changes the matches of ``(?m)^`` and ``(?m)$``. RE2's ``\b``
+    and ``\B`` count only ASCII letters, digits and ``_`` as word characters. Spark also counts some
+    non-spacing marks, e.g., U+0301 after ``a``, and on Java 18 and earlier also other Unicode letters and
+    digits.
+
     For ``delimiter`` without regex metacharacters, Velox uses literal-matching fast paths. In this case, regex
     compilation is skipped and these delimiters do not count toward the ``expression.max_compiled_regexes`` cache
     limit.
+
+    As in Spark, an empty match of ``delimiter`` at the start of ``string`` adds no empty leading element.
+    After an empty match, the search resumes at the next character. Spark works on UTF-16 code units
+    instead, so it can split a character outside the Basic Multilingual Plane, such as an emoji.
 
     ::
 
@@ -561,6 +574,11 @@ String Functions
         SELECT split('abcd', ''); -- ["a","b","c","d"]
         SELECT split('abcd', '', 3); -- ["a","b","c"]
         SELECT split('abcd', '', 5); -- ["a","b","c","d"]
+        SELECT split('aa0,', '^'); -- ["aa0,"]
+        SELECT split('aa0,', 'a*'); -- ["","","0",",",""]
+        SELECT split('😀', 'x*'); -- ["😀",""] (Spark returns ["?","?",""])
+        SELECT split('a\rb', '(?m)$'); -- ["a\rb",""] (Spark returns ["a","\rb",""])
+        SELECT split('éa', '\\B'); -- ["éa"] (Spark on Java 18 and earlier returns ["é","a"])
 
 .. spark:function:: startswith(left, right) -> boolean
 
@@ -620,6 +638,7 @@ String Functions
     of the final delimiter (counting from the right). If ``count`` is 0 or ``delim`` is empty,
     returns empty string.
     If ``delim`` is not found or found fewer times than ``count``, returns the original input string.
+    Spark 3.5 to 4.2 throw ``NegativeArraySizeException`` instead when ``count`` is -2147483648.
     ``delim`` is case-sensitive. It also takes into account overlapping strings. ::
 
         SELECT substring_index('Spark.SQL', '.', 1); -- "Spark"
@@ -697,9 +716,11 @@ String Functions
 
 .. spark:function:: upper(string) -> string
 
-    Returns string with all characters changed to uppercase. ::
+    Returns string with all characters changed to uppercase. Uses Unicode full
+    case mapping, where one character can become several. ::
 
         SELECT upper('SparkSql'); -- SPARKSQL
+        SELECT upper('straße'); -- STRASSE
 
 .. spark:function:: varchar_type_write_side_check(string, limit) -> varchar
 

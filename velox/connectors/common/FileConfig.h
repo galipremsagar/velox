@@ -143,6 +143,15 @@ class FileConfig {
       false,
       "Route Nimble encodings through the scan fast path.")
   VELOX_FILE_CONFIG_LEGACY(
+      kNimbleIndexLookupEncodingViewSession,
+      kNimbleIndexLookupEncodingView,
+      nimbleIndexLookupEncodingView,
+      "nimble_index_lookup_encoding_view",
+      "nimble.index-lookup-encoding-view",
+      bool,
+      false,
+      "Decode Nimble index lookups without filters through encoding views.")
+  VELOX_FILE_CONFIG_LEGACY(
       kNimbleLazyColumnIoSession,
       kNimbleLazyColumnIo,
       nimbleLazyColumnIo,
@@ -286,6 +295,16 @@ class FileConfig {
       "Decode Nimble file column statistics on first use, and only those a "
       "read needs, instead of all of them when the file is opened.")
   static constexpr const char* kNimbleLazyFileStats = "nimble-lazy-file-stats";
+
+  VELOX_FILE_CONFIG(
+      kZeroCopyIOBufReadsSession,
+      zeroCopyIOBufReads,
+      "zero_copy_iobuf_reads",
+      bool,
+      false,
+      "Let DirectBufferedInput keep the IOBufs a file returns instead of "
+      "copying them into pool memory. Applies only to files whose IOBuf reads "
+      "are zero-copy, such as Warm Storage.")
 
   // --- VELOX_FILE_CONFIG_PROPERTY properties ---
 

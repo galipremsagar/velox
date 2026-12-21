@@ -4406,6 +4406,70 @@ TEST_F(WriterTest, omitsOversizedV2StringBounds) {
       maximumMax);
 }
 
+TEST_F(WriterTest, recordsV2ChunkBoundaryOrderWhenEnabled) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  // Each write is its own chunk, so the bounds rise from chunk to chunk.
+  auto first = vectorMaker.rowVector(
+      {"value"}, {vectorMaker.flatVector<int64_t>({1, 2})});
+  auto second = vectorMaker.rowVector(
+      {"value"}, {vectorMaker.flatVector<int64_t>({3, 4})});
+
+  for (const bool recordChunkBoundaryOrder : {false, true}) {
+    SCOPED_TRACE(recordChunkBoundaryOrder ? "recorded" : "not recorded");
+    std::string file;
+    nimble::Writer writer(
+        first->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        {
+            .enableChunkStats = true,
+            .chunkStatsVersion = nimble::ChunkStatsVersion::kV2,
+            .chunkStatsMinAvgChunks = 0,
+            .recordChunkBoundaryOrder = recordChunkBoundaryOrder,
+            .minStreamChunkRawSize = 0,
+            .flushPolicyFactory =
+                [&]() {
+                  return std::make_unique<nimble::LambdaFlushPolicy>(
+                      /*flushLambda=*/[&](auto&) { return false; },
+                      /*chunkLambda=*/[&](auto&) { return true; });
+                },
+            .enableChunking = true,
+        });
+    writer.write(first);
+    writer.write(second);
+    writer.close();
+
+    auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+    auto tablet = nimble::TabletReader::create(
+        readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+    auto stripeIdentifier = tablet->stripeIdentifier(0);
+    auto chunkStats = stripeIdentifier.chunkStats();
+    ASSERT_NE(chunkStats, nullptr);
+
+    std::shared_ptr<nimble::index::StreamIndex> valueStream;
+    for (uint32_t streamId = 0;
+         streamId < tablet->streamCount(stripeIdentifier);
+         ++streamId) {
+      auto stream = chunkStats->createStreamIndex(
+          0, streamId, tablet->streamSize(stripeIdentifier, streamId));
+      if (stream != nullptr && stream->rowCount() == 4 &&
+          stream->chunkMinValue(stream->lookupChunk(0).chunkIndex)
+              .has_value()) {
+        valueStream = std::move(stream);
+        break;
+      }
+    }
+    ASSERT_NE(valueStream, nullptr);
+    if (recordChunkBoundaryOrder) {
+      EXPECT_EQ(
+          valueStream->chunkBoundaryOrder(),
+          nimble::index::ChunkBoundaryOrder::kAscending);
+    } else {
+      EXPECT_EQ(valueStream->chunkBoundaryOrder(), std::nullopt);
+    }
+  }
+}
+
 TEST_F(WriterTest, chunkStatsAbsentWhenChunkIndexDisabled) {
   // encodeChunk sets chunk.nullCount unconditionally; the chunk stats section
   // (and its null counts) must still be written only when the chunk index is
@@ -11332,12 +11396,9 @@ TEST_F(WriterTest, hybridFlatMapValuesUseColumnEncodings) {
     verify(
         mapInput,
         std::move(options),
-        nimble::Kind::SlidingWindowMap,
+        nimble::Kind::MapWithOffsets,
         [](const nimble::Type& type) -> const nimble::StreamDescriptor& {
-          return type.asSlidingWindowMap()
-              .keys()
-              ->asScalar()
-              .scalarDescriptor();
+          return type.asMapWithOffsets().keys()->asScalar().scalarDescriptor();
         },
         /*numDedupedValues=*/1);
   }

@@ -832,11 +832,18 @@ class ALPEncoding final
   // width of the integer range, and each exception its raw bits and its
   // position, priced as the size estimate prices positions over 'rowCount'
   // rows under 'options'. Encoding and size estimation draw the same sample,
-  // so they select the same pair.
+  // so they select the same pair. With 'options.alpParameterCache', a sample
+  // searched before returns the remembered pair.
   static std::pair<uint8_t, uint8_t> findBestExponentFactor(
       std::span<const cppDataType> values,
       uint32_t rowCount,
       const Encoding::Options& options);
+
+  // Selects the pair with the smallest estimated encoded size of 'samples'
+  // for findBestExponentFactor(), pricing each exception at 'exceptionBits'.
+  static std::pair<uint8_t, uint8_t> searchExponentFactor(
+      std::span<const cppDataType> samples,
+      uint64_t exceptionBits);
 
   // Converts a floating-point value to the integer stored by ALP.
   static int64_t encodeValue(double value, int exponent, int factor) {

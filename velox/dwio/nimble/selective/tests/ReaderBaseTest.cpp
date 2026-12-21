@@ -25,6 +25,7 @@
 
 #include "folly/CancellationToken.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/tests/TestUtils.h"
 #include "velox/common/memory/Memory.h"
@@ -512,6 +513,234 @@ TEST_P(ReaderBaseTest, equivalentAcrossModes) {
       direct->tablet().tabletRowCount(), fromCache->tablet().tabletRowCount());
 }
 
+// In field-ID mode, the file fields take the names of the table fields with
+// their field IDs, below every kind of Nimble node. A file field that no table
+// field has takes a name that no table field has. A file without field IDs
+// under the key is renamed by position, as in position mode.
+TEST_P(ReaderBaseTest, fieldIdColumnNames) {
+  constexpr velox::vector_size_t kSize{2};
+  const auto value = velox::ROW("q", velox::BIGINT());
+  const auto fileType = velox::ROW({
+      {"a", velox::BIGINT()},
+      {"s", velox::ROW({"x", "y"}, velox::BIGINT())},
+      {"l", velox::ARRAY(velox::ROW("p", velox::BIGINT()))},
+      // Dictionary and sliding window arrays only take scalar elements.
+      {"dl", velox::ARRAY(velox::BIGINT())},
+      {"sl", velox::ARRAY(velox::BIGINT())},
+      {"m", velox::MAP(velox::BIGINT(), value)},
+      {"fm", velox::MAP(velox::BIGINT(), value)},
+      {"dm", velox::MAP(velox::BIGINT(), value)},
+  });
+  velox::test::VectorMaker vectorMaker(pool_.get());
+  const auto bigints = [&]() {
+    return vectorMaker.flatVector<int64_t>(kSize, [](auto row) { return row; });
+  };
+  const auto map = [&]() {
+    return vectorMaker.mapVector(
+        {0, 1}, bigints(), vectorMaker.rowVector({"q"}, {bigints()}));
+  };
+  const auto data = vectorMaker.rowVector(
+      fileType->names(),
+      {bigints(),
+       vectorMaker.rowVector({"x", "y"}, {bigints(), bigints()}),
+       vectorMaker.arrayVector(
+           {0, 1}, vectorMaker.rowVector({"p"}, {bigints()})),
+       vectorMaker.arrayVector<int64_t>({{0}, {1}}),
+       vectorMaker.arrayVector<int64_t>({{0}, {1}}),
+       map(),
+       map(),
+       map()});
+
+  WriterOptions writerOptions;
+  writerOptions.dictionaryArrayColumns = {"dl"};
+  writerOptions.slidingWindowArrayColumns = {"sl"};
+  writerOptions.flatMapColumns = {{"fm", {}}};
+  writerOptions.deduplicatedMapColumns = {"dm"};
+  // Stamps field ID 100 + node ID on every node but the root.
+  const auto maxNodeId =
+      velox::dwio::common::TypeWithId::create(fileType)->maxId();
+  for (uint32_t nodeId = 1; nodeId <= maxNodeId; ++nodeId) {
+    writerOptions.schemaAttributes[nodeId] = {
+        {"paimon.id", std::to_string(100 + nodeId)}};
+  }
+  std::string file;
+  auto writer = std::make_unique<Writer>(
+      fileType,
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *pool_,
+      std::move(writerOptions));
+  writer->write(data);
+  writer->close();
+
+  // Renames every field, reorders and adds a field in the middle of s, and
+  // drops a.
+  const auto tableElement = velox::ROW("p2", velox::BIGINT());
+  const auto tableValue = velox::ROW("q2", velox::BIGINT());
+  const auto tableType = velox::ROW({
+      {"s2", velox::ROW({"y2", "w", "x2"}, velox::BIGINT())},
+      {"l2", velox::ARRAY(tableElement)},
+      {"dl2", velox::ARRAY(velox::BIGINT())},
+      {"sl2", velox::ARRAY(velox::BIGINT())},
+      {"m2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"fm2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"dm2", velox::MAP(velox::BIGINT(), tableValue)},
+  });
+  const std::vector<velox::dwio::common::FieldId> fieldIds{
+      {102, {{104, {}}, {200, {}}, {103, {}}}},
+      {105, {{106, {{107, {}}}}}},
+      {108, {{109, {}}}},
+      {110, {{111, {}}}},
+      {112, {{113, {}}, {114, {{115, {}}}}}},
+      {116, {{117, {}}, {118, {{119, {}}}}}},
+      {120, {{121, {}}, {122, {{123, {}}}}}},
+  };
+  const auto expectedType = velox::ROW({
+      {"$unmatched_1", velox::BIGINT()},
+      {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      {"l2", velox::ARRAY(tableElement)},
+      {"dl2", velox::ARRAY(velox::BIGINT())},
+      {"sl2", velox::ARRAY(velox::BIGINT())},
+      {"m2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"fm2", velox::MAP(velox::BIGINT(), tableValue)},
+      {"dm2", velox::MAP(velox::BIGINT(), tableValue)},
+  });
+
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  readerOpts.setFileSchema(tableType);
+  readerOpts.setFieldIds(fieldIds);
+  readerOpts.setFieldIdAttributeKey("paimon.id");
+  const auto reader = createReaderBase(file, readerOpts);
+  const auto& nimbleColumns = reader->nimbleSchema()->asRow();
+  EXPECT_EQ(nimbleColumns.childAt(3)->kind(), Kind::ArrayWithOffsets);
+  EXPECT_EQ(nimbleColumns.childAt(4)->kind(), Kind::SlidingWindowArray);
+  EXPECT_EQ(nimbleColumns.childAt(6)->kind(), Kind::FlatMap);
+  EXPECT_EQ(nimbleColumns.childAt(7)->kind(), Kind::MapWithOffsets);
+  EXPECT_EQ(reader->fileSchema()->toString(), expectedType->toString());
+
+  // The file has no field IDs under iceberg.id.
+  readerOpts.setFieldIdAttributeKey("iceberg.id");
+  auto positionOpts = makeReaderOptions();
+  positionOpts.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kPosition);
+  positionOpts.setFileSchema(tableType);
+  EXPECT_EQ(
+      createReaderBase(file, readerOpts)->fileSchema()->toString(),
+      createReaderBase(file, positionOpts)->fileSchema()->toString());
+}
+
+// With required field IDs, every field of a ROW that the reader matches by
+// field ID must have one, and each table ROW must have a field ID per field.
+// Array elements and map keys and values need none, and neither do the fields
+// of a column that no table column matches.
+TEST_P(ReaderBaseTest, requireFieldIds) {
+  constexpr velox::vector_size_t kSize{2};
+  const auto fileType = velox::ROW({
+      {"a", velox::BIGINT()},
+      {"s", velox::ROW({"x", "y"}, velox::BIGINT())},
+      {"l", velox::ARRAY(velox::ROW("p", velox::BIGINT()))},
+      {"m", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+  });
+  velox::test::VectorMaker vectorMaker(pool_.get());
+  const auto bigints = [&]() {
+    return vectorMaker.flatVector<int64_t>(kSize, [](auto row) { return row; });
+  };
+  const auto data = vectorMaker.rowVector(
+      fileType->names(),
+      {bigints(),
+       vectorMaker.rowVector({"x", "y"}, {bigints(), bigints()}),
+       vectorMaker.arrayVector(
+           {0, 1}, vectorMaker.rowVector({"p"}, {bigints()})),
+       vectorMaker.mapVector({0, 1}, bigints(), bigints())});
+  WriterOptions writerOptions;
+  // Stamps field ID 100 + node ID on every node but s.y (node 4), the elements
+  // of l (node 6), and the keys and values of m (nodes 9 and 10).
+  for (const uint32_t nodeId : {1, 2, 3, 5, 7, 8}) {
+    writerOptions.schemaAttributes[nodeId] = {
+        {"paimon.id", std::to_string(100 + nodeId)}};
+  }
+  std::string file;
+  auto writer = std::make_unique<Writer>(
+      fileType,
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *pool_,
+      std::move(writerOptions));
+  writer->write(data);
+  writer->close();
+
+  const auto tableType = velox::ROW({
+      {"a2", velox::BIGINT()},
+      {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+      {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+  });
+  const std::vector<velox::dwio::common::FieldId> fieldIds{
+      {101, {}},
+      {102, {{103, {}}, {104, {}}}},
+      {105, {{106, {{107, {}}}}}},
+      {108, {{109, {}}, {110, {}}}},
+  };
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  readerOpts.setFileSchema(tableType);
+  readerOpts.setFieldIds(fieldIds);
+  readerOpts.setFieldIdAttributeKey("paimon.id");
+  readerOpts.setRequireFieldIds(true);
+  VELOX_ASSERT_USER_THROW(
+      createReaderBase(file, readerOpts),
+      "File column must have a field ID in field-ID column mapping mode: "
+      "y in <InMemoryReadFile>");
+
+  {
+    // The table drops s.
+    auto options = readerOpts;
+    options.setFileSchema(
+        velox::ROW({
+            {"a2", velox::BIGINT()},
+            {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+            {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+        }));
+    options.setFieldIds({fieldIds[0], fieldIds[2], fieldIds[3]});
+    EXPECT_EQ(
+        createReaderBase(file, options)->fileSchema()->toString(),
+        velox::ROW(
+            {
+                {"a2", velox::BIGINT()},
+                {"$unmatched_2", velox::ROW({"x", "y"}, velox::BIGINT())},
+                {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+                {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+            })
+            ->toString());
+  }
+  {
+    // The file has no field IDs under the default key, iceberg.id, so by
+    // default the reader renames its columns by position.
+    auto options = readerOpts;
+    options.setFieldIdAttributeKey("");
+    VELOX_ASSERT_USER_THROW(
+        createReaderBase(file, options),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "a in <InMemoryReadFile>");
+    options.setRequireFieldIds(false);
+    EXPECT_EQ(
+        createReaderBase(file, options)->fileSchema()->toString(),
+        tableType->toString());
+  }
+  {
+    // s2 has no field ID for y2.
+    auto missingFieldIds = fieldIds;
+    missingFieldIds[1].children.pop_back();
+    auto options = readerOpts;
+    options.setFieldIds(missingFieldIds);
+    VELOX_ASSERT_USER_THROW(
+        createReaderBase(file, options),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: <InMemoryReadFile>");
+  }
+}
+
 TEST_P(ReaderBaseTest, fileColumnStatistics) {
   const auto reader = createReaderBase(writeStatsTestFile(
       /*enableVectorizedStats=*/true, /*hybridFlatMap=*/false));
@@ -700,8 +929,7 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   const auto stripeDictionaryStreamId =
       reader->tablet().stripeDictionaryStreamId(sharedStreamId);
   ASSERT_TRUE(stripeDictionaryStreamId.has_value());
-  ASSERT_TRUE(streams.hasStream(
-      static_cast<int32_t>(stripeDictionaryStreamId.value())));
+  ASSERT_TRUE(streams.hasStream(stripeDictionaryStreamId.value()));
 
   auto valueInput = streams.enqueue(sharedStreamId);
   ASSERT_NE(valueInput, nullptr);
