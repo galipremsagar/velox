@@ -88,10 +88,8 @@ Generic Configuration
      - false
      - Selects whether to ignore a TIMESTAMP WITH TIME ZONE value's stored time zone label. If true, values render the
        UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
-       renders using its stored time zone label. Covers field extraction (except ``timezone_hour`` and
-       ``timezone_minute``, which report
-       the offset stored in the value), formatting, date arithmetic, and ``CAST`` to ``VARCHAR``, ``DATE``, ``TIME``
-       and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
+       renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and ``CAST`` to
+       ``VARCHAR``, ``DATE``, ``TIME`` and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
        SECOND`` operates on milliseconds and never consults a time zone. For ``CAST`` to ``TIMESTAMP``,
        ``adjust_timestamp_to_session_timezone=true`` returns the UTC instant. When that property is false, this
        property selects the session or stored time zone.
@@ -191,6 +189,11 @@ Generic Configuration
      - integer
      - 1000
      - The minimum number of table rows that can trigger the parallel hash join table build.
+   * - nested_loop_join_finish_early_on_empty_build
+     - bool
+     - false
+     - If true, an inner nested loop join with no build rows finishes without
+       reading its probe side.
    * - hash_probe_dynamic_filter_pushdown_enabled
      - bool
      - true
@@ -636,6 +639,10 @@ Spilling
      - false
      - Enable the prefix sort or fallback to timsort in spill. The prefix sort is faster than std::sort but requires the
        memory to build normalized prefix keys, which might have potential risk of running out of server memory.
+   * - spill_prefixsort_max_bytes
+     - integer
+     - 268435456
+     - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
    * - spiller_start_partition_bit
      - integer
      - 29
@@ -1280,6 +1287,16 @@ Nimble Options (prefix ``hive.nimble.``)
        of the file to load the footer and nearby metadata in a single IO operation.
        Set to 0 for adaptive mode. Configure as ``nimble.footer-speculative-io-size``; do not prepend ``hive.``.
        Session: ``nimble_footer_speculative_io_size``.
+   * - ``index-lookup-encoding-view``
+     - bool
+     - false
+     - Decode the rows of index lookups without filters through the Nimble index projector and its
+       encoding views, straight into the output, instead of through column readers. Speeds up
+       lookups of FlatMap columns, most of all those that read a FlatMap as a struct of many keys.
+       The projector reads stripes from the file directly, not through the data cache. Lookups that
+       read a type other than the file's keep the column readers. A lookup fails on a stripe with an
+       encoding that has no view. Configure as ``nimble.index-lookup-encoding-view``; do not prepend
+       ``hive.``. Session: ``nimble_index_lookup_encoding_view``.
    * - ``lazy-column-io``
      - boolean
      - false

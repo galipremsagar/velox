@@ -16,13 +16,13 @@
 #include "velox/functions/sparksql/Hash.h"
 
 #include <folly/CPortability.h>
-#include <folly/lang/Bits.h>
 
 #include "velox/expression/DecodedArgs.h"
 #include "velox/functions/lib/Murmur3Hash32Base.h"
 #include "velox/functions/sparksql/JavaFloatingPoint.h"
 #include "velox/functions/sparksql/XxHash64.h"
 #include "velox/type/DecimalUtil.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::functions::sparksql {
@@ -38,6 +38,9 @@ class ArrayVectorHasher;
 
 template <typename HashClass>
 class MapVectorHasher;
+
+template <typename HashClass>
+class FlatMapVectorHasher;
 
 template <typename HashClass>
 class RowVectorHasher;
@@ -85,6 +88,9 @@ std::shared_ptr<SparkVectorHasher<HashClass>> createVectorHasher(
     case TypeKind::ARRAY:
       return std::make_shared<ArrayVectorHasher<HashClass>>(decoded);
     case TypeKind::MAP:
+      if (decoded.base()->encoding() == VectorEncoding::Simple::FLAT_MAP) {
+        return std::make_shared<FlatMapVectorHasher<HashClass>>(decoded);
+      }
       return std::make_shared<MapVectorHasher<HashClass>>(decoded);
     case TypeKind::ROW:
       return std::make_shared<RowVectorHasher<HashClass>>(decoded);
@@ -202,6 +208,54 @@ class MapVectorHasher : public SparkVectorHasher<HashClass> {
   DecodedVector decodedValues_;
   std::shared_ptr<SparkVectorHasher<HashClass>> keyHasher_;
   std::shared_ptr<SparkVectorHasher<HashClass>> valueHasher_;
+};
+
+// Hashes the map of each row of a flat map, with its entries in the order of
+// the distinct keys, as a copy of the flat map into a MapVector has them.
+template <typename HashClass>
+class FlatMapVectorHasher : public SparkVectorHasher<HashClass> {
+ public:
+  using SeedType = typename HashClass::SeedType;
+  using ReturnType = typename HashClass::ReturnType;
+
+  FlatMapVectorHasher(DecodedVector& decoded)
+      : SparkVectorHasher<HashClass>(decoded) {
+    base_ = decoded.base()->as<FlatMapVector>();
+    indices_ = decoded.indices();
+
+    const auto& keys = base_->distinctKeys();
+    decodedKeys_.decode(*keys, SelectivityVector(keys->size()));
+    keyHasher_ = createVectorHasher<HashClass>(decodedKeys_);
+    const auto numKeys = base_->numDistinctKeys();
+    decodedValues_.resize(numKeys);
+    valueHashers_.reserve(numKeys);
+    for (column_index_t key = 0; key < numKeys; ++key) {
+      const auto& values = base_->mapValuesAt(key);
+      decodedValues_[key].decode(*values, SelectivityVector(values->size()));
+      valueHashers_.push_back(
+          createVectorHasher<HashClass>(decodedValues_[key]));
+    }
+  }
+
+  ReturnType hashNotNullAt(vector_size_t index, SeedType seed) override {
+    const auto row = indices_[index];
+    ReturnType result = seed;
+    for (column_index_t key = 0; key < valueHashers_.size(); ++key) {
+      if (base_->isInMap(key, row)) {
+        result = keyHasher_->hashAt(key, result);
+        result = valueHashers_[key]->hashAt(row, result);
+      }
+    }
+    return result;
+  }
+
+ private:
+  const FlatMapVector* base_;
+  const int32_t* indices_;
+  DecodedVector decodedKeys_;
+  std::vector<DecodedVector> decodedValues_;
+  std::shared_ptr<SparkVectorHasher<HashClass>> keyHasher_;
+  std::vector<std::shared_ptr<SparkVectorHasher<HashClass>>> valueHashers_;
 };
 
 template <typename HashClass>
@@ -373,16 +427,7 @@ class Murmur3Hash final : public Murmur3Hash32Base {
   // Spark also has an hashUnsafeBytes2 function, but it was not used at the
   // time of implementation.
   static uint32_t hashBytes(const StringView& input, uint32_t seed) {
-    const char* i = input.data();
-    const char* const end = input.data() + input.size();
-    uint32_t h1 = seed;
-    for (; i <= end - 4; i += 4) {
-      h1 = mixH1(h1, mixK1(folly::loadUnaligned<uint32_t>(i)));
-    }
-    for (; i != end; ++i) {
-      h1 = mixH1(h1, mixK1(*i));
-    }
-    return fmix(h1, input.size());
+    return Murmur3Hash32Base::hashBytes(input.data(), input.size(), seed);
   }
 
   static uint32_t hashLongDecimal(int128_t input, uint32_t seed) {

@@ -26,8 +26,8 @@
 #include "velox/dwio/common/tests/utils/BatchMaker.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/PlanNodeStats.h"
-#include "velox/exec/PrefixSort.h"
 #include "velox/exec/Spiller.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -1401,7 +1401,7 @@ DEBUG_ONLY_TEST_F(OrderByTest, orderByWithLazyInput) {
 
   std::atomic_bool nonReclaimableSectionEntered{false};
   SCOPED_TESTVALUE_SET(
-      "facebook::velox::exec::SortBuffer::addInput",
+      "facebook::velox::exec::ExternalSorter::addInput",
       std::function<void(void*)>(
           ([&](void* /* unused */) { nonReclaimableSectionEntered = true; })));
 

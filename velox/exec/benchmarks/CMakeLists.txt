@@ -192,15 +192,6 @@ velox_add_test_headers(velox_orderby_benchmark_util OrderByBenchmarkUtil.h)
 
 target_link_libraries(velox_orderby_benchmark_util velox_vector_fuzzer velox_vector_test_lib)
 
-add_executable(velox_prefixsort_benchmark PrefixSortBenchmark.cpp)
-
-target_link_libraries(
-  velox_prefixsort_benchmark
-  velox_exec
-  velox_orderby_benchmark_util
-  Folly::follybenchmark
-)
-
 add_executable(velox_orderby_benchmark OrderByBenchmark.cpp OrderByBenchmarkUtil.cpp)
 
 target_link_libraries(
@@ -212,15 +203,6 @@ target_link_libraries(
   velox_vector_test_lib
   Folly::follybenchmark
 )
-
-add_library(velox_sort_benchmark_lib SortBenchmarkCase.cpp SortBenchmarkRunner.cpp)
-velox_add_test_headers(velox_sort_benchmark_lib SortBenchmarkCase.h SortBenchmarkRunner.h)
-
-target_link_libraries(velox_sort_benchmark_lib velox_exec velox_vector_fuzzer Folly::follybenchmark)
-
-add_executable(velox_sort_suite_benchmark SortBenchmark.cpp)
-
-target_link_libraries(velox_sort_suite_benchmark velox_sort_benchmark_lib)
 
 add_executable(velox_window_prefixsort_benchmark WindowPrefixSortBenchmark.cpp)
 
@@ -250,15 +232,39 @@ target_link_libraries(
   Folly::follybenchmark
 )
 
+add_library(velox_window_benchmark_base WindowBenchmarkBase.cpp)
+velox_add_test_headers(velox_window_benchmark_base WindowBenchmarkBase.h)
+
+target_link_libraries(
+  velox_window_benchmark_base
+  velox_aggregates
+  velox_exec
+  velox_exec_test_lib
+  velox_functions_prestosql
+  velox_vector_test_lib
+  velox_window
+  Folly::follybenchmark
+)
+
 add_executable(velox_rows_streaming_window_benchmark RowsStreamingWindowBenchmark.cpp)
 
 target_link_libraries(
   velox_rows_streaming_window_benchmark
-  velox_aggregates
   velox_exec
   velox_exec_test_lib
   velox_vector_test_lib
-  velox_window
+  velox_window_benchmark_base
+  Folly::follybenchmark
+)
+
+add_executable(velox_k_range_window_benchmark KRangeWindowBenchmark.cpp)
+
+target_link_libraries(
+  velox_k_range_window_benchmark
+  velox_exec
+  velox_exec_test_lib
+  velox_vector_test_lib
+  velox_window_benchmark_base
   Folly::follybenchmark
 )
 

@@ -382,6 +382,14 @@ class PlanBuilder {
       return *this;
     }
 
+    /// @param requiredSubfieldsComplete Forwarded into the HiveTableHandle. See
+    /// FileTableHandle::requiredSubfieldsComplete().
+    TableScanBuilder& requiredSubfieldsComplete(
+        bool requiredSubfieldsComplete) {
+      requiredSubfieldsComplete_ = requiredSubfieldsComplete;
+      return *this;
+    }
+
     /// Stop the TableScanBuilder.
     PlanBuilder& endTableScan() {
       planBuilder_.planNode_ = build(planBuilder_.nextPlanNodeId());
@@ -450,6 +458,7 @@ class PlanBuilder {
     RowTypePtr dataColumns_;
     std::vector<std::string> indexColumns_;
     std::vector<int32_t> dataColumnFieldIds_;
+    bool requiredSubfieldsComplete_{false};
     std::vector<connector::hive::HiveColumnHandlePtr> filterColumnHandles_;
     std::unordered_map<std::string, std::string> columnAliases_;
     connector::ConnectorTableHandlePtr tableHandle_;
@@ -804,15 +813,6 @@ class PlanBuilder {
       const RowTypePtr& outputType,
       std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
-  PlanBuilder& exchange(const RowTypePtr& outputType, std::string serdeKind) {
-    return exchange(
-        outputType, ShuffleOptions{.serdeKind = std::move(serdeKind)});
-  }
-#endif
-
   /// Add a MergeExchangeNode using specified ORDER BY clauses.
   ///
   /// For example,
@@ -828,18 +828,6 @@ class PlanBuilder {
       const RowTypePtr& outputType,
       const std::vector<std::string>& keys,
       std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
-
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
-  PlanBuilder& mergeExchange(
-      const RowTypePtr& outputType,
-      const std::vector<std::string>& keys,
-      std::string serdeKind) {
-    return mergeExchange(
-        outputType, keys, ShuffleOptions{.serdeKind = std::move(serdeKind)});
-  }
-#endif
 
   /// Add a ProjectNode using specified SQL expressions.
   ///
@@ -1479,22 +1467,6 @@ class PlanBuilder {
       const std::vector<std::string>& outputLayout = {},
       std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
-  PlanBuilder& partitionedOutput(
-      const std::vector<std::string>& keys,
-      int numPartitions,
-      const std::vector<std::string>& outputLayout,
-      std::string serdeKind) {
-    return partitionedOutput(
-        keys,
-        numPartitions,
-        outputLayout,
-        ShuffleOptions{.serdeKind = std::move(serdeKind)});
-  }
-#endif
-
   /// Same as above, but allows to provide custom partition function.
   PlanBuilder& partitionedOutput(
       const std::vector<std::string>& keys,
@@ -1525,17 +1497,6 @@ class PlanBuilder {
   PlanBuilder& partitionedOutputArbitrary(
       const std::vector<std::string>& outputLayout = {},
       std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
-
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  // TODO: Remove once Prestissimo migrates.
-  /// Legacy form taking a serde kind. Pass ShuffleOptions instead.
-  PlanBuilder& partitionedOutputArbitrary(
-      const std::vector<std::string>& outputLayout,
-      std::string serdeKind) {
-    return partitionedOutputArbitrary(
-        outputLayout, ShuffleOptions{.serdeKind = std::move(serdeKind)});
-  }
-#endif
 
   /// Adds a LocalPartitionNode to hash-partition the input on the specified
   /// keys using exec::HashPartitionFunction. Number of partitions is determined

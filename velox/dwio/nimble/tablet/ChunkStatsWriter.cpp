@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -130,6 +131,7 @@ MetadataSection writeGroupV2(
     size_t streamCount,
     size_t stripeCount,
     uint32_t totalNumChunks,
+    bool recordChunkBoundaryOrder,
     const CreateMetadataSectionFn& createMetadataSection);
 
 // Implements chunk collection and both on-disk formats.
@@ -141,7 +143,8 @@ class ChunkStatsWriterImpl final : public ChunkStatsWriter {
       : version_{options.version},
         pool_{pool},
         minAvgChunksPerStream_{options.minAvgChunksPerStream},
-        maxStringStatSize_{options.maxStringStatSize} {}
+        maxStringStatSize_{options.maxStringStatSize},
+        recordChunkBoundaryOrder_{options.recordChunkBoundaryOrder} {}
 
   void newStripe(size_t streamCount) final {
     NIMBLE_CHECK(!finalized_, "ChunkStatsWriter has been finalized");
@@ -158,6 +161,18 @@ class ChunkStatsWriterImpl final : public ChunkStatsWriter {
     NIMBLE_CHECK_LT(streamIndex, groupIndex_->back().size());
 
     auto& index = groupIndex_->back()[streamIndex];
+    // Chunk row totals are stored as uint32, so a stream with more rows than
+    // that in one stripe (e.g. a nested child stream) would wrap and readers
+    // would mis-seek. It gets no chunk stats instead; readers then decode it
+    // without an index.
+    uint64_t totalRows{0};
+    for (const auto& chunk : chunks) {
+      totalRows += chunk.rowCount;
+    }
+    if (totalRows > std::numeric_limits<uint32_t>::max()) {
+      return;
+    }
+
     uint32_t accumulatedRows{0};
     uint32_t accumulatedOffset{0};
     for (const auto& chunk : chunks) {
@@ -240,6 +255,7 @@ class ChunkStatsWriterImpl final : public ChunkStatsWriter {
             streamCount,
             stripeCount,
             totalNumChunks,
+            recordChunkBoundaryOrder_,
             createMetadataSection));
         return;
     }
@@ -292,6 +308,7 @@ class ChunkStatsWriterImpl final : public ChunkStatsWriter {
   velox::memory::MemoryPool& pool_;
   const float minAvgChunksPerStream_;
   const uint32_t maxStringStatSize_;
+  const bool recordChunkBoundaryOrder_;
   std::unique_ptr<GroupIndex> groupIndex_;
   // Metadata sections for chunk stats flatbuffers (used by writeRoot).
   std::vector<MetadataSection> chunkStatsSections_;
@@ -460,6 +477,37 @@ StreamBounds collectStreamBounds(
   return bounds;
 }
 
+// Returns the order of one stream's chunk bounds in one stripe. Chunks without
+// bounds do not count, so a stream with at most one chunk with bounds is
+// ascending. Readers skip chunks based on this order, so it must hold for every
+// chunk with bounds.
+serialization::ChunkBoundaryOrder chunkBoundaryOrder(
+    const StreamIndex& stream) {
+  bool ascending{true};
+  bool descending{true};
+  const ChunkStatValue* prevMin{nullptr};
+  const ChunkStatValue* prevMax{nullptr};
+  for (size_t chunk = 0; chunk < stream.chunkMinValues.size(); ++chunk) {
+    const auto& min = stream.chunkMinValues[chunk];
+    const auto& max = stream.chunkMaxValues[chunk];
+    if (!min.has_value()) {
+      continue;
+    }
+    NIMBLE_CHECK(max.has_value(), "Chunk maximum must be present.");
+    if (prevMin != nullptr) {
+      ascending = ascending && *prevMin <= *min && *prevMax <= *max;
+      descending = descending && *prevMin >= *min && *prevMax >= *max;
+    }
+    prevMin = &*min;
+    prevMax = &*max;
+  }
+  if (ascending) {
+    return serialization::ChunkBoundaryOrder_Ascending;
+  }
+  return descending ? serialization::ChunkBoundaryOrder_Descending
+                    : serialization::ChunkBoundaryOrder_Unordered;
+}
+
 template <typename T>
 T boundValue(const std::optional<ChunkStatValue>& value) {
   if (!value.has_value()) {
@@ -522,6 +570,7 @@ MetadataSection writeGroupV2(
     size_t streamCount,
     size_t stripeCount,
     uint32_t totalNumChunks,
+    bool recordChunkBoundaryOrder,
     const CreateMetadataSectionFn& createMetadataSection) {
   std::vector<uint32_t> streamChunkCounts(streamCount * stripeCount);
   for (size_t streamId = 0; streamId < streamCount; ++streamId) {
@@ -564,11 +613,17 @@ MetadataSection writeGroupV2(
   std::vector<flatbuffers::Offset<serialization::EncodedStream>> encodedMaxs;
   Vector<bool> minMaxPresent{&pool};
   flatbuffers::Offset<serialization::EncodedStream> encodedMinMaxPresent;
+  // Holds a serialization::ChunkBoundaryOrder per (stream, stripe), in the
+  // layout of streamChunkCounts, when 'recordChunkBoundaryOrder' is set.
+  std::vector<uint8_t> chunkBoundaryOrders;
   const bool hasAnyMinMax = hasAnyChunkBounds(groupIndex);
   if (hasAnyMinMax) {
     minMaxPresent.reserve(totalNumChunks);
     encodedMins.reserve(streamCount);
     encodedMaxs.reserve(streamCount);
+    if (recordChunkBoundaryOrder) {
+      chunkBoundaryOrders.reserve(streamCount * stripeCount);
+    }
     for (size_t streamId = 0; streamId < streamCount; ++streamId) {
       const auto streamChunkCount =
           streamChunkCounts[streamId * stripeCount + stripeCount - 1];
@@ -580,6 +635,14 @@ MetadataSection writeGroupV2(
       } else {
         encodeStreamBounds(
             bounds, builder, pool, encodingBuffer, encodedMins, encodedMaxs);
+      }
+      if (recordChunkBoundaryOrder) {
+        for (const auto& stripe : groupIndex) {
+          chunkBoundaryOrders.push_back(
+              streamId < stripe.size()
+                  ? chunkBoundaryOrder(stripe[streamId])
+                  : serialization::ChunkBoundaryOrder_Unordered);
+        }
       }
     }
     encodedMinMaxPresent =
@@ -596,7 +659,10 @@ MetadataSection writeGroupV2(
           encodedNullCounts,
           hasAnyMinMax ? builder.CreateVector(encodedMins) : 0,
           hasAnyMinMax ? builder.CreateVector(encodedMaxs) : 0,
-          encodedMinMaxPresent));
+          encodedMinMaxPresent,
+          hasAnyMinMax && recordChunkBoundaryOrder
+              ? builder.CreateVector(chunkBoundaryOrders)
+              : 0));
   return createMetadataSection(asView(builder));
 }
 

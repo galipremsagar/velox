@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <bit>
@@ -244,6 +245,18 @@ TEST(StatisticsTest, runValues) {
 
   const std::vector<int32_t> empty;
   EXPECT_TRUE(nimble::Statistics<int32_t>::create(empty).runValues().empty());
+}
+
+TEST(StatisticsTest, uniqueValues) {
+  const std::vector<uint32_t> data = {7, 3, 7, 9, 3, 1, 9};
+  const auto statistics = nimble::Statistics<uint32_t>::create(data);
+  const auto& uniqueValues = statistics.uniqueValues();
+  EXPECT_THAT(uniqueValues, testing::ElementsAre(7, 3, 9, 1));
+  EXPECT_EQ(&statistics.uniqueValues(), &uniqueValues);
+
+  const std::vector<uint32_t> empty;
+  EXPECT_TRUE(
+      nimble::Statistics<uint32_t>::create(empty).uniqueValues().empty());
 }
 
 TEST(StatisticsTest, minMaxBlocks) {

@@ -434,14 +434,15 @@ jobs:
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: wave-nimble-changes
         # The Wave tests need a GPU; the wave-nimble-gpu-tests job runs the
-        # Wave operator, expression fuzzer and Nimble reader tests on the
-        # binaries this build uploads.
+        # Wave operator, expression fuzzer, Nimble and Parquet reader tests on
+        # the binaries this build uploads.
         if: ${{ inputs.is-full-mode && ! inputs.use-clang && always() }}
         with:
           filters: |
             wave-nimble:
               - 'velox/experimental/wave/**'
               - 'velox/dwio/nimble/**'
+              - 'velox/dwio/parquet/**'
               - '.github/scripts/check-gpu-test-log.sh'
 
       - name: Copy Shared Libraries for the Wave Nimble GPU Tests
@@ -452,7 +453,7 @@ jobs:
           mkdir -p "$WAVE_TESTS_DIR/wave-libs"
           # The libraries of the tests except those of the C runtime and the
           # CUDA driver, which the GPU runner has.
-          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test velox_wave_parquet_test; do
             ldd "$WAVE_TESTS_DIR/$exe"
           done |
             sed -n 's/[^\/]*\(\/[^ ]*\) .*/\1/p' |
@@ -472,6 +473,7 @@ jobs:
             _build/release/velox/experimental/wave/exec/tests/velox_wave_expression_fuzzer_test
             _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_test
             _build/release/velox/experimental/wave/exec/tests/velox_wave_nimble_fuzzer_test
+            _build/release/velox/experimental/wave/exec/tests/velox_wave_parquet_test
             _build/release/velox/experimental/wave/exec/tests/CTestTestfile.cmake
             _build/release/velox/experimental/wave/exec/tests/wave-libs.tar
           retention-days: ${{ env.RETENTION }}
@@ -626,11 +628,11 @@ jobs:
           ctest --output-on-failure
 
   wave-nimble-gpu-tests:
-    # Runs the Wave Nimble reader tests, which need a GPU, on the binaries of
-    # the adapters build. The adapters build compiles CUDA for sm_70, which the
-    # T4 (sm_75) runs. Wave compiles its kernels at run time with NVRTC, which
-    # needs the CUDA headers and NVRTC's builtins library of the CUDA version
-    # of the build.
+    # Runs the Wave Nimble and Parquet reader tests, which need a GPU, on the
+    # binaries of the adapters build. The adapters build compiles CUDA for
+    # sm_70, which the T4 (sm_75) runs. Wave compiles its kernels at run time
+    # with NVRTC, which needs the CUDA headers and NVRTC's builtins library of
+    # the CUDA version of the build.
     runs-on: 4-core-ubuntu-gpu-t4
     needs: adapters
     if: ${{ inputs.is-full-mode && ! inputs.use-clang && needs.adapters.outputs.wave-nimble-changes == 'true' && needs.adapters.result == 'success' && always() }}
@@ -661,7 +663,7 @@ jobs:
           # The test file names the build container's workspace.
           sed -i "s|/__w/velox/velox|${GITHUB_WORKSPACE}|g" "$WAVE_TESTS_DIR/CTestTestfile.cmake"
           (cd "$WAVE_TESTS_DIR" && tar -xf wave-libs.tar)
-          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test; do
+          for exe in velox_wave_exec_test velox_wave_expression_fuzzer_test velox_wave_nimble_test velox_wave_nimble_fuzzer_test velox_wave_parquet_test; do
             patchelf --force-rpath --set-rpath '$ORIGIN/wave-libs' "$WAVE_TESTS_DIR/$exe"
             chmod +x "$WAVE_TESTS_DIR/$exe"
           done
@@ -676,7 +678,7 @@ jobs:
           # Verbose, so that the log shows the GPU and the kernel launches of
           # each test.
           ctest -V --no-tests=error --timeout 2400 \
-            -R '^velox_wave_(exec|expression_fuzzer|nimble|nimble_fuzzer)_test$' 2>&1 |
+            -R '^velox_wave_(exec|expression_fuzzer|nimble|nimble_fuzzer|parquet)_test$' 2>&1 |
             tee /tmp/wave-gpu-tests.log
           "$GITHUB_WORKSPACE/.github/scripts/check-gpu-test-log.sh" \
             /tmp/wave-gpu-tests.log "Wave GPU" "Wave GPU kernel launches in "

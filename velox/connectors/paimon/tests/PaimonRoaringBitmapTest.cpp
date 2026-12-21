@@ -271,6 +271,17 @@ TEST(PaimonRoaringBitmapTest, or32) {
   }
 }
 
+// Arrays whose values do not increase, which Java never writes but which
+// deserialize as other arrays, OR as their sorted values do.
+TEST(PaimonRoaringBitmapTest, or32UnsortedArrays) {
+  using Kind = RoaringContainer::Kind;
+  EXPECT_EQ(
+      or32(
+          serializeRoaring32({{0, Kind::kArray, {5, 3, 3}}}),
+          serializeRoaring32({{0, Kind::kArray, {4}}})),
+      serializeRoaring32({{0, Kind::kArray, {3, 4, 5}}}));
+}
+
 // Containers of more than 4,096 values: Java ORs arrays into a bitmap and
 // keeps a bitmap ORed with anything a bitmap, and runOptimize then turns a
 // bitmap into runs if they take fewer bytes.

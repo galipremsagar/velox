@@ -182,11 +182,62 @@ TEST_F(PaimonFieldAggregatorTest, pickFunctions) {
        "first_non_null_value",
        {set(2), add(0), add(3)},
        10},
+      {"min compares with the value of a set",
+       "min",
+       {add(0), set(3), add(2)},
+       20},
+      {"max compares with the value of a set",
+       "max",
+       {add(2), set(0), add(3)},
+       20},
+      {"a set of a null clears min", "min", {add(0), set(1), add(2)}, 30},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
     assertAggregate<int64_t>(
         testData.function, input, testData.steps, testData.expected);
+  }
+}
+
+// Inputs of other encodings, such as dictionaries, merge as their flat
+// equivalents.
+TEST_F(PaimonFieldAggregatorTest, dictionaryInputs) {
+  const auto strings = makeNullableFlatVector<std::string>(
+      {"apple", std::nullopt, "a string longer than inline", "b"});
+  const auto bigints =
+      makeNullableFlatVector<int64_t>({3, std::nullopt, 5, -2});
+  const auto arrays =
+      makeArrayVectorFromJson<int64_t>({"[1, 2]", "null", "[3]", "[2, 1]"});
+  struct TestParam {
+    std::string function;
+    VectorPtr input;
+
+    std::string debugString() const {
+      return function;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"last_value", strings},
+      {"last_non_null_value", strings},
+      {"first_non_null_value", bigints},
+      {"max", strings},
+      {"min", bigints},
+      {"sum", bigints},
+      {"listagg", strings},
+      {"collect", arrays},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    // Row i of the dictionary is row 3 - i of the flat input.
+    const auto dictionary =
+        wrapInDictionary(makeIndices({3, 2, 1, 0}), testData.input);
+    test::assertEqualVectors(
+        aggregate(
+            testData.function,
+            testData.input,
+            {add(3), add(1), add(2), add(0)}),
+        aggregate(
+            testData.function, dictionary, {add(0), add(2), add(1), add(3)}));
   }
 }
 
@@ -2085,6 +2136,21 @@ TEST_F(PaimonFieldAggregatorTest, roaringBitmapNullsAndRetract) {
             "'fields.c.ignore-retract' is true",
             function));
   }
+}
+
+// An empty bitmap of 8 bytes, which a StringView holds inline, merges as other
+// bitmaps do, as the accumulator and as the input. ORing {0, 1, 2} with it
+// writes the bytes of {0, 1, 2} that Java writes.
+TEST_F(PaimonFieldAggregatorTest, roaringBitmapInlineValues) {
+  const auto bitmap =
+      folly::unhexlify("3a300000010000000000020010000000000001000200");
+  const auto input = makeFlatVector<std::string>(
+      {folly::unhexlify("3a30000000000000"), bitmap}, VARBINARY());
+  const auto expected = makeFlatVector<std::string>({bitmap}, VARBINARY());
+  test::assertEqualVectors(
+      expected, aggregate("rbm32", input, {add(0), add(1)}));
+  test::assertEqualVectors(
+      expected, aggregate("rbm32", input, {add(1), add(0)}));
 }
 
 // A bitmap that is not a bitmap fails with the error of the bitmap, and one

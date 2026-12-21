@@ -1275,12 +1275,18 @@ TEST_F(StreamReaderTest, rejectsAlphabetsFromBothMapAndOptions) {
   // The mapped stream binds first, so the unmapped stream checks that the
   // alphabet of the mapped stream does not stay in the options of the binding.
   {
+    auto output = velox::BaseVector::create(
+        velox::ROW({"mapped", "unmapped"}, {velox::BIGINT(), velox::BIGINT()}),
+        2,
+        pool_.get());
+    const std::array<RowRange, 1> ranges{{{0, 2}}};
+    reader.setStreams(
+        streams,
+        /*streamBufferHolders=*/{},
+        {{1, makeAlphabet<int64_t>({10, 20})}},
+        /*options=*/{});
     NIMBLE_ASSERT_USER_THROW(
-        reader.setStreams(
-            streams,
-            /*streamBufferHolders=*/{},
-            {{1, makeAlphabet<int64_t>({10, 20})}},
-            /*options=*/{}),
+        runRead(reader, ranges, /*outputOffset=*/0, output),
         "Shared dictionary encoding requires an alphabet.");
   }
 }
@@ -1540,6 +1546,7 @@ TEST_F(StreamReaderTest, rejectsUnsupportedEncodingViews) {
   expectUnsupported([&] {
     reader.setStreams(
         streams, /*streamBufferHolders=*/{}, /*alphabets=*/{}, /*options=*/{});
+    runRead(reader, ranges, /*outputOffset=*/0, output);
   });
 }
 
@@ -1549,22 +1556,23 @@ TEST_F(StreamReaderTest, rejectsSharedDictionaryStreamWithoutAlphabet) {
       StreamDescriptor{0, ScalarKind::Int64});
   StreamReader reader{type, pool_.get(), /*options=*/{}};
   const std::array<std::string_view, 1> streams{stream};
+  auto output = velox::BaseVector::create(velox::BIGINT(), 2, pool_.get());
+  const std::array<RowRange, 1> ranges{{{0, 2}}};
 
+  reader.setStreams(
+      streams, /*streamBufferHolders=*/{}, /*alphabets=*/{}, /*options=*/{});
   NIMBLE_ASSERT_USER_THROW(
-      reader.setStreams(
-          streams,
-          /*streamBufferHolders=*/{},
-          /*alphabets=*/{},
-          /*options=*/{}),
+      runRead(reader, ranges, /*outputOffset=*/0, output),
       "Shared dictionary encoding requires an alphabet.");
 
   // An alphabet keyed by another stream does not serve this one.
+  reader.setStreams(
+      streams,
+      /*streamBufferHolders=*/{},
+      {{1, makeAlphabet<int64_t>({10, 20})}},
+      /*options=*/{});
   NIMBLE_ASSERT_USER_THROW(
-      reader.setStreams(
-          streams,
-          /*streamBufferHolders=*/{},
-          {{1, makeAlphabet<int64_t>({10, 20})}},
-          /*options=*/{}),
+      runRead(reader, ranges, /*outputOffset=*/0, output),
       "Shared dictionary encoding requires an alphabet.");
 }
 
@@ -3688,7 +3696,7 @@ TEST_F(StreamReaderTest, readsSlidingWindowArraysWithStringElements) {
   }
 }
 
-TEST_F(StreamReaderTest, readsSelectedSlidingWindowMaps) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetss) {
   const auto offsets = encodeNullableChunk<uint32_t>(
       {0, 0, std::nullopt, 2, 2}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3697,7 +3705,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMaps) {
       std::array<std::string_view, 3>{"a", "b", "c"}, EncodingType::Trivial);
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 3>{10, 20, 30}, EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(
@@ -3855,7 +3863,7 @@ TEST_F(StreamReaderTest, readsSelectedDeduplicatedArraysAtOutputOffset) {
 // Skipping a whole window leaves a gap between the element ranges handed to
 // the key and value readers, which only a selection that drops a middle row
 // produces.
-TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsSkippingAWindow) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssSkippingAWindow) {
   const auto offsets =
       encodeNullableChunk<uint32_t>({0, 2, 4, 6}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3866,7 +3874,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsSkippingAWindow) {
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 8>{10, 20, 30, 40, 50, 60, 70, 80},
       EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(
@@ -3893,7 +3901,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsSkippingAWindow) {
 
 // Sliding-window map rows are written straight into the caller's vector, so a
 // second read has to land past the rows and entries the first one placed.
-TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsAtOutputOffset) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssAtOutputOffset) {
   const auto offsets = encodeNullableChunk<uint32_t>(
       {0, 0, std::nullopt, 2, 2}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3902,7 +3910,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsAtOutputOffset) {
       std::array<std::string_view, 3>{"a", "b", "c"}, EncodingType::Trivial);
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 3>{10, 20, 30}, EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(
@@ -3943,7 +3951,7 @@ TEST_F(StreamReaderTest, readsSelectedSlidingWindowMapsWithEmptyMaps) {
       EncodingType::Trivial);
   const auto values = encodeChunk<int64_t>(
       std::array<int64_t, 4>{10, 20, 30, 40}, EncodingType::Trivial);
-  const auto type = std::make_shared<const SlidingWindowMapType>(
+  const auto type = std::make_shared<const MapWithOffsetsType>(
       StreamDescriptor{0, ScalarKind::UInt32},
       StreamDescriptor{1, ScalarKind::UInt32},
       std::make_shared<const ScalarType>(

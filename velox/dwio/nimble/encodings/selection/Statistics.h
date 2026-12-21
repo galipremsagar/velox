@@ -29,6 +29,7 @@
 #include "velox/dwio/nimble/common/Types.h"
 
 #include "absl/container/flat_hash_map.h" // @manual=fbsource//third-party/abseil-cpp:container__flat_hash_map
+#include "folly/container/F14Set.h"
 
 namespace facebook::nimble {
 
@@ -367,6 +368,32 @@ class Statistics {
     return uniqueCounts_.value();
   }
 
+  /// Returns distinct values in first-occurrence order, matching the order of
+  /// the encoded dictionary alphabet. For floating-point input represented as
+  /// physical integers, distinctness is based on the original bit patterns.
+  /// The result is computed lazily and cached.
+  const std::vector<T>& uniqueValues() const {
+    if (uniqueValues_.has_value()) {
+      return uniqueValues_.value();
+    }
+    const auto& counts = uniqueCounts();
+    NIMBLE_CHECK(
+        counts.has_value(), "Unique values need the unique counts of the data");
+    const auto numUniqueValues = counts->size();
+    std::vector<T> values;
+    values.reserve(numUniqueValues);
+    folly::F14FastSet<T> seen;
+    seen.reserve(numUniqueValues);
+    for (size_t i = 0; i < data_.size() && values.size() < numUniqueValues;
+         ++i) {
+      const T value = data_[i];
+      if (seen.insert(value).second) {
+        values.push_back(value);
+      }
+    }
+    return uniqueValues_.emplace(std::move(values));
+  }
+
   /// Returns one value per consecutive run in input order. The sequence is
   /// computed lazily and cached independently from aggregate repeat metrics.
   const std::vector<T>& runValues() const {
@@ -466,6 +493,7 @@ class Statistics {
   mutable std::optional<std::optional<UniqueValueCounts<T, InputType>>>
       uniqueCounts_;
   mutable std::optional<std::vector<T>> runValues_;
+  mutable std::optional<std::vector<T>> uniqueValues_;
 };
 
 } // namespace facebook::nimble

@@ -118,7 +118,7 @@ class DictionaryEncoding
     //   indices: one dictionary index per row, estimated as FixedBitWidth.
     const uint64_t uniqueCount = statistics.uniqueCounts().value().size();
     return kOuterEncodingSize +
-        estimateAlphabetSize(statistics, options, alphabetEncodingReadFactors) +
+        estimateAlphabetSize(statistics, alphabetEncodingReadFactors, options) +
         estimateIndicesSize(rowCount, uniqueCount, options);
   }
 
@@ -176,9 +176,9 @@ class DictionaryEncoding
   // Uses unique-value statistics so repeated input values do not skew sampling.
   static uint64_t estimateAlphabetSize(
       const Statistics<physicalType>& statistics,
-      const Encoding::Options& options,
       std::span<const std::pair<EncodingType, float>>
-          alphabetEncodingReadFactors) {
+          alphabetEncodingReadFactors,
+      const Encoding::Options& options) {
     const auto& uniqueCounts = statistics.uniqueCounts().value();
     const uint64_t uniqueCount = uniqueCounts.size();
     if constexpr (isStringType<physicalType>()) {
@@ -208,14 +208,16 @@ class DictionaryEncoding
           }
           if (sampledValues.empty()) {
             NIMBLE_CHECK_LE(uniqueCount, std::numeric_limits<uint32_t>::max());
+            // Samples the alphabet in the order encode() stores it, so the
+            // estimate does not depend on hash table iteration order.
+            const auto& alphabet = statistics.uniqueValues();
             const auto sampleSize =
                 ALPEncoding<T>::estimateSampleSize(uniqueCount);
             sampledValues.reserve(sampleSize);
-            for (const auto& [value, count] : uniqueCounts) {
-              sampledValues.push_back(value);
-              if (sampledValues.size() == sampleSize) {
-                break;
-              }
+            for (uint32_t i = 0; i < sampleSize; ++i) {
+              sampledValues.push_back(
+                  alphabet[ALPEncoding<T>::sampledValueIndex(
+                      i, uniqueCount, sampleSize)]);
             }
           }
           const auto estimate = encodingType == EncodingType::ALP

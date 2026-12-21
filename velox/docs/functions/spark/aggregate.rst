@@ -283,6 +283,8 @@ General Aggregate Functions
 .. spark:function:: regr_replacement(x) -> double
 
     Returns the `m2` (the sum of the second central moment) of input values.
+    This matches Spark 4.3 and later; Spark 4.2 and earlier can return NaN for values with large
+    magnitude, such as 1.5E154, depending on how the input rows are split across partial aggregations.
 
 .. spark:function:: skewness(x) -> double
 

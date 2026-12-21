@@ -78,6 +78,12 @@ class PaimonSplitReader : public connector::FileSplitReader {
       const PaimonDataFile& dataFile);
 
  protected:
+  // Paimon TIMESTAMP values have no time zone, in partition values as in data
+  // files, so partition values are never shifted by the session time zone.
+  bool readTimestampPartitionValueAsLocalTime() const override {
+    return false;
+  }
+
   size_t currentDataFileIndex() const {
     return currentFileIndex_;
   }

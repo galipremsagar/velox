@@ -62,6 +62,8 @@ TabletWriter::TabletWriter(
                         .minAvgChunksPerStream =
                             options_.chunkStatsMinAvgChunks,
                         .maxStringStatSize = options_.maxChunkStringStatSize,
+                        .recordChunkBoundaryOrder =
+                            options_.recordChunkBoundaryOrder,
                     })
               : nullptr},
       stripeGroupFlushPolicy_{options_.metadataFlushThreshold} {

@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/PaimonConnector.h"
 
 #include "velox/common/Casts.h"
+#include "velox/connectors/paimon/PaimonBucketFunction.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonDataSource.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
@@ -69,6 +70,7 @@ std::unique_ptr<DataSink> PaimonConnector::createDataSink(
 void PaimonConnector::registerSerDe() {
   PaimonColumnHandle::registerSerDe();
   PaimonConnectorSplit::registerSerDe();
+  PaimonPartitionFunctionSpec::registerSerDe();
   PaimonTableHandle::registerSerDe();
 }
 

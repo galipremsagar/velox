@@ -48,6 +48,10 @@ DirectInputStream::DirectInputStream(
       groupId_(groupId),
       loadQuantum_(loadQuantum) {}
 
+DirectInputStream::~DirectInputStream() {
+  loadedData_.releaseOwnedIOBuf();
+}
+
 bool DirectInputStream::Next(const void** buffer, int32_t* size) {
   if (offsetInRegion_ >= region_.length) {
     *size = 0;
@@ -147,27 +151,53 @@ void DirectInputStream::LoadedData::set(
   // borrowed pointer live alongside the new representation, since
   // loadPosition() dispatches on the shared slice ahead of the owned ones.
   resetShared();
-  owned = std::move(loaded.ownedData);
-  tiny = std::move(loaded.tinyData);
-  if (loaded.sharedData != nullptr) {
-    sharedPtr = loaded.sharedData;
+  if (auto* slice = std::get_if<LoadedBuffer::SharedSlice>(&loaded.data)) {
+    sharedPtr = slice->data;
     sharedHolder = std::move(load);
+  } else if (auto* chain = std::get_if<folly::IOBuf>(&loaded.data)) {
+    loadIOBuf = std::move(*chain);
+    iobuf = &loadIOBuf;
+    sharedHolder = std::move(load);
+  } else if (auto* allocation = std::get_if<memory::Allocation>(&loaded.data)) {
+    owned = std::move(*allocation);
+  } else if (auto* tinyData = std::get_if<std::string>(&loaded.data)) {
+    tiny = std::move(*tinyData);
   }
   VELOX_CHECK(valid(), "Loaded data has multiple live representations");
 }
 
 bool DirectInputStream::LoadedData::valid() const {
   return (static_cast<int>(sharedPtr != nullptr) +
+          static_cast<int>(iobuf != nullptr) +
           static_cast<int>(owned.numPages() > 0) +
           static_cast<int>(!tiny.empty())) <= 1;
 }
 
+void DirectInputStream::LoadedData::releaseOwnedIOBuf() {
+  ownedIOBuf = folly::IOBuf();
+  if (ownedIOBufBytes > 0) {
+    iobufPool->reportExternalFree(ownedIOBufBytes);
+    ownedIOBufBytes = 0;
+  }
+}
+
 void DirectInputStream::LoadedData::resetShared() {
+  // Drop the IOBufs before the load that is charged for them.
+  iobuf = nullptr;
+  loadIOBuf = folly::IOBuf();
   sharedPtr = nullptr;
   sharedHolder.reset();
+  segment = nullptr;
+  segmentOffset = 0;
 }
 
 void DirectInputStream::loadSync() {
+  // Zero-copy reads keep the file's IOBufs and allocate nothing from the pool.
+  if (bufferedInput_->zeroCopyIOBufReads()) {
+    loadIOBufSync();
+    return;
+  }
+
   if (region_.length < DirectBufferedInput::kTinySize &&
       loadedData_.owned.numPages() == 0) {
     loadedData_.tiny.resize(region_.length);
@@ -192,6 +222,61 @@ void DirectInputStream::loadSync() {
   ioStats_->queryThreadIoLatencyUs().increment(usecs);
   ioStats_->storageReadLatencyUs().increment(usecs);
   ioStats_->incTotalScanTimeNs(usecs * 1'000);
+}
+
+void DirectInputStream::loadIOBufSync() {
+  // Free the previous IOBufs and charge the new ones before reading, as an
+  // allocation would be.
+  loadedData_.releaseOwnedIOBuf();
+  const auto length = static_cast<int64_t>(loadedRegion_.length);
+  loadedData_.iobufPool = bufferedInput_->pool();
+  loadedData_.iobufPool->reportExternalAllocation(length);
+  loadedData_.ownedIOBufBytes = length;
+
+  // vread() counts the raw bytes and the scan time itself.
+  uint64_t usecs = 0;
+  {
+    MicrosecondWallTimer timer(&usecs);
+    input_->vread(
+        folly::Range<const Region*>(&loadedRegion_, 1),
+        folly::Range<folly::IOBuf*>(&loadedData_.ownedIOBuf, 1),
+        LogType::FILE);
+  }
+  VELOX_CHECK_EQ(
+      loadedData_.ownedIOBuf.computeChainDataLength(),
+      loadedRegion_.length,
+      "IOBuf read returned a wrong number of bytes");
+  for (const auto segment : loadedData_.ownedIOBuf) {
+    if (!segment.empty()) {
+      ioStats_->zeroCopySegmentBytes().increment(segment.size());
+    }
+  }
+  loadedData_.iobuf = &loadedData_.ownedIOBuf;
+
+  ioStats_->read().increment(length);
+  ioStats_->queryThreadIoLatencyUs().increment(usecs);
+  ioStats_->storageReadLatencyUs().increment(usecs);
+}
+
+void DirectInputStream::positionInIOBuf(uint64_t offsetInData) {
+  // Restart from the head if the position is before the cached segment.
+  auto& data = loadedData_;
+  if (data.segment == nullptr || offsetInData < data.segmentOffset) {
+    data.segment = data.iobuf;
+    data.segmentOffset = 0;
+  }
+
+  // Walk forward to the segment holding the position. The chain holds exactly
+  // 'loadedRegion_.length' bytes, so this stops before wrapping around.
+  while (offsetInData >= data.segmentOffset + data.segment->length()) {
+    data.segmentOffset += data.segment->length();
+    data.segment = data.segment->next();
+  }
+
+  run_ = const_cast<uint8_t*>(data.segment->data());
+  runSize_ = static_cast<uint32_t>(data.segment->length());
+  offsetInRun_ = static_cast<int>(offsetInData - data.segmentOffset);
+  offsetOfRun_ = data.segmentOffset;
 }
 
 void DirectInputStream::loadPosition() {
@@ -225,7 +310,7 @@ void DirectInputStream::loadPosition() {
           waitFuture.wait();
         }
         loadedRegion_.offset = region_.offset;
-        auto loaded = load->getData(region_.offset);
+        auto loaded = load->getData(region_);
         loadedRegion_.length = loaded.requestBytes;
         loadedData_.set(std::move(loaded), load);
       }
@@ -263,7 +348,9 @@ void DirectInputStream::loadPosition() {
 
   const auto offsetInData =
       offsetInRegion_ - (loadedRegion_.offset - region_.offset);
-  if (loadedData_.hasShared()) {
+  if (loadedData_.iobuf != nullptr) {
+    positionInIOBuf(offsetInData);
+  } else if (loadedData_.hasShared()) {
     run_ = reinterpret_cast<uint8_t*>(const_cast<char*>(loadedData_.sharedPtr));
     runSize_ = static_cast<uint32_t>(loadedRegion_.length);
     offsetInRun_ = static_cast<int>(offsetInData);

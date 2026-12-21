@@ -145,11 +145,10 @@ makeIntegerColumnStatistics(
 
 // Adapts V2's typed bounds to the statistics objects used by Velox filters.
 std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
-    const index::StreamIndex& streamIndex,
-    uint32_t chunkIndex,
+    const std::optional<std::pair<ChunkStatValue, ChunkStatValue>>& bounds,
+    std::optional<uint32_t> nullCount,
     uint32_t numChunkRows,
     TypeKind typeKind) {
-  const auto nullCount = streamIndex.chunkNullCount(chunkIndex);
   if (nullCount.has_value()) {
     NIMBLE_CHECK_FILE_LE(
         *nullCount, numChunkRows, "Chunk null count exceeds its row count.");
@@ -159,7 +158,6 @@ std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
       : std::nullopt;
   const std::optional<bool> hasNull =
       nullCount.has_value() ? std::make_optional(*nullCount > 0) : std::nullopt;
-  const auto bounds = streamIndex.chunkBounds(chunkIndex);
 
   switch (typeKind) {
     case TypeKind::TINYINT:
@@ -278,8 +276,9 @@ std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
   NIMBLE_UNREACHABLE("Unhandled TypeKind in toColumnStatistics.");
 }
 
-// Collects ranges that a filter proves cannot contain matching rows.
-void filterStreamByChunkStats(
+// Collects ranges that a filter proves cannot contain matching rows. Returns
+// the number of chunks whose bounds were read.
+uint64_t filterStreamByChunkStats(
     const index::StreamIndex& streamIndex,
     const common::Filter* filter,
     const TypePtr& columnType,
@@ -289,7 +288,7 @@ void filterStreamByChunkStats(
   if (numStreamRows < numStripeRows) {
     // Top-level nulls may compact child streams. Their row coordinates cannot
     // be mapped to stripe rows without decoding the root null stream.
-    return;
+    return 0;
   }
   NIMBLE_CHECK_FILE_EQ(
       numStreamRows, numStripeRows, "Chunk rows exceed the stripe row count.");
@@ -304,7 +303,10 @@ void filterStreamByChunkStats(
     NIMBLE_CHECK_FILE_GT(
         endRow, startRow, "Chunk rows must be strictly increasing.");
     auto stats = toColumnStatistics(
-        streamIndex, chunkIndex, endRow - startRow, columnType->kind());
+        streamIndex.chunkBounds(chunkIndex),
+        streamIndex.chunkNullCount(chunkIndex),
+        endRow - startRow,
+        columnType->kind());
     if (stats != nullptr &&
         !common::testFilter(
             filter, stats.get(), endRow - startRow, columnType)) {
@@ -312,6 +314,7 @@ void filterStreamByChunkStats(
     }
     startRow = endRow;
   }
+  return endChunk - startChunk;
 }
 
 // Merges overlapping ranges from independently filtered columns.
