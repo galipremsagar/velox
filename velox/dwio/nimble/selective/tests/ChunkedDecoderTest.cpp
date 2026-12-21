@@ -16,17 +16,20 @@
 
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
+#include "velox/common/Casts.h"
 #include "velox/common/base/Nulls.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/DirectBufferedInput.h"
+#include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
+#include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
-#include "velox/dwio/nimble/encodings/legacy/EncodingUtils.h"
+#include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelection.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/EncodingLayoutTestHelper.h"
@@ -37,6 +40,7 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <numeric>
 
 namespace facebook::nimble {
 
@@ -131,7 +135,7 @@ TEST_F(ChunkedDecoderTest, bufferedInput) {
   }
 
   auto file = std::make_shared<InMemoryReadFile>(fileContent);
-  dwio::common::ReaderOptions readerOpts{&pool()};
+  dwio::common::ReaderOptions readerOpts{&pool(), nullptr};
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   readerOpts.setLoadQuantum(kLoadQuantum);
@@ -145,7 +149,8 @@ TEST_F(ChunkedDecoderTest, bufferedInput) {
       fileIoStats,
       nullptr,
       executor.get(),
-      readerOpts);
+      readerOpts,
+      FileIoContext{.pool = &readerOpts.memoryPool()});
 
   auto chunkedDecoder = std::make_unique<nimble::ChunkedDecoder>(
       input->read(0, kFileSize, velox::dwio::common::LogType::TEST),
@@ -385,7 +390,17 @@ class ChunkedDecoderDataTest : public index::test::ClusterIndexTestBase,
   std::string encodeSharedDictionaryChunkedStream(
       const std::vector<uint32_t>& indices) {
     Buffer buffer{*pool_};
-    const auto encodedChunk = test::encodeSharedDictionary(buffer, indices);
+    // Every row is in the dictionary, so the encoding stores none of the
+    // values.
+    const std::vector<int32_t> values(indices.size());
+    const ManualEncodingSelectionPolicyFactory factory{
+        {{EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+    const auto encodedChunk = SharedDictionaryEncoding<int32_t>::encode(
+        velox::checkedPointerCast<EncodingSelectionPolicy<int32_t>>(
+            factory.createPolicy(DataType::Int32)),
+        SharedDictionaryEncodingInput{.indices = indices},
+        values,
+        buffer);
     ChunkedStreamWriter writer{buffer, {.type = CompressionType::Uncompressed}};
     std::string streamData;
     for (const auto& segment : writer.encode(encodedChunk)) {
@@ -890,50 +905,72 @@ TEST_F(ChunkedDecoderDataTest, loadNextChunkReleasesPreviousChunk) {
   }
 }
 
-TEST_F(ChunkedDecoderDataTest, sharedDictionaryRequiresNonLegacyDispatch) {
+TEST_F(ChunkedDecoderDataTest, sharedDictionaryDecodesIndices) {
   const std::vector<int32_t> alphabet{10, 20, 30, 40};
   const std::vector<uint32_t> indices{2, 0, 3, 1, 2};
   const std::vector<int32_t> expected{30, 10, 40, 20, 30};
   const auto streamData = encodeSharedDictionaryChunkedStream(indices);
-  auto makeAlphabetLoader = [&] {
-    auto sharedDictionaryAlphabet =
-        test::createSharedDictionaryAlphabet<int32_t>(
-            alphabet, /*candidateEncodings=*/{}, pool_.get());
-    return [sharedDictionaryAlphabet] { return sharedDictionaryAlphabet; };
+  auto sharedDictionaryAlphabet = test::createSharedDictionaryAlphabet<int32_t>(
+      alphabet, /*candidateEncodings=*/{}, pool_.get());
+
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get(),
+      /*decodingStats=*/nullptr,
+      [sharedDictionaryAlphabet] { return sharedDictionaryAlphabet; });
+  std::vector<int32_t> result(indices.size());
+  decoder.nextIndices(
+      result.data(), static_cast<int64_t>(result.size()), nullptr);
+  EXPECT_EQ(result, expected);
+}
+
+TEST_F(ChunkedDecoderDataTest, nextIndicesWithIncomingNulls) {
+  // Every third row is null. The indices fill the other rows in order.
+  constexpr int64_t kNumRows{300};
+  std::vector<uint32_t> values(kNumRows);
+  std::iota(values.begin(), values.end(), 0);
+  const auto streamData = encodeChunkedStream<uint32_t>({values}).first;
+  std::vector<uint64_t> incomingNulls(velox::bits::nwords(kNumRows));
+  for (int64_t row = 0; row < kNumRows; ++row) {
+    velox::bits::setBit(incomingNulls.data(), row, row % 3 != 0);
+  }
+  const auto decoderPool = rootPool_->addLeafChild("decoder");
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      decoderPool.get());
+
+  // Reads 'numRows' rows and returns the indices of the non-null ones.
+  const auto readNonNullIndices = [&](int64_t numRows) {
+    std::vector<int32_t> indices(numRows);
+    decoder.nextIndices(indices.data(), numRows, incomingNulls.data());
+    std::vector<int32_t> nonNullIndices;
+    for (int64_t row = 0; row < numRows; ++row) {
+      if (velox::bits::isBitSet(incomingNulls.data(), row)) {
+        nonNullIndices.push_back(indices[row]);
+      }
+    }
+    return nonNullIndices;
   };
+  // The first 150 rows hold 100 non-null rows, which take values 0 to 99.
+  std::vector<int32_t> expected(100);
+  std::iota(expected.begin(), expected.end(), 0);
+  EXPECT_EQ(readNonNullIndices(/*numRows=*/150), expected);
 
-  {
-    ChunkedDecoder decoder(
-        std::make_unique<dwio::common::SeekableArrayInputStream>(
-            streamData.data(), streamData.size()),
-        /*streamIndex=*/nullptr,
-        /*decodeValuesWithNulls=*/false,
-        &encodingFactory(),
-        pool_.get(),
-        /*stringDecoderZeroCopy=*/false,
-        /*decodingStats=*/nullptr,
-        makeAlphabetLoader());
-    NIMBLE_ASSERT_THROW(
-        decoder.ensureLoaded(),
-        "Shared dictionary encoding requires non-legacy encoding dispatch");
-  }
-
-  {
-    ChunkedDecoder decoder(
-        std::make_unique<dwio::common::SeekableArrayInputStream>(
-            streamData.data(), streamData.size()),
-        /*streamIndex=*/nullptr,
-        /*decodeValuesWithNulls=*/false,
-        &encodingFactory(),
-        pool_.get(),
-        /*stringDecoderZeroCopy=*/true,
-        /*decodingStats=*/nullptr,
-        makeAlphabetLoader());
-    std::vector<int32_t> result(indices.size());
-    decoder.nextIndices(
-        result.data(), static_cast<int64_t>(result.size()), nullptr);
-    EXPECT_EQ(result, expected);
-  }
+  // A smaller read reuses the nulls buffer of the first read. Its 60 rows hold
+  // 40 non-null rows, which take the next values, 100 to 139.
+  const auto cumulativeBytes = decoderPool->stats().cumulativeBytes;
+  expected.resize(40);
+  std::iota(expected.begin(), expected.end(), 100);
+  EXPECT_EQ(readNonNullIndices(/*numRows=*/60), expected);
+  EXPECT_EQ(decoderPool->stats().cumulativeBytes, cumulativeBytes);
 }
 
 TEST_P(ChunkedDecoderDataTest, skipMultipleChunks) {
@@ -1149,6 +1186,121 @@ TEST_P(ChunkedDecoderDataTest, skipEntireStream) {
   NIMBLE_ASSERT_THROW(
       decoder.nextIndices(result.data(), 1, nullptr),
       "Failed to read chunk header");
+}
+
+// Rebinding to another stream drops the position, the chunk and the stream
+// index of the first stream, so the decoder reads and skips the new stream from
+// its start.
+TEST_P(ChunkedDecoderDataTest, rebindStream) {
+  const auto [firstStream, firstChunkInfos] =
+      encodeChunkedStream<uint32_t>({{0, 1, 2, 3, 4}, {5, 6, 7}});
+  const auto [secondStream, secondChunkInfos] =
+      encodeChunkedStream<uint32_t>({{100, 101, 102}, {103, 104, 105, 106}});
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          firstStream.data(), firstStream.size()),
+      createTestStreamIndex(firstChunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+  std::vector<int32_t> result(2);
+  decoder.nextIndices(result.data(), 2, nullptr);
+  EXPECT_EQ(result, (std::vector<int32_t>{0, 1}));
+  // Leaves the decoder in the second chunk of the first stream.
+  decoder.skip(4);
+
+  // The second stream has no stream index, so a skip that used the index of
+  // the first stream would land at the wrong offset.
+  decoder.rebindStream(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          secondStream.data(), secondStream.size()),
+      /*streamIndex=*/nullptr,
+      /*dictionaryAlphabetLoader=*/nullptr);
+  result.resize(1);
+  decoder.nextIndices(result.data(), 1, nullptr);
+  EXPECT_EQ(result, (std::vector<int32_t>{100}));
+  decoder.skip(3);
+  result.resize(3);
+  decoder.nextIndices(result.data(), 3, nullptr);
+  EXPECT_EQ(result, (std::vector<int32_t>{104, 105, 106}));
+}
+
+// A SeekableArrayInputStream that sets '*destroyed' when it is destroyed.
+class DestroyTrackingInputStream
+    : public dwio::common::SeekableArrayInputStream {
+ public:
+  DestroyTrackingInputStream(const std::string& data, bool* destroyed)
+      : SeekableArrayInputStream(data.data(), data.size()),
+        destroyed_{destroyed} {}
+
+  ~DestroyTrackingInputStream() override {
+    *destroyed_ = true;
+  }
+
+ private:
+  bool* const destroyed_;
+};
+
+// Unbinding destroys the input of the stream, so that a decoder kept for a
+// later stream keeps none of the stream's data alive. Rebinding then reads the
+// next stream from its start.
+TEST_P(ChunkedDecoderDataTest, unbindStream) {
+  const auto [firstStream, firstChunkInfos] =
+      encodeChunkedStream<uint32_t>({{0, 1, 2, 3, 4}, {5, 6, 7}});
+  const auto [secondStream, secondChunkInfos] =
+      encodeChunkedStream<uint32_t>({{100, 101, 102}, {103, 104, 105, 106}});
+  bool firstInputDestroyed{false};
+  ChunkedDecoder decoder(
+      std::make_unique<DestroyTrackingInputStream>(
+          firstStream, &firstInputDestroyed),
+      createTestStreamIndex(firstChunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+  std::vector<int32_t> result(2);
+  decoder.nextIndices(result.data(), 2, nullptr);
+  EXPECT_EQ(result, (std::vector<int32_t>{0, 1}));
+  // Leaves the decoder in the second chunk of the first stream.
+  decoder.skip(4);
+  EXPECT_FALSE(firstInputDestroyed);
+
+  decoder.unbindStream();
+  EXPECT_TRUE(firstInputDestroyed);
+
+  decoder.rebindStream(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          secondStream.data(), secondStream.size()),
+      createTestStreamIndex(secondChunkInfos),
+      /*dictionaryAlphabetLoader=*/nullptr);
+  result.resize(1);
+  decoder.nextIndices(result.data(), 1, nullptr);
+  EXPECT_EQ(result, (std::vector<int32_t>{100}));
+  decoder.skip(3);
+  result.resize(3);
+  decoder.nextIndices(result.data(), 3, nullptr);
+  EXPECT_EQ(result, (std::vector<int32_t>{104, 105, 106}));
+}
+
+// The row-size estimates peek at a chunk header only before anything is read
+// or skipped. A skip with the index to exactly the end of the stream leaves no
+// header to peek at, so they keep their last values.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexToStreamEndKeepsEstimates) {
+  auto [streamData, chunkInfos] =
+      encodeChunkedStream<uint32_t>({{1, 2, 3}, {4, 5}, {6, 7, 8, 9}});
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      createTestStreamIndexInternal(chunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+  EXPECT_EQ(decoder.estimateRowCount(), 3);
+
+  // Into the second chunk, then across the third to the end of the stream.
+  decoder.skip(4);
+  decoder.skip(5);
+  EXPECT_EQ(decoder.estimateRowCount(), 3);
+  EXPECT_EQ(decoder.estimateStringDataSize(), std::nullopt);
 }
 
 TEST_P(ChunkedDecoderDataTest, skipAndReadMixed) {
@@ -1528,7 +1680,6 @@ TEST_P(ChunkedDecoderDataTest, scanFastPathPropagation) {
       /*decodeValuesWithNulls=*/false,
       &encodingFactory(),
       pool_.get(),
-      /*stringDecoderZeroCopy=*/false,
       /*decodingStats=*/nullptr,
       /*dictionaryAlphabetLoader=*/nullptr,
       /*dictionaryAwareReads=*/false,
@@ -1552,7 +1703,6 @@ TEST_P(ChunkedDecoderDataTest, scanFastPathWithNullable) {
       /*decodeValuesWithNulls=*/false,
       &encodingFactory(),
       pool_.get(),
-      /*stringDecoderZeroCopy=*/false,
       /*decodingStats=*/nullptr,
       /*dictionaryAlphabetLoader=*/nullptr,
       /*dictionaryAwareReads=*/false,
@@ -1572,6 +1722,236 @@ TEST_P(ChunkedDecoderDataTest, scanFastPathWithNullable) {
   EXPECT_EQ(result[4], 5);
 }
 
+// With a stream index, a skip into another chunk opens that chunk only when a
+// value is read, so a chunk that a later skip steps past is never
+// decompressed. Without the index, a skip loads every chunk it passes.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexOpensChunkOnRead) {
+  constexpr uint32_t kNumChunks{5};
+  constexpr uint32_t kRowsPerChunk{1'000};
+  std::vector<std::vector<uint32_t>> chunks(kNumChunks);
+  for (uint32_t chunk = 0; chunk < kNumChunks; ++chunk) {
+    chunks[chunk].resize(kRowsPerChunk);
+    std::iota(
+        chunks[chunk].begin(), chunks[chunk].end(), chunk * kRowsPerChunk);
+  }
+  auto [streamData, chunkInfos] = encodeChunkedStream<uint32_t>(
+      chunks,
+      /*compressionType=*/CompressionType::Uncompressed,
+      /*valuesCompressionType=*/CompressionType::Zstd);
+  const auto streamIndex = createTestStreamIndexInternal(chunkInfos);
+
+  // Skips or reads 'numRows' rows.
+  struct Step {
+    bool read;
+    uint32_t numRows;
+  };
+  struct TestCase {
+    std::string name;
+    std::vector<Step> steps;
+    uint64_t decompressionsWithoutIndex;
+    uint64_t decompressionsWithIndex;
+  };
+  const std::vector<TestCase> testCases{
+      {"readAll", {{true, kNumChunks * kRowsPerChunk}}, 5, 5},
+      {"skipIntoChunkThenRead", {{false, 2'500}, {true, 10}}, 3, 1},
+      {"skipPastChunkSkippedInto",
+       {{false, 2'500}, {false, 1'000}, {true, 10}},
+       4,
+       1},
+      {"skipTwiceIntoSameChunk",
+       {{false, 2'500}, {false, 100}, {true, 10}},
+       3,
+       1},
+      {"skipWithinLoadedChunk", {{true, 10}, {false, 100}, {true, 10}}, 1, 1},
+      {"readAcrossChunksAfterSkip", {{false, 2'990}, {true, 20}}, 4, 2},
+      {"skipToEnd", {{false, 2'500}, {false, 2'500}}, 5, 0},
+  };
+  for (const auto& testCase : testCases) {
+    for (const bool withIndex : {false, true}) {
+      SCOPED_TRACE(fmt::format("{} withIndex={}", testCase.name, withIndex));
+      dwio::common::DecodingStats stats;
+      ChunkedDecoder decoder(
+          std::make_unique<dwio::common::SeekableArrayInputStream>(
+              streamData.data(), streamData.size()),
+          withIndex ? streamIndex : nullptr,
+          /*decodeValuesWithNulls=*/false,
+          &encodingFactory(),
+          pool_.get(),
+          &stats);
+      uint32_t row{0};
+      for (const auto& step : testCase.steps) {
+        if (step.read) {
+          std::vector<int32_t> values(step.numRows);
+          decoder.nextIndices(values.data(), step.numRows, nullptr);
+          std::vector<int32_t> expected(step.numRows);
+          std::iota(expected.begin(), expected.end(), row);
+          EXPECT_EQ(values, expected);
+        } else {
+          decoder.skip(step.numRows);
+        }
+        row += step.numRows;
+      }
+      EXPECT_EQ(
+          stats.decompressCPUTimeNanos.count(),
+          withIndex ? testCase.decompressionsWithIndex
+                    : testCase.decompressionsWithoutIndex);
+    }
+  }
+}
+
+// A skip into another chunk fires the chunk-boundary callback once, and
+// ensureLoaded then opens the chunk at the row skipped to, so a caller that
+// inspects the current encoding after a skip sees the chunk it will read.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexThenEnsureLoaded) {
+  auto [streamData, chunkInfos] =
+      encodeChunkedStream<uint32_t>({{1, 2, 3}, {4, 5}, {6, 7, 8}});
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      createTestStreamIndexInternal(chunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+  decoder.ensureLoaded();
+
+  int numCallbacks{0};
+  decoder.skip(4, [&] {
+    ++numCallbacks;
+    return true;
+  });
+  EXPECT_EQ(numCallbacks, 1);
+
+  decoder.ensureLoaded();
+  ASSERT_NE(decoder.currentEncoding(), nullptr);
+  EXPECT_EQ(decoder.remainingValues(), 1);
+  std::vector<int32_t> values(4);
+  decoder.nextIndices(values.data(), 4, nullptr);
+  EXPECT_THAT(values, testing::ElementsAre(5, 6, 7, 8));
+}
+
+// A skip to the end of the stream drops the chunk an earlier skip left to open,
+// so ensureLoaded has nothing to load.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexToStreamEndDropsLazyChunkSeek) {
+  auto [streamData, chunkInfos] =
+      encodeChunkedStream<uint32_t>({{1, 2, 3}, {4, 5}, {6, 7, 8}});
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      createTestStreamIndexInternal(chunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+
+  // Into the second chunk, then to the end of the stream.
+  decoder.skip(4);
+  decoder.skip(4);
+
+  decoder.ensureLoaded();
+  EXPECT_EQ(decoder.currentEncoding(), nullptr);
+  EXPECT_EQ(decoder.remainingValues(), 0);
+}
+
+// A skip to the end of the stream frees the open chunk with its buffers, as a
+// skip into a later chunk does.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexToStreamEndReleasesChunk) {
+  constexpr uint32_t kRowsPerChunk = 128 << 10;
+  constexpr uint64_t kChunkBytes = kRowsPerChunk * sizeof(uint32_t);
+  const auto [streamData, chunkInfos] = encodeChunkedStream<uint32_t>(
+      {std::vector<uint32_t>(kRowsPerChunk, 42),
+       std::vector<uint32_t>(kRowsPerChunk, 7)},
+      CompressionType::Zstd);
+  // The chunks must be compressed, so that an open chunk holds a decompressed
+  // buffer.
+  ASSERT_LT(streamData.size(), kChunkBytes);
+
+  auto decoderPool = rootPool_->addLeafChild("decoder");
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      createTestStreamIndexInternal(chunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      decoderPool.get());
+  decoder.ensureLoaded();
+  ASSERT_GE(decoderPool->usedBytes(), kChunkBytes);
+
+  decoder.skip(2 * kRowsPerChunk);
+  EXPECT_EQ(decoder.currentEncoding(), nullptr);
+  EXPECT_LT(decoderPool->usedBytes(), kChunkBytes);
+}
+
+// A read whose rows are all null in 'incomingNulls' reads no values, so the
+// chunk a skip landed in stays unopened and the next read starts at the row
+// skipped to.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexThenAllNullRead) {
+  auto [streamData, chunkInfos] =
+      encodeChunkedStream<uint32_t>({{1, 2, 3}, {4, 5}, {6, 7, 8}});
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      createTestStreamIndexInternal(chunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+  decoder.skip(4);
+
+  const std::vector<uint64_t> allNulls(1, velox::bits::kNull64);
+  std::vector<int32_t> values(4);
+  decoder.nextIndices(values.data(), 4, allNulls.data());
+  EXPECT_EQ(decoder.currentEncoding(), nullptr);
+
+  decoder.nextIndices(values.data(), 4, nullptr);
+  EXPECT_THAT(values, testing::ElementsAre(5, 6, 7, 8));
+}
+
+// nextNulls opens the chunk a skip landed in, at the row skipped to.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexThenNextNulls) {
+  auto [streamData, chunkInfos] = encodeNullableChunkedStream<uint32_t>(
+      {{1, std::nullopt, 3}, {std::nullopt, 5, 6, std::nullopt}});
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      createTestStreamIndexInternal(chunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+  decoder.skip(4);
+
+  std::vector<uint64_t> nulls(1);
+  decoder.nextNulls(nulls.data(), 3, nullptr);
+  std::vector<bool> notNull(3);
+  for (int i = 0; i < 3; ++i) {
+    notNull[i] = velox::bits::isBitSet(nulls.data(), i);
+  }
+  EXPECT_THAT(notNull, testing::ElementsAre(true, true, false));
+}
+
+// The row count estimate peeks at the first chunk's header only before anything
+// is read or skipped. After a skip that leaves a chunk to open, or that reaches
+// the end of the stream, it keeps the last estimate.
+TEST_F(ChunkedDecoderDataTest, skipWithIndexKeepsRowCountEstimate) {
+  auto [streamData, chunkInfos] =
+      encodeChunkedStream<uint32_t>({{1, 2, 3}, {4, 5}, {6, 7, 8, 9}});
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          streamData.data(), streamData.size()),
+      createTestStreamIndexInternal(chunkInfos),
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      pool_.get());
+  EXPECT_EQ(decoder.estimateRowCount(), 3);
+  std::vector<int32_t> values(3);
+  decoder.nextIndices(values.data(), 3, nullptr);
+
+  // Rows 3 to 5 lead into the third chunk, which stays unopened.
+  decoder.skip(3);
+  EXPECT_EQ(decoder.estimateRowCount(), 3);
+
+  // Rows 6 to 8 end the stream.
+  decoder.skip(3);
+  EXPECT_EQ(decoder.estimateRowCount(), 3);
+}
+
 TEST_P(ChunkedDecoderDataTest, ensureLoadedAndAccessors) {
   auto [streamData, chunkInfos] =
       encodeChunkedStream<uint32_t>({{1, 2, 3, 4, 5}});
@@ -1579,12 +1959,7 @@ TEST_P(ChunkedDecoderDataTest, ensureLoadedAndAccessors) {
   auto input = std::make_unique<velox::dwio::common::SeekableArrayInputStream>(
       streamData.data(), streamData.size());
   ChunkedDecoder decoder(
-      std::move(input),
-      streamIndex,
-      false,
-      &encodingFactory(),
-      pool_.get(),
-      true);
+      std::move(input), streamIndex, false, &encodingFactory(), pool_.get());
 
   EXPECT_EQ(decoder.currentEncoding(), nullptr);
   EXPECT_EQ(decoder.remainingValues(), 0);
@@ -1798,8 +2173,7 @@ class ChunkedDecoderDictTest : public ChunkedDecoderTest {
         /*streamIndex=*/nullptr,
         /*decodeValuesWithNulls=*/false,
         &encodingFactory(),
-        &pool(),
-        /*stringDecoderZeroCopy=*/true);
+        &pool());
   }
 };
 

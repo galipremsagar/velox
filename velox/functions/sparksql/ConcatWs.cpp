@@ -269,7 +269,11 @@ class ConcatWs : public exec::VectorFunction {
           continue;
         }
 
-        if (j >= constantStrings.size()) {
+        // Arguments merged into the preceding constant entry have no entry of
+        // their own.
+        if (j >= constantStrings.size() ||
+            static_cast<column_index_t>(itArgs - args.begin()) !=
+                argMapping[j]) {
           continue;
         }
 
@@ -382,9 +386,22 @@ exec::ExprPtr ConcatWsCallToSpecialForm::constructSpecialForm(
       type,
       std::move(args),
       std::move(concatWsFunction),
-      exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build(),
+      metadata(),
       kConcatWs,
       trackCpuUsage);
+}
+
+exec::SpecialFormSignatures ConcatWsCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              exec::FunctionSignatureBuilder()
+                  .argumentType("varchar")
+                  .variableArity("varchar")
+                  .returnType("varchar")
+                  .build(),
+          },
+  };
 }
 
 } // namespace facebook::velox::functions::sparksql

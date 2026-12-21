@@ -16,7 +16,9 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/expression/AstExpression.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
+#include "velox/experimental/cudf/expression/JitExpression.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/expression/SparkFunctions.h"
 #include "velox/experimental/cudf/tests/utils/ExpressionTestUtil.h"
@@ -99,6 +101,114 @@ TEST_F(
       expr, rowType_, pool_.get(), queryCtx_->queryConfig());
   auto* functionExpr = dynamic_cast<FunctionExpression*>(cudfExpr.get());
   ASSERT_NE(functionExpr, nullptr);
+}
+
+TEST_F(CudfSparkExpressionSelectionTest, isNull) {
+  auto& config = CudfConfig::getInstance();
+  const auto originalPrefix = config.functionNamePrefix;
+  SCOPE_EXIT {
+    config.functionNamePrefix = originalPrefix;
+  };
+  for (const std::string prefix : {"", "test_"}) {
+    SCOPED_TRACE(prefix);
+    config.functionNamePrefix = prefix;
+    registerBuiltinFunctions(prefix);
+    registerSparkFunctions(prefix);
+    for (const auto& type : std::vector<TypePtr>{INTEGER(), DECIMAL(18, 2)}) {
+      SCOPED_TRACE(type->toString());
+      auto inputType = ROW({{"value", type}});
+      auto expression = std::make_shared<core::CallTypedExpr>(
+          BOOLEAN(),
+          std::vector<core::TypedExprPtr>{
+              std::make_shared<core::FieldAccessTypedExpr>(type, "value")},
+          prefix + "isnull");
+
+      ASSERT_TRUE(
+          FunctionExpression::canEvaluate(
+              expression, queryCtx_->queryConfig()));
+      ASSERT_EQ(ASTExpression::canEvaluate(expression), !type->isDecimal());
+      ASSERT_TRUE(canExprRunOnGpu(expression, nullptr, nullptr));
+      auto evaluator = createCudfExpression(
+          expression, inputType, pool_.get(), queryCtx_->queryConfig());
+      if (type->isDecimal()) {
+        ASSERT_NE(dynamic_cast<FunctionExpression*>(evaluator.get()), nullptr);
+      } else {
+        ASSERT_NE(dynamic_cast<JitExpression*>(evaluator.get()), nullptr);
+      }
+    }
+  }
+}
+
+TEST_F(CudfSparkExpressionSelectionTest, isNullDialectRegistration) {
+  for (const std::string prefix : {"", "test_"}) {
+    SCOPED_TRACE(prefix);
+    auto check = [&](const std::string& name, bool expected) {
+      SCOPED_TRACE(name);
+      auto expression = std::make_shared<core::CallTypedExpr>(
+          BOOLEAN(),
+          std::vector<core::TypedExprPtr>{
+              std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "value")},
+          name);
+      EXPECT_EQ(
+          FunctionExpression::canEvaluate(expression, queryCtx_->queryConfig()),
+          expected);
+      EXPECT_EQ(
+          createCudfFunction(
+              name, expression, pool_.get(), queryCtx_->queryConfig()) !=
+              nullptr,
+          expected);
+    };
+
+    unregisterFunctions();
+    registerBuiltinFunctions(prefix);
+    check(prefix + "isnull", false);
+    check("is_null", false);
+
+    unregisterFunctions();
+    registerSparkFunctions(prefix);
+    check(prefix + "isnull", true);
+    check("is_null", false);
+
+    unregisterFunctions();
+    registerPrestoFunctions(prefix);
+    check(prefix + "isnull", false);
+    check("is_null", true);
+    if (!prefix.empty()) {
+      check(prefix + "is_null", false);
+    }
+  }
+}
+
+// Spark trims spaces only, and its split takes a regular expression, so the
+// builtin and Spark registrations must not include the cuDF Presto versions.
+TEST_F(CudfSparkExpressionSelectionTest, sparkTrimAndSplitStayOnCpu) {
+  auto canRunOnGpu = [&](const char* sql) {
+    auto expr = parseAndInferTypedExpr(
+        sql,
+        rowType_,
+        execCtx_.get(),
+        {.parseIntegerAsBigint = false, .functionPrefix = ""});
+    return canExprRunOnGpu(expr, queryCtx_.get(), pool_.get());
+  };
+  // SetUp() registers the Presto functions, which run these on the GPU.
+  EXPECT_TRUE(canRunOnGpu("trim(name)"));
+  EXPECT_TRUE(canRunOnGpu("split(name, ',')"));
+
+  unregisterFunctions();
+  registerBuiltinFunctions("");
+  registerSparkFunctions("");
+  for (const auto* sql :
+       {"trim(name)",
+        "ltrim(name)",
+        "rtrim(name)",
+        "split(name, ',')",
+        "split(name, ',', 2)",
+        "split(name, ',+', 2)",
+        "split(name, ',+', -1)",
+        "split(name, ',+', 0)"}) {
+    SCOPED_TRACE(sql);
+    EXPECT_FALSE(canRunOnGpu(sql));
+  }
 }
 
 TEST_F(CudfSparkExpressionSelectionTest, signatureAllowsColumnArgsStartswith) {
@@ -231,28 +341,60 @@ TEST_F(CudfSparkExpressionSelectionTest, signatureGetSmallIntegralIndices) {
 }
 
 TEST_F(CudfSparkExpressionSelectionTest, signatureVarargsHashWithSeed) {
-  // canExprRunOnGpu reads this setting directly; no driver re-registration is
+  // canExprRunOnGpu reads these settings directly; no driver re-registration is
   // needed.
-  CudfConfig::getInstance().allowCpuFallback = true;
+  auto& config = CudfConfig::getInstance();
+  const auto originalUnit = config.timestampUnit;
+  config.allowCpuFallback = true;
   SCOPE_EXIT {
-    CudfConfig::getInstance().allowCpuFallback = false;
+    config.allowCpuFallback = false;
+    config.timestampUnit = originalUnit;
   };
 
-  // TODO: Assert TRUE after https://github.com/rapidsai/cudf/issues/21720.
-  // Multi-column hash_with_seed cannot be evaluated by cudf because cudf's
-  // murmurhash3_x86_32 combines columns via hash_combine(h(col0, seed),
-  // h(col1, seed)), while Spark hashes iteratively: h(col1, h(col0, seed)).
-  // The cudf API only accepts a scalar seed, so per-row seeding is not
-  // possible without a custom CUDA kernel.
   auto multiCol = optimizeTypedExpr(
       "hash_with_seed(42, a, b)",
       rowType_,
       queryCtx_.get(),
       execCtx_.get(),
       {.parseIntegerAsBigint = false, .functionPrefix = ""});
-  ASSERT_FALSE(canExprRunOnGpu(multiCol, queryCtx_.get(), pool_.get()));
+  ASSERT_TRUE(canExprRunOnGpu(multiCol, queryCtx_.get(), pool_.get()));
 
-  // Single-column hash_with_seed is supported (no column combining needed).
+  // cuDF's Spark hash rejects non-microsecond timestamps at any nesting depth
+  // and arrays of rows. The GPU evaluator receives no column for a constant
+  // data argument.
+  config.timestampUnit = cudf::type_id::TIMESTAMP_NANOSECONDS;
+  auto inputType = ROW({
+      {"a", BIGINT()},
+      {"ts", TIMESTAMP()},
+      {"row_ts", ROW({{"ts", TIMESTAMP()}})},
+      {"arr_row", ARRAY(ROW({{"x", INTEGER()}}))},
+  });
+  for (const auto* sql : {
+           "hash_with_seed(42, ts)",
+           "hash_with_seed(42, row_ts)",
+           "hash_with_seed(42, arr_row)",
+           "hash_with_seed(42, a, 7)",
+       }) {
+    SCOPED_TRACE(sql);
+    auto expr = optimizeTypedExpr(
+        sql,
+        inputType,
+        queryCtx_.get(),
+        execCtx_.get(),
+        {.parseIntegerAsBigint = false, .functionPrefix = ""});
+    ASSERT_FALSE(canExprRunOnGpu(expr, queryCtx_.get(), pool_.get()));
+  }
+
+  config.timestampUnit = cudf::type_id::TIMESTAMP_MICROSECONDS;
+  auto microsTs = optimizeTypedExpr(
+      "hash_with_seed(42, ts)",
+      inputType,
+      queryCtx_.get(),
+      execCtx_.get(),
+      {.parseIntegerAsBigint = false, .functionPrefix = ""});
+  ASSERT_TRUE(canExprRunOnGpu(microsTs, queryCtx_.get(), pool_.get()));
+
+  // Single-column hash_with_seed is supported.
   auto singleCol = optimizeTypedExpr(
       "hash_with_seed(42, a)",
       rowType_,

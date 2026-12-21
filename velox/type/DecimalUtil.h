@@ -398,7 +398,7 @@ class DecimalUtil : public DecimalArithmetic {
   /// bits in the result indicates overflow. Adjust the signs of sum and
   /// overflow based on the signs of the inputs. The caller must sum up overflow
   /// values and call adjustSumForOverflow after processing all inputs.
-  inline static int64_t
+  FOLLY_ALWAYS_INLINE static int64_t
   addWithOverflow(int128_t& result, int128_t lhs, int128_t rhs) {
     bool isLhsNegative = lhs < 0;
     bool isRhsNegative = rhs < 0;
@@ -512,9 +512,7 @@ class DecimalUtil : public DecimalArithmetic {
 
     const auto status = rescaleWithRoundUp<int128_t, T>(
         out,
-        std::min(
-            static_cast<uint8_t>(parsedPrecision),
-            LongDecimalType::kMaxPrecision),
+        std::min<int32_t>(parsedPrecision, LongDecimalType::kMaxPrecision),
         parsedScale,
         toPrecision,
         toScale,
@@ -526,18 +524,6 @@ class DecimalUtil : public DecimalArithmetic {
   }
 
   static constexpr __uint128_t kOverflowMultiplier = ((__uint128_t)1 << 127);
-
-  // Returns the abs value of input value.
-  template <class T, typename = std::enable_if_t<std::is_same_v<T, int64_t>>>
-  FOLLY_ALWAYS_INLINE static uint64_t absValue(int64_t a) {
-    return a < 0 ? static_cast<uint64_t>(-a) : static_cast<uint64_t>(a);
-  }
-
-  // Returns the abs value of input value.
-  template <class T, typename = std::enable_if_t<std::is_same_v<T, int128_t>>>
-  FOLLY_ALWAYS_INLINE static uint128_t absValue(int128_t a) {
-    return a < 0 ? static_cast<uint128_t>(-a) : static_cast<uint128_t>(a);
-  }
 
  private:
   // Parses the string view to decimal components, which contains the

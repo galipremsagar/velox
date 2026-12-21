@@ -74,10 +74,10 @@ class UcxTransportRegistrationTest : public OperatorTestBase {
   // Returns the plan fragment for an Exchange node reading over 'transport'.
   core::PlanFragment makeExchangePlan(std::string_view transport) {
     return PlanBuilder()
-        .exchange(
-            rowType_,
-            VectorSerde::kindName(VectorSerde::Kind::kPresto),
-            std::string{transport})
+        .setShuffleOptions(
+            {.transportKind = std::string{transport},
+             .serdeKind = VectorSerde::kindName(VectorSerde::Kind::kPresto)})
+        .exchange(rowType_)
         .planFragment();
   }
 
@@ -86,13 +86,13 @@ class UcxTransportRegistrationTest : public OperatorTestBase {
   core::PlanFragment makePartitionedOutputPlan(std::string_view transport) {
     auto vectors = makeRowVector(rowType_, 1);
     return PlanBuilder()
+        .setShuffleOptions(
+            {.transportKind = std::string{transport},
+             .serdeKind = VectorSerde::kindName(VectorSerde::Kind::kPresto)})
         .values({vectors})
         .partitionedOutput(
             {"c0"},
-            /*numPartitions=*/4,
-            /*outputLayout=*/{},
-            VectorSerde::kindName(VectorSerde::Kind::kPresto),
-            std::string{transport})
+            /*numPartitions=*/4)
         .planFragment();
   }
 
@@ -154,7 +154,8 @@ TEST_F(UcxTransportRegistrationTest, exchangeEnabledRegistersUcxTransport) {
   ASSERT_NE(exchangeEntry, nullptr);
   EXPECT_TRUE(static_cast<bool>(exchangeEntry->makeClient));
   EXPECT_TRUE(static_cast<bool>(exchangeEntry->makeExchangeOperator));
-  // UCX supports merge exchange by receiving and then sorting on the GPU.
+  // UCX supports merge exchange: a CudfOrderBy behind the exchange orders the
+  // received pages on the GPU.
   EXPECT_TRUE(static_cast<bool>(exchangeEntry->makeMergeExchangeOperator));
 
   auto outputEntry = OutputTransportRegistry::tryGet(ucx);

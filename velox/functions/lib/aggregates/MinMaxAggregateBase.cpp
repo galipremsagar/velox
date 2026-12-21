@@ -60,6 +60,15 @@ class SimpleNumericMinMaxAggregate : public SimpleNumericAggregate<T, T, T> {
     return true;
   }
 
+  bool supportsFillEmptyIntermediate() const override {
+    return true;
+  }
+
+  void fillEmptyIntermediate(const SelectivityVector& rows, VectorPtr& result)
+      const override {
+    result->addNulls(rows);
+  }
+
   void toIntermediate(
       const SelectivityVector& rows,
       std::vector<VectorPtr>& args,
@@ -308,12 +317,27 @@ class MinMaxAggregateBase : public exec::Aggregate {
       bool throwOnNestedNulls)
       : exec::Aggregate(resultType), throwOnNestedNulls_(throwOnNestedNulls) {}
 
+  bool isFixedSize() const override {
+    // This path always stores the value in a SingleValueAccumulator, including
+    // fixed-width types that provide custom comparison.
+    return false;
+  }
+
   int32_t accumulatorFixedWidthSize() const override {
     return sizeof(SingleValueAccumulator);
   }
 
   bool supportsToIntermediate() const override {
     return true;
+  }
+
+  bool supportsFillEmptyIntermediate() const override {
+    return true;
+  }
+
+  void fillEmptyIntermediate(const SelectivityVector& rows, VectorPtr& result)
+      const override {
+    result->addNulls(rows);
   }
 
   void toIntermediate(
@@ -410,10 +434,11 @@ class MinMaxAggregateBase : public exec::Aggregate {
         return;
       }
 
-      auto accumulator = value<SingleValueAccumulator>(groups[i]);
+      auto* group = groups[i];
+      auto accumulator = value<SingleValueAccumulator>(group);
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, i, compareFlags))) {
-        accumulator->write(baseVector, indices[i], allocator_);
+        writeValue(group, baseVector, indices[i]);
       }
     });
   }
@@ -444,7 +469,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       auto accumulator = value<SingleValueAccumulator>(group);
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, 0, compareFlags))) {
-        accumulator->write(baseVector, baseIndex, allocator_);
+        writeValue(group, baseVector, baseIndex);
       }
       return;
     }
@@ -458,7 +483,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
         }
         if (!accumulator->hasValue() ||
             compareTest(compare(accumulator, decoded, i, compareFlags))) {
-          accumulator->write(baseVector, i, allocator_);
+          writeValue(group, baseVector, i);
         }
       });
       return;
@@ -472,7 +497,7 @@ class MinMaxAggregateBase : public exec::Aggregate {
       }
       if (!accumulator->hasValue() ||
           compareTest(compare(accumulator, decoded, i, compareFlags))) {
-        accumulator->write(baseVector, indices[i], allocator_);
+        writeValue(group, baseVector, indices[i]);
       }
     });
   }
@@ -495,6 +520,11 @@ class MinMaxAggregateBase : public exec::Aggregate {
   }
 
  private:
+  void writeValue(char* group, const BaseVector* vector, vector_size_t index) {
+    auto tracker = trackRowSize(group);
+    value<SingleValueAccumulator>(group)->write(vector, index, allocator_);
+  }
+
   const bool throwOnNestedNulls_;
 };
 

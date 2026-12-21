@@ -100,7 +100,7 @@ class DirectBufferedInputTest : public testing::Test {
     ioStats_ = std::make_shared<facebook::velox::IoStats>();
     tracker_ = std::make_shared<cache::ScanTracker>("", nullptr, kLoadQuantum);
     file_ = std::make_shared<TestReadFile>(11, 100 << 20, ioStats_);
-    opts_ = std::make_unique<dwio::common::ReaderOptions>(pool_.get());
+    opts_ = std::make_unique<dwio::common::ReaderOptions>(pool_.get(), nullptr);
     opts_->setDataIoStats(ioStatistics_);
     opts_->setMetadataIoStats(metadataIoStats_);
     opts_->setLoadQuantum(kLoadQuantum);
@@ -121,7 +121,8 @@ class DirectBufferedInputTest : public testing::Test {
         ioStatistics_,
         ioStats,
         executor_.get(),
-        *opts_);
+        *opts_,
+        FileIoContext{.pool = &opts_->memoryPool()});
   }
 
   // Reads and checks the result of reading ''regions' and checks that this
@@ -289,7 +290,8 @@ TEST_F(DirectBufferedInputTest, cancelledLocalLoadFallsBackToSyncRead) {
       ioStatistics_,
       ioStats_,
       &executor,
-      *opts_);
+      *opts_,
+      FileIoContext{.pool = &opts_->memoryPool()});
 
   auto first = input->enqueue({0, kRegionSize}, nullptr);
   auto second = input->enqueue({kRegionSize, kRegionSize}, nullptr);

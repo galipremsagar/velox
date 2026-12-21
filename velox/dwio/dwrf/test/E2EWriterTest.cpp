@@ -35,6 +35,7 @@
 #include "velox/type/fbhive/HiveTypeParser.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
+#include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace ::testing;
 using namespace facebook::velox::common::testutil;
@@ -75,7 +76,8 @@ class E2EWriterTest : public testing::Test {
     return std::make_unique<dwrf::DwrfReader>(
         opts,
         std::make_unique<BufferedInput>(
-            std::make_shared<InMemoryReadFile>(data), opts.memoryPool()));
+            std::make_shared<InMemoryReadFile>(data),
+            FileIoContext{.pool = &opts.memoryPool()}));
   }
 
   void testFlatMapConfig(
@@ -111,7 +113,7 @@ class E2EWriterTest : public testing::Test {
 
     writer.close();
 
-    dwio::common::ReaderOptions readerOpts(leafPool_.get());
+    dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     RowReaderOptions rowReaderOpts;
@@ -176,7 +178,7 @@ class E2EWriterTest : public testing::Test {
 
     writer.close();
 
-    dwio::common::ReaderOptions readerOpts(leafPool_.get());
+    dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     RowReaderOptions rowReaderOpts;
@@ -283,9 +285,10 @@ class E2EWriterTest : public testing::Test {
   std::shared_ptr<MemoryPool> leafPool_;
 };
 
-// Writes a DWRF file with 'fileSchema' and per-node iceberg.id attributes, then
+// Writes a DWRF file with 'fileSchema' and per-node field id attributes, then
 // opens it with ColumnMappingMode::kFieldId against 'tableSchema'/'fieldIds'
-// and returns the reader's (field-id-renamed) row type.
+// and the field id attribute 'fieldIdAttributeKey', requiring field ids if
+// 'requireFieldIds', and returns the reader's (field-id-renamed) row type.
 RowTypePtr readWithFieldIds(
     memory::MemoryPool* rootPool,
     memory::MemoryPool* leafPool,
@@ -294,7 +297,9 @@ RowTypePtr readWithFieldIds(
         uint32_t,
         std::vector<std::pair<std::string, std::string>>>& schemaAttributes,
     const RowTypePtr& tableSchema,
-    const std::vector<dwio::common::ParquetFieldId>& fieldIds) {
+    const std::vector<dwio::common::FieldId>& fieldIds,
+    const std::string& fieldIdAttributeKey,
+    bool requireFieldIds) {
   auto sink = std::make_unique<MemorySink>(
       16 * 1024 * 1024, dwio::common::FileSink::Options{.pool = leafPool});
   auto* sinkPtr = sink.get();
@@ -310,15 +315,18 @@ RowTypePtr readWithFieldIds(
   writer.write(BatchMaker::createBatch(fileSchema, 10, *leafPool, nullptr, 0));
   writer.close();
 
-  dwio::common::ReaderOptions readerOpts(leafPool);
+  dwio::common::ReaderOptions readerOpts(leafPool, nullptr);
   readerOpts.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
   readerOpts.setFileSchema(tableSchema);
   readerOpts.setFieldIds(fieldIds);
+  readerOpts.setFieldIdAttributeKey(fieldIdAttributeKey);
+  readerOpts.setRequireFieldIds(requireFieldIds);
   std::string_view data(sinkPtr->data(), sinkPtr->size());
   auto reader = std::make_unique<dwrf::DwrfReader>(
       readerOpts,
       std::make_unique<BufferedInput>(
-          std::make_shared<InMemoryReadFile>(data), readerOpts.memoryPool()));
+          std::make_shared<InMemoryReadFile>(data),
+          FileIoContext{.pool = &readerOpts.memoryPool()}));
   return reader->rowType();
 }
 
@@ -336,13 +344,15 @@ TEST_F(E2EWriterTest, fieldIdMappingRenameReorderDrop) {
        {2, {{"iceberg.id", "2"}}},
        {3, {{"iceberg.id", "3"}}}},
       tableSchema,
-      {{3, {}}, {1, {}}, {9, {}}});
+      {{3, {}}, {1, {}}, {9, {}}},
+      /*fieldIdAttributeKey=*/"",
+      /*requireFieldIds=*/false);
 
   // File order is preserved; matched columns take the requested name, the
   // dropped column (id 2) gets a non-colliding sentinel name.
   ASSERT_EQ(rowType->size(), 3);
   EXPECT_EQ(rowType->nameOf(0), "a");
-  EXPECT_EQ(rowType->nameOf(1), "$dwrf_unmatched_2");
+  EXPECT_EQ(rowType->nameOf(1), "$unmatched_2");
   EXPECT_EQ(rowType->nameOf(2), "c2");
 }
 
@@ -369,10 +379,12 @@ TEST_F(E2EWriterTest, fieldIdMappingDropReaddSameName) {
       fileSchema,
       {{1, {{"iceberg.id", "5"}}}},
       tableSchema,
-      {{9, {}}});
+      {{9, {}}},
+      /*fieldIdAttributeKey=*/"",
+      /*requireFieldIds=*/false);
 
   ASSERT_EQ(rowType->size(), 1);
-  EXPECT_EQ(rowType->nameOf(0), "$dwrf_unmatched_1");
+  EXPECT_EQ(rowType->nameOf(0), "$unmatched_1");
 }
 
 TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
@@ -381,8 +393,7 @@ TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
   // Requested struct reorders children and renames y->y2; ids: s=10, x=11,
   // y=12.
   auto tableSchema = ROW({"s"}, {ROW({"y2", "x"}, {INTEGER(), INTEGER()})});
-  std::vector<dwio::common::ParquetFieldId> fieldIds{
-      {10, {{12, {}}, {11, {}}}}};
+  std::vector<dwio::common::FieldId> fieldIds{{10, {{12, {}}, {11, {}}}}};
   auto rowType = readWithFieldIds(
       rootPool_.get(),
       leafPool_.get(),
@@ -391,7 +402,9 @@ TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
        {2, {{"iceberg.id", "11"}}},
        {3, {{"iceberg.id", "12"}}}},
       tableSchema,
-      fieldIds);
+      fieldIds,
+      /*fieldIdAttributeKey=*/"",
+      /*requireFieldIds=*/false);
 
   // Nested children keep file order but take the requested names matched by id.
   ASSERT_EQ(rowType->size(), 1);
@@ -399,6 +412,153 @@ TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
   ASSERT_EQ(nested.size(), 2);
   EXPECT_EQ(nested.nameOf(0), "x");
   EXPECT_EQ(nested.nameOf(1), "y2");
+}
+
+TEST_F(E2EWriterTest, fieldIdMappingAttributeKey) {
+  // File node ids: 0=root, 1=a, 2=b. Paimon writes its field ids in the
+  // 'paimon.id' attribute.
+  auto fileSchema = ROW({{"a", INTEGER()}, {"b", BIGINT()}});
+  // Requested: b renamed to b2 and reordered first.
+  auto tableSchema = ROW({{"b2", BIGINT()}, {"a", INTEGER()}});
+  const decltype(dwrf::DwrfWriterOptions::schemaAttributes) schemaAttributes{
+      {1, {{"paimon.id", "1"}}}, {2, {{"paimon.id", "2"}}}};
+  {
+    auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        schemaAttributes,
+        tableSchema,
+        {{2, {}}, {1, {}}},
+        "paimon.id",
+        /*requireFieldIds=*/false);
+    ASSERT_EQ(rowType->size(), 2);
+    EXPECT_EQ(rowType->nameOf(0), "a");
+    EXPECT_EQ(rowType->nameOf(1), "b2");
+  }
+  {
+    // Without a key, the reader reads the 'iceberg.id' attribute and finds no
+    // field id, so it matches the columns by position, as for a file without
+    // attributes.
+    auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        schemaAttributes,
+        tableSchema,
+        {{2, {}}, {1, {}}},
+        /*fieldIdAttributeKey=*/"",
+        /*requireFieldIds=*/false);
+    ASSERT_EQ(rowType->size(), 2);
+    EXPECT_EQ(rowType->nameOf(0), "b2");
+    EXPECT_EQ(rowType->nameOf(1), "a");
+  }
+}
+
+TEST_F(E2EWriterTest, fieldIdMappingRequireFieldIds) {
+  // File node ids: 0=root, 1=a, 2=s, 3=s.x, 4=s.y, 5=l, 6=l's elements, 7=p,
+  // 8=m, 9=m's keys, 10=m's values.
+  const auto fileSchema = ROW({
+      {"a", INTEGER()},
+      {"s", ROW({"x", "y"}, INTEGER())},
+      {"l", ARRAY(ROW("p", INTEGER()))},
+      {"m", MAP(INTEGER(), INTEGER())},
+  });
+  const auto tableSchema = ROW({
+      {"a2", INTEGER()},
+      {"s2", ROW({"x2", "y2"}, INTEGER())},
+      {"l2", ARRAY(ROW("p2", INTEGER()))},
+      {"m2", MAP(INTEGER(), INTEGER())},
+  });
+  const std::vector<dwio::common::FieldId> fieldIds{
+      {1, {}},
+      {2, {{3, {}}, {4, {}}}},
+      {5, {{6, {{7, {}}}}}},
+      {8, {{9, {}}, {10, {}}}},
+  };
+  // Every field of a ROW has a field id, but the elements of l and the keys
+  // and values of m have none.
+  const decltype(dwrf::DwrfWriterOptions::schemaAttributes) schemaAttributes{
+      {1, {{"iceberg.id", "1"}}},
+      {2, {{"iceberg.id", "2"}}},
+      {3, {{"iceberg.id", "3"}}},
+      {4, {{"iceberg.id", "4"}}},
+      {5, {{"iceberg.id", "5"}}},
+      {7, {{"iceberg.id", "7"}}},
+      {8, {{"iceberg.id", "8"}}},
+  };
+  {
+    const auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        schemaAttributes,
+        tableSchema,
+        fieldIds,
+        /*fieldIdAttributeKey=*/"",
+        /*requireFieldIds=*/true);
+    EXPECT_EQ(rowType->toString(), tableSchema->toString());
+  }
+  {
+    // s.y has no field id.
+    auto attributes = schemaAttributes;
+    attributes.erase(4);
+    VELOX_ASSERT_USER_THROW(
+        readWithFieldIds(
+            rootPool_.get(),
+            leafPool_.get(),
+            fileSchema,
+            attributes,
+            tableSchema,
+            fieldIds,
+            /*fieldIdAttributeKey=*/"",
+            /*requireFieldIds=*/true),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "y in <InMemoryReadFile>");
+  }
+  {
+    // The file has no field ids, so by default the reader renames its columns
+    // by position.
+    VELOX_ASSERT_USER_THROW(
+        readWithFieldIds(
+            rootPool_.get(),
+            leafPool_.get(),
+            fileSchema,
+            /*schemaAttributes=*/{},
+            tableSchema,
+            fieldIds,
+            /*fieldIdAttributeKey=*/"",
+            /*requireFieldIds=*/true),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "a in <InMemoryReadFile>");
+    const auto rowType = readWithFieldIds(
+        rootPool_.get(),
+        leafPool_.get(),
+        fileSchema,
+        /*schemaAttributes=*/{},
+        tableSchema,
+        fieldIds,
+        /*fieldIdAttributeKey=*/"",
+        /*requireFieldIds=*/false);
+    EXPECT_EQ(rowType->toString(), tableSchema->toString());
+  }
+  {
+    // s2 has no field id for y2.
+    auto missingFieldIds = fieldIds;
+    missingFieldIds[1].children.pop_back();
+    VELOX_ASSERT_USER_THROW(
+        readWithFieldIds(
+            rootPool_.get(),
+            leafPool_.get(),
+            fileSchema,
+            schemaAttributes,
+            tableSchema,
+            missingFieldIds,
+            /*fieldIdAttributeKey=*/"",
+            /*requireFieldIds=*/true),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: <InMemoryReadFile>");
+  }
 }
 
 // This test can be run to generate test files. Run it with following command
@@ -509,95 +669,6 @@ TEST_F(E2EWriterTest, e2e) {
   dwrf::E2EWriterTestUtil::testWriter(*leafPool_, type, batches, 1, 1, config);
 }
 
-// Disabled because test is failing in continuous runs T193531984.
-TEST_F(E2EWriterTest, DISABLED_disableLinearHeuristics) {
-  const size_t batchCount = 100;
-  size_t batchSize = 3000;
-
-  HiveTypeParser parser;
-  auto type = parser.parse(
-      "struct<"
-      "bool_val:boolean,"
-      "byte_val:tinyint,"
-      "short_val:smallint,"
-      "int_val:int,"
-      "long_val:bigint,"
-      "float_val:float,"
-      "double_val:double,"
-      "string_val:string,"
-      "binary_val:binary,"
-      "timestamp_val:timestamp,"
-      "array_val:array<float>,"
-      "map_val:map<int,double>,"
-      "map_val:map<bigint,double>," /* this is column 12 */
-      "map_val:map<bigint,map<string, int>>," /* this is column 13 */
-      "struct_val:struct<a:float,b:double>"
-      ">");
-
-  auto batches = dwrf::E2EWriterTestUtil::generateBatches(
-      type, batchCount, batchSize, /*seed=*/1411367325, *leafPool_);
-
-  auto config = std::make_shared<dwrf::Config>();
-  config->set(dwrf::Config::ROW_INDEX_STRIDE, static_cast<uint32_t>(1000));
-  config->set(dwrf::Config::FLATTEN_MAP, true);
-  config->set(
-      dwrf::Config::MAP_FLAT_COLS,
-      {12, 13}); /* this is the second and third map */
-  config->set<uint64_t>(dwrf::Config::COMPRESSION_BLOCK_SIZE_MIN, 64UL);
-  config->set<uint64_t>(dwrf::Config::STRIPE_SIZE, 25UL * 1024 * 1024);
-
-  // default mode writer
-  dwrf::E2EWriterTestUtil::testWriter(*leafPool_, type, batches, 3, 3, config);
-
-  // disable linear heuristics
-  config->set(dwrf::Config::LINEAR_STRIPE_SIZE_HEURISTICS, false);
-  dwrf::E2EWriterTestUtil::testWriter(*leafPool_, type, batches, 2, 3, config);
-}
-
-// Beside writing larger files, this test also uses regular maps only.
-// Disabled because test is failing in continuous runs T193531984.
-TEST_F(E2EWriterTest, DISABLED_disableLinearHeuristicsLargeAnalytics) {
-  const size_t batchCount = 500;
-  size_t batchSize = 3000;
-
-  HiveTypeParser parser;
-  auto type = parser.parse(
-      "struct<"
-      "bool_val:boolean,"
-      "byte_val:tinyint,"
-      "short_val:smallint,"
-      "int_val:int,"
-      "long_val:bigint,"
-      "float_val:float,"
-      "double_val:double,"
-      "string_val:string,"
-      "binary_val:binary,"
-      "timestamp_val:timestamp,"
-      "array_val:array<float>,"
-      "map_val:map<int,double>,"
-      "map_val:map<bigint,double>," /* this is column 12 */
-      "map_val:map<bigint,map<string, int>>," /* this is column 13 */
-      "struct_val:struct<a:float,b:double>"
-      ">");
-
-  auto batches = dwrf::E2EWriterTestUtil::generateBatches(
-      type, batchCount, batchSize, /*seed=*/1411367325, *leafPool_);
-
-  auto config = std::make_shared<dwrf::Config>();
-  config->set<uint64_t>(dwrf::Config::COMPRESSION_BLOCK_SIZE_MIN, 64UL);
-  config->set<uint64_t>(dwrf::Config::STRIPE_SIZE, 25UL * 1024 * 1024);
-
-  // default mode writer
-  dwrf::E2EWriterTestUtil::testWriter(
-      *leafPool_, type, batches, 10, 10, config);
-
-  // disable linear heuristics
-  config->set(dwrf::Config::LINEAR_STRIPE_SIZE_HEURISTICS, false);
-  // When disabling linear heuristics, avg stripe size goes up to ~33MB from
-  // ~25MB.
-  dwrf::E2EWriterTestUtil::testWriter(*leafPool_, type, batches, 8, 8, config);
-}
-
 TEST_F(E2EWriterTest, flatMapDictionaryEncoding) {
   const size_t batchCount = 4;
   // Start with a size larger than stride to cover splitting into
@@ -698,7 +769,7 @@ TEST_F(E2EWriterTest, presentStreamIsSuppressedOnFlatMap) {
       config,
       dwrf::E2EWriterTestUtil::simpleFlushPolicyFactory(true));
 
-  dwio::common::ReaderOptions readerOpts(leafPool_.get());
+  dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   RowReaderOptions rowReaderOpts;
@@ -923,6 +994,102 @@ TEST_F(E2EWriterTest, flatMapEmpty) {
       dwrf::E2EWriterTestUtil::simpleFlushPolicyFactory(false));
 }
 
+TEST_F(E2EWriterTest, flatMapVectorIntoMapColumn) {
+  VectorMaker maker(leafPool_.get());
+  auto map = maker.mapVector(
+      {0, 2, 2, 4, 4, 5},
+      maker.flatVector<int64_t>({1, 2, 1, 3, 2, 1, 2, 3}),
+      maker.arrayVectorNullable<int64_t>({
+          {{1, 2}},
+          {{3}},
+          std::nullopt,
+          {{4, std::nullopt, 6}},
+          {std::vector<std::optional<int64_t>>{}},
+          {{7}},
+          {{8}},
+          {{9}},
+      }),
+      {1});
+  auto flatMap = FlatMapVector::fromMapVector(*map);
+  ASSERT_EQ(flatMap->encoding(), VectorEncoding::Simple::FLAT_MAP);
+  ASSERT_EQ(flatMap->numDistinctKeys(), 3);
+  const auto type = ROW({"m"}, MAP(BIGINT(), ARRAY(BIGINT())));
+
+  auto testRoundTrip = [&](const VectorPtr& input,
+                           const VectorPtr& expected,
+                           bool flatColumn) {
+    auto config = std::make_shared<dwrf::Config>();
+    if (flatColumn) {
+      config->set(dwrf::Config::FLATTEN_MAP, true);
+      config->set<const std::vector<uint32_t>>(
+          dwrf::Config::MAP_FLAT_COLS, {0});
+    }
+    auto sink = std::make_unique<MemorySink>(
+        1024 * 1024, dwio::common::FileSink::Options{.pool = leafPool_.get()});
+    auto* sinkPtr = sink.get();
+    dwio::common::WriterOptions options;
+    options.formatSpecificOptions =
+        std::make_shared<dwrf::DwrfWriterOptions>(config);
+    options.schema = type;
+    options.memoryPool = rootPool_.get();
+    dwrf::Writer writer{std::move(sink), options};
+    writer.write(maker.rowVector({"m"}, {input}));
+    writer.close();
+
+    dwio::common::ReaderOptions readerOptions(leafPool_.get(), nullptr);
+    auto reader = createReader(*sinkPtr, readerOptions);
+    auto rowReader = reader->createRowReader(RowReaderOptions{});
+    auto* dwrfRowReader = dynamic_cast<dwrf::DwrfRowReader*>(rowReader.get());
+    ASSERT_EQ(reader->getNumberOfStripes(), 1);
+    bool preload{true};
+    auto stripeMetadata = dwrfRowReader->fetchStripe(0, preload);
+    std::optional<dwrf::proto::ColumnEncoding_Kind> mapEncoding;
+    for (int32_t i = 0; i < stripeMetadata->footer->columnEncodingSize(); ++i) {
+      auto encoding = stripeMetadata->footer->columnEncodingDwrf(i);
+      if (encoding.node() == 1) {
+        mapEncoding = encoding.kind();
+      }
+    }
+    ASSERT_TRUE(mapEncoding.has_value());
+    ASSERT_EQ(
+        mapEncoding.value() ==
+            dwrf::proto::ColumnEncoding_Kind::ColumnEncoding_Kind_MAP_FLAT,
+        flatColumn);
+
+    VectorPtr result = BaseVector::create(type, 0, leafPool_.get());
+    ASSERT_TRUE(rowReader->next(100, result));
+    auto resultMap = result->as<RowVector>()->childAt(0);
+    ASSERT_EQ(resultMap->encoding(), VectorEncoding::Simple::MAP);
+    assertEqualVectors(expected, resultMap);
+    ASSERT_FALSE(rowReader->next(100, result));
+  };
+
+  testRoundTrip(flatMap, map, false);
+  testRoundTrip(flatMap, map, true);
+
+  auto indices = makeIndicesInReverse(map->size(), leafPool_.get());
+  testRoundTrip(
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), flatMap),
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), map),
+      false);
+  testRoundTrip(
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), flatMap),
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), map),
+      true);
+
+  auto noNullsMap =
+      maker.mapVector({0, 2, 2, 4, 4, 5}, map->mapKeys(), map->mapValues());
+  auto noNullsFlatMap = FlatMapVector::fromMapVector(*noNullsMap);
+  for (const auto flatColumn : {false, true}) {
+    testRoundTrip(
+        BaseVector::wrapInDictionary(
+            nullptr, indices, noNullsMap->size(), noNullsFlatMap),
+        BaseVector::wrapInDictionary(
+            nullptr, indices, noNullsMap->size(), noNullsMap),
+        flatColumn);
+  }
+}
+
 TEST_F(E2EWriterTest, flatMapConfigSingleColumn) {
   HiveTypeParser parser;
   auto type = parser.parse(
@@ -1073,7 +1240,7 @@ TEST_F(E2EWriterTest, partialStride) {
   writer.write(batch);
   writer.close();
 
-  dwio::common::ReaderOptions readerOpts(leafPool_.get());
+  dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   RowReaderOptions rowReaderOpts;
@@ -1277,7 +1444,7 @@ class E2EEncryptionTest : public E2EWriterTest {
     writer_->close();
 
     // read it back for compare
-    dwio::common::ReaderOptions readerOpts(leafPool_.get());
+    dwio::common::ReaderOptions readerOpts(leafPool_.get(), nullptr);
     readerOpts.setDataIoStats(dataIoStats_);
     readerOpts.setMetadataIoStats(metadataIoStats_);
     readerOpts.setDecrypterFactory(decrypterFactory);
@@ -1508,6 +1675,31 @@ TEST_F(E2EEncryptionTest, readWithoutKey) {
     rowReaderOpts.select(
         std::make_shared<ColumnSelector>(type, std::vector<uint64_t>{1}));
     VELOX_ASSERT_THROW(reader->createRowReader(rowReaderOpts), "");
+  }
+
+  // Read the unencrypted column with a ScanSpec.
+  {
+    auto scanSpec = std::make_shared<facebook::velox::common::ScanSpec>("root");
+    scanSpec->addFieldRecursively("a", *type->childAt(0), 0);
+    dwio::common::ReaderOptions readerOpts(leafPool_.get(), scanSpec);
+    RowReaderOptions rowReaderOpts;
+    auto scanSpecReader = createReader(*sink_, readerOpts);
+    auto rowReader = scanSpecReader->createRowReader(rowReaderOpts);
+    VectorPtr batch =
+        BaseVector::create(ROW("a", type->childAt(0)), 0, leafPool_.get());
+    ASSERT_TRUE(rowReader->next(1, batch));
+  }
+
+  // Reject the encrypted column selected by a ScanSpec.
+  {
+    auto scanSpec = std::make_shared<facebook::velox::common::ScanSpec>("root");
+    scanSpec->addFieldRecursively("b", *type->childAt(1), 0);
+    dwio::common::ReaderOptions readerOpts(leafPool_.get(), scanSpec);
+    RowReaderOptions rowReaderOpts;
+    auto scanSpecReader = createReader(*sink_, readerOpts);
+    VELOX_ASSERT_THROW(
+        scanSpecReader->createRowReader(rowReaderOpts),
+        "Failed to access encrypted data");
   }
 }
 

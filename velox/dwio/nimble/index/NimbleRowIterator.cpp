@@ -14,181 +14,514 @@
  * limitations under the License.
  */
 
-// Implements lazy row materialization and output serialization for index scans.
+// Implements the row iterator, which decodes the rows of index scans into
+// output entries.
 
 #include "velox/dwio/nimble/index/NimbleIterator.h"
 
-#include <algorithm>
-#include <cstring>
+#include <atomic>
 #include <memory>
-#include <mutex>
 #include <optional>
+#include <span>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <folly/ScopeGuard.h>
 #include <folly/Synchronized.h>
-#include <folly/container/F14Map.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/Task.h>
+#include <folly/io/IOBuf.h>
+#include <folly/io/IOBufQueue.h>
 
-#include "velox/buffer/Buffer.h"
 #include "velox/buffer/BufferPool.h"
 #include "velox/common/Casts.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/index/IndexScanCursor.h"
 #include "velox/dwio/nimble/index/KeyCursor.h"
 #include "velox/dwio/nimble/index/NimbleIndexProjector.h"
+#include "velox/dwio/nimble/index/StripeStreams.h"
 #include "velox/dwio/nimble/serializer/StreamReader.h"
-#include "velox/row/CompactRow.h"
-#include "velox/row/UnsafeRowFast.h"
+#include "velox/vector/ComplexVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::nimble {
 using detail::IndexScanCursor;
 
 namespace {
 
-using OutputRowSerializerMap = folly::F14FastMap<
-    NimbleIterator::OutputRowFormat,
-    NimbleIterator::OutputRowSerializer>;
-
-folly::Synchronized<OutputRowSerializerMap>& outputRowSerializerRegistry() {
-  static folly::Synchronized<OutputRowSerializerMap> registry;
-  return registry;
-}
-
-// Returns the serializer registered for the selected row format.
-NimbleIterator::OutputRowSerializer getOutputRowSerializer(
-    std::string_view rowFormat) {
-  registerDefaultOutputRowSerializers();
-  const auto serializers = outputRowSerializerRegistry().rlock();
-  const auto it = serializers->find(std::string{rowFormat});
-  NIMBLE_CHECK(
-      it != serializers->end(), "Unsupported output row format: {}", rowFormat);
-  return it->second;
-}
-
-// Preserves the largest serialized row allocation to avoid repeated growth. A
-// buffer that is too small goes back to the optional buffer pool, and the
-// pool, when set, supplies the replacement.
-char* ensureBuffer(
-    velox::BufferPtr& buffer,
-    size_t size,
-    velox::memory::MemoryPool* pool,
-    velox::BufferPool* bufferPool) {
-  const auto allocationSize = std::max<size_t>(size, 1);
-  if (buffer != nullptr && buffer->capacity() >= allocationSize) {
-    buffer->setSize(allocationSize);
-    return buffer->asMutable<char>();
-  }
-  if (bufferPool == nullptr) {
-    if (buffer == nullptr) {
-      buffer = velox::AlignedBuffer::allocate<char>(allocationSize, pool);
-    } else {
-      velox::AlignedBuffer::reallocate<char>(&buffer, allocationSize);
+// Allocates the chunks of an IOBufQueue from a memory pool. The pool must
+// outlive the factory and every IOBuf that it allocated.
+folly::IOBufFactory createIOBufFactory(velox::memory::MemoryPool& pool) {
+  NIMBLE_CHECK(pool.isLeaf(), "Memory pool must be a leaf");
+  return [pool = &pool](size_t capacity) {
+    if (capacity == 0) {
+      return folly::IOBuf::create(0);
     }
-    return buffer->asMutable<char>();
-  }
-  bufferPool->release(std::move(buffer));
-  buffer = bufferPool->get(allocationSize);
-  if (buffer == nullptr) {
-    buffer = velox::AlignedBuffer::allocate<char>(allocationSize, pool);
-  } else {
-    buffer->setSize(allocationSize);
-  }
-  return buffer->asMutable<char>();
+
+    auto freeBuffer = [pool, capacity](uint8_t* buffer) {
+      pool->free(buffer, static_cast<int64_t>(capacity));
+    };
+    auto data = std::unique_ptr<uint8_t, decltype(freeBuffer)>{
+        static_cast<uint8_t*>(pool->allocate(static_cast<int64_t>(capacity))),
+        std::move(freeBuffer)};
+    auto buffer = folly::IOBuf::takeOwnership(std::move(data), capacity);
+    if (buffer == nullptr) {
+      NIMBLE_FAIL("IOBuf allocation returned null");
+    }
+    buffer->trimEnd(capacity);
+    return buffer;
+  };
 }
 
-// Sets the offsets of 'numRows' rows from their sizes and prepares a zeroed
-// buffer for all of them. Returns the start of the buffer.
-template <typename RowSize>
-char* prepareSerializedRows(
-    velox::vector_size_t numRows,
-    const RowSize& rowSize,
-    velox::memory::MemoryPool* pool,
-    velox::BufferPool* bufferPool,
-    NimbleIterator::SerializedRows& output) {
-  auto& offsets = output.offsets;
-  offsets.resize(static_cast<size_t>(numRows) + 1);
-  offsets[0] = 0;
-  for (velox::vector_size_t row{0}; row < numRows; ++row) {
-    offsets[row + 1] = offsets[row] + rowSize(row);
+// Drops the string buffers of 'vector' and of the vectors nested in it, which
+// hold the strings of the last decode, so that a vector kept for reuse holds
+// none of them. A reusable vector, the only kind kept, nests only flat, row,
+// array and map vectors.
+void clearStringBuffers(velox::BaseVector& vector) {
+  const auto encoding = vector.encoding();
+  if (encoding == velox::VectorEncoding::Simple::FLAT) {
+    if (vector.typeKind() == velox::TypeKind::VARCHAR ||
+        vector.typeKind() == velox::TypeKind::VARBINARY) {
+      vector.asFlatVector<velox::StringView>()->clearStringBuffers();
+    }
+    return;
   }
-  const auto totalBytes = offsets[numRows];
-  auto* data = ensureBuffer(output.buffer, totalBytes, pool, bufferPool);
-  std::memset(data, 0, totalBytes);
-  return data;
-}
-
-// Writes rows as CompactRows using reusable pool-backed output storage.
-void serializeCompactRows(
-    const velox::RowVectorPtr& rows,
-    velox::vector_size_t rowOffset,
-    velox::vector_size_t numRows,
-    velox::memory::MemoryPool* pool,
-    velox::BufferPool* bufferPool,
-    NimbleIterator::SerializedRows& output) {
-  velox::row::CompactRow compactRow{rows};
-  const auto fixedRowSize =
-      velox::row::CompactRow::fixedRowSize(rows->rowType());
-  auto* data = prepareSerializedRows(
-      numRows,
-      [&](velox::vector_size_t row) -> size_t {
-        return fixedRowSize.has_value() ? *fixedRowSize
-                                        : compactRow.rowSize(rowOffset + row);
-      },
-      pool,
-      bufferPool,
-      output);
-  compactRow.serialize(rowOffset, numRows, output.offsets.data(), data);
-}
-
-// Writes rows as UnsafeRows using reusable pool-backed output storage.
-void serializeUnsafeRows(
-    const velox::RowVectorPtr& rows,
-    velox::vector_size_t rowOffset,
-    velox::vector_size_t numRows,
-    velox::memory::MemoryPool* pool,
-    velox::BufferPool* bufferPool,
-    NimbleIterator::SerializedRows& output) {
-  velox::row::UnsafeRowFast unsafeRow{rows};
-  auto* data = prepareSerializedRows(
-      numRows,
-      [&](velox::vector_size_t row) -> size_t {
-        return unsafeRow.rowSize(rowOffset + row);
-      },
-      pool,
-      bufferPool,
-      output);
-  const auto& offsets = output.offsets;
-  for (velox::vector_size_t row{0}; row < numRows; ++row) {
-    const auto serializedSize =
-        unsafeRow.serialize(rowOffset + row, data + offsets[row]);
-    NIMBLE_CHECK_EQ(serializedSize, offsets[row + 1] - offsets[row]);
+  if (encoding == velox::VectorEncoding::Simple::ROW) {
+    for (const auto& child : vector.as<velox::RowVector>()->children()) {
+      if (child != nullptr) {
+        clearStringBuffers(*child);
+      }
+    }
+    return;
+  }
+  if (encoding == velox::VectorEncoding::Simple::ARRAY) {
+    if (const auto& elements = vector.as<velox::ArrayVector>()->elements();
+        elements != nullptr) {
+      clearStringBuffers(*elements);
+    }
+    return;
+  }
+  if (encoding == velox::VectorEncoding::Simple::MAP) {
+    const auto* map = vector.as<velox::MapVector>();
+    if (map->mapKeys() != nullptr) {
+      clearStringBuffers(*map->mapKeys());
+    }
+    if (map->mapValues() != nullptr) {
+      clearStringBuffers(*map->mapValues());
+    }
   }
 }
 
-// Serializes selected rows on demand, reusing decoded projected-stripe rows.
+// Decodes a stripe's selected rows into a vector and converts them to entries
+// on the consumer thread. The materializer builds one stream reader for the
+// first stripe and keeps it for its lifetime, so that an iterator that a caller
+// keeps between lookups reuses the reader. A scan decodes each stripe once and
+// releases the stripe and its decoded rows. A point lookup keeps its stripe
+// bound to the reader until another stripe replaces it or the iterator resets,
+// so that the next lookups of a batch, such as a MultiGet, read their rows of
+// the stripe without loading and decompressing it again. The reads of a point
+// lookup leave the reader where it is, so later lookups read any rows of the
+// stripe in any order. With cached encoding views, a point lookup binds a
+// stripe without them and binds it again with them only when a later lookup
+// reads the held stripe: a cached view scans its whole chunk to build its
+// structures, which one lookup of a row or a few does not recoup.
+class StripeMaterializer final : public IndexScanCursor::StripeMaterializer {
+ public:
+  StripeMaterializer(
+      std::shared_ptr<const Type> schema,
+      velox::memory::MemoryPool* pool,
+      Encoding::Options encodingOptions,
+      NimbleIterator::EntryDecoder entryDecoder,
+      const NimbleIterator::Options& options)
+      : schema_{std::move(schema)},
+        rowType_{convertToVeloxType(*schema_)},
+        pool_{velox::checkedNotNull(pool)},
+        encodingOptions_{std::move(encodingOptions)},
+        entryDecoder_{std::move(entryDecoder)},
+        zeroCopyStrings_{options.zeroCopyStrings},
+        collectTimings_{options.collectTimings},
+        decodeExecutor_{options.prefetchExecutor},
+        readerOptions_{
+            .decodeExecutor = decodeExecutor_.get(),
+            .maxDecodeParallelism = options.maxDecodeParallelism,
+            .minStreamsPerDecodeTask = options.minStreamsPerDecodeTask},
+        forGet_{options.forGet},
+        iobufFactory_{createIOBufFactory(*pool_)} {}
+
+  StripeMaterializer(const StripeMaterializer&) = delete;
+  StripeMaterializer& operator=(const StripeMaterializer&) = delete;
+  StripeMaterializer(StripeMaterializer&&) = delete;
+  StripeMaterializer& operator=(StripeMaterializer&&) = delete;
+
+  ~StripeMaterializer() override = default;
+
+  folly::coro::Task<std::unique_ptr<Entries>> materialize(
+      ProjectedStripe stripe,
+      index::KeyCursor& keyCursor) override {
+    co_return co_await materialize(
+        std::move(stripe), /*retainStripe=*/false, keyCursor);
+  }
+
+  folly::coro::Task<std::unique_ptr<Entries>> materialize(
+      ProjectedStripe stripe,
+      bool retainStripe,
+      index::KeyCursor& keyCursor) override {
+    auto rows = co_await co_decode(std::move(stripe), retainStripe);
+    co_return convert(std::move(rows), keyCursor);
+  }
+
+  void setForGet(bool forGet) {
+    if (!forGet && forGet_) {
+      releaseStripe();
+    }
+    forGet_ = forGet;
+  }
+
+  const ProjectedStripe* loadedStripe(uint32_t stripeIndex) const override {
+    return hasLoadedStripe(stripeIndex) ? &stripeDecoder_->stripe.value()
+                                        : nullptr;
+  }
+
+  // Releases the stripe that the materializer holds, so that an idle iterator
+  // holds no stripe. Keeps the output of the last get for the next one when
+  // nothing else holds it, without its string buffers, because a caller that
+  // resets the iterator after each get, as a cached Get iterator does, would
+  // otherwise create and free the output for every get. A get decodes the
+  // rows of one key, and a MultiGet runs one get per key, so the kept output
+  // holds the buffers of one key's rows, not of a batch. The next get's
+  // prepareRows() resizes it and clears its string views, which point into the
+  // dropped buffers.
+  void reset() {
+    releaseStripe();
+    if (rows_ == nullptr || !velox::BaseVector::recursivelyReusable(rows_)) {
+      rows_.reset();
+      return;
+    }
+    clearStringBuffers(*rows_);
+  }
+
+  // Unbinds the stream reader from the stripe that the materializer holds, and
+  // frees the stripe.
+  void releaseStripe() override {
+    if (stripeDecoder_ != nullptr) {
+      stripeDecoder_->reset();
+    }
+  }
+
+  uint64_t numMaterializedRows() const {
+    return numMaterializedRows_.load(std::memory_order_relaxed);
+  }
+
+  velox::CpuWallTiming decodingTiming() const {
+    return *decodingTiming_.rlock();
+  }
+
+  velox::CpuWallTiming conversionTiming() const {
+    return *conversionTiming_.rlock();
+  }
+
+ private:
+  // Decodes one stripe at a time: a stream reader bound to the stripe, with the
+  // pool of the scratch buffers of its encoding views. The reader keeps its
+  // field readers from stripe to stripe and rebinds its stream decoders to the
+  // chunks of the next stripe.
+  struct StripeDecoder {
+    StripeDecoder(
+        std::shared_ptr<const Type> schema,
+        velox::memory::MemoryPool* pool,
+        StreamReader::Options readerOptions)
+        : streamReader{std::move(schema), pool, readerOptions} {}
+
+    // Returns whether the reader is bound to the stripe 'stripeIndex'.
+    bool hasStripe(uint32_t stripeIndex) const {
+      return stripe.has_value() && stripe->selection.stripeIndex == stripeIndex;
+    }
+
+    // Unbinds the reader from the stripe and frees the stripe. The reader
+    // stays for the next stripe.
+    void reset() {
+      if (!stripe.has_value()) {
+        return;
+      }
+      streamReader.reset();
+      stripe.reset();
+      cachesEncodingViews = false;
+    }
+
+    // Declared before the reader, whose views return their buffers to it.
+    velox::BufferPool bufferPool{velox::BufferPool::kDefaultCapacity};
+    // The stripe that the reader is bound to. Declared before the reader,
+    // whose views point into its streams, so that the reader is destroyed
+    // first.
+    std::optional<ProjectedStripe> stripe;
+    StreamReader streamReader;
+    // Whether the reader binds the stripe with cached encoding views.
+    bool cachesEncodingViews{false};
+  };
+
+  // Returns whether the decoder holds the stripe 'stripeIndex'.
+  bool hasLoadedStripe(uint32_t stripeIndex) const {
+    return stripeDecoder_ != nullptr && stripeDecoder_->hasStripe(stripeIndex);
+  }
+
+  // Returns the decoder, which the first stripe builds.
+  StripeDecoder& ensureStripeDecoder() {
+    if (stripeDecoder_ == nullptr) {
+      stripeDecoder_ =
+          std::make_unique<StripeDecoder>(schema_, pool_, readerOptions_);
+    }
+    return *stripeDecoder_;
+  }
+
+  // Binds the stream reader to 'stripe' in place of the stripe that it holds,
+  // with the decoding options of the file, cached encoding views only with
+  // 'cacheEncodingView', and the scratch-buffer pool of the decoder. A stripe
+  // that fails to bind is not held. Returns the reader.
+  StreamReader& setStripe(ProjectedStripe stripe, bool cacheEncodingView) {
+    releaseStripe();
+    auto& decoder = ensureStripeDecoder();
+    bindStreams(decoder, stripe, cacheEncodingView);
+    // The data handle owns the bytes that the reader views, so they stay put.
+    decoder.stripe = std::move(stripe);
+    return decoder.streamReader;
+  }
+
+  // Binds the held stripe again with cached encoding views, for the gets that
+  // read it after the first. A stripe that fails to bind is released.
+  void cacheStripeViews() {
+    auto& decoder = *stripeDecoder_;
+    SCOPE_FAIL {
+      releaseStripe();
+    };
+    bindStreams(decoder, *decoder.stripe, /*cacheEncodingView=*/true);
+  }
+
+  // Binds the stream reader of 'decoder' to the streams of 'stripe' with the
+  // decoding options of the file, cached encoding views only with
+  // 'cacheEncodingView', and the scratch-buffer pool of the decoder.
+  void bindStreams(
+      StripeDecoder& decoder,
+      const ProjectedStripe& stripe,
+      bool cacheEncodingView) {
+    velox::common::testutil::TestValue::adjust(
+        "facebook::nimble::StripeMaterializer::bindStreams",
+        &cacheEncodingView);
+    auto options = encodingOptions_;
+    options.cacheEncodingView = cacheEncodingView;
+    options.bufferPool = &decoder.bufferPool;
+    const auto streamBufferHolders = zeroCopyStrings_
+        ? makeStreamBufferHolders(
+              stripe.streams,
+              decoder.streamReader.stringStreams(),
+              stripe.dataHandle)
+        : std::vector<velox::BufferPtr>{};
+    decoder.streamReader.setStreams(
+        stripe.streams, streamBufferHolders, /*alphabets=*/{}, options);
+    decoder.cachesEncodingViews = cacheEncodingView;
+  }
+
+  // Decodes the rows that the selection of 'stripe' holds. A get keeps the
+  // stripe for the next gets. A progressive slice keeps it for the next slice
+  // of the scan, and the last slice reads the kept stripe and releases it. A
+  // scan decodes any other stripe once and releases it.
+  folly::coro::Task<velox::RowVectorPtr> co_decode(
+      ProjectedStripe stripe,
+      bool retainStripe) {
+    NIMBLE_CHECK_GT(stripe.selection.rowRange.numRows(), 0);
+    if (forGet_) {
+      co_return co_await co_decodeGet(std::move(stripe));
+    }
+    const bool readsHeldStripe =
+        stripe.streams.empty() && hasLoadedStripe(stripe.selection.stripeIndex);
+    if (!retainStripe && !readsHeldStripe) {
+      co_return co_await co_decodeScan(std::move(stripe));
+    }
+    SCOPE_EXIT {
+      if (!retainStripe) {
+        releaseStripe();
+      }
+    };
+    co_return co_await co_decodeGet(std::move(stripe));
+  }
+
+  // Decodes the selected rows of 'stripe' for a get, or for a progressive slice
+  // of a scan, and keeps the stripe. A stripe without streams selects rows of
+  // the held stripe.
+  folly::coro::Task<velox::RowVectorPtr> co_decodeGet(ProjectedStripe stripe) {
+    const auto selection = stripe.selection;
+    const bool readsCacheStripe = stripe.streams.empty();
+    if (!readsCacheStripe) {
+      setStripe(std::move(stripe), /*cacheEncodingView=*/false);
+    }
+    NIMBLE_CHECK(
+        hasLoadedStripe(selection.stripeIndex),
+        "A get must read a stripe that the materializer holds: {}",
+        selection);
+
+    // Caches encoding views only for gets, which read the held stripe many
+    // times. A progressive slice reads it at most a few more times.
+    if (forGet_ && readsCacheStripe && encodingOptions_.cacheEncodingView &&
+        !stripeDecoder_->cachesEncodingViews) {
+      cacheStripeViews();
+    }
+
+    // Times the decoding of the stripe.
+    velox::OptionalCpuWallTimer timer{
+        collectTimings_, [this](const velox::CpuWallTiming& timing) {
+          decodingTiming_.wlock()->add(timing);
+        }};
+    const auto numRows = selection.rowRange.numRows();
+    prepareRows(static_cast<velox::vector_size_t>(numRows));
+    co_await stripeDecoder_->streamReader.co_read(
+        std::span<const RowRange>{&selection.rowRange, 1},
+        /*outputOffset=*/0,
+        rows_);
+    co_return finishDecode(rows_, numRows);
+  }
+
+  // Makes 'rows_' an output of 'numRows' rows for a get, which reads into
+  // an output of its size: the output of the last decode when nothing else
+  // holds it or any of its children and buffers, as after the entry decoder
+  // released it, or a new vector.
+  void prepareRows(velox::vector_size_t numRows) {
+    if (rows_ != nullptr && velox::BaseVector::recursivelyReusable(rows_)) {
+      velox::BaseVector::prepareForReuse(rows_, numRows);
+      return;
+    }
+    rows_ = velox::BaseVector::create(rowType_, numRows, pool_);
+  }
+
+  // Decodes the selected rows of 'stripe' for a scan, which reads each stripe
+  // once, and releases the stripe.
+  folly::coro::Task<velox::RowVectorPtr> co_decodeScan(ProjectedStripe stripe) {
+    const auto selection = stripe.selection;
+    auto& streamReader =
+        setStripe(std::move(stripe), encodingOptions_.cacheEncodingView);
+    SCOPE_EXIT {
+      releaseStripe();
+    };
+    NIMBLE_CHECK(
+        hasLoadedStripe(selection.stripeIndex),
+        "A scan must read the stripe that the cursor loaded: {}",
+        selection);
+    const auto& rowRange = selection.rowRange;
+    if (rowRange.startRow > 0) {
+      co_await streamReader.co_skip(rowRange.startRow);
+    }
+
+    // Times the decoding of the stripe.
+    velox::OptionalCpuWallTimer timer{
+        collectTimings_, [this](const velox::CpuWallTiming& timing) {
+          decodingTiming_.wlock()->add(timing);
+        }};
+    velox::VectorPtr rows;
+    co_await streamReader.co_next(rowRange.numRows(), rows);
+    co_return finishDecode(std::move(rows), rowRange.numRows());
+  }
+
+  // Checks the decoded 'rows' and counts them.
+  velox::RowVectorPtr finishDecode(velox::VectorPtr rows, uint32_t numRows) {
+    NIMBLE_CHECK_NOT_NULL(rows);
+    NIMBLE_CHECK_EQ(rows->size(), numRows);
+    numMaterializedRows_.fetch_add(numRows, std::memory_order_relaxed);
+    return std::static_pointer_cast<velox::RowVector>(std::move(rows));
+  }
+
+  // Decodes the entries of decoded rows, whose keys 'keyCursor' reads.
+  std::unique_ptr<Entries> convert(
+      velox::RowVectorPtr rows,
+      index::KeyCursor& keyCursor) {
+    // Times the conversion of the stripe.
+    velox::OptionalCpuWallTimer timer{
+        collectTimings_, [this](const velox::CpuWallTiming& timing) {
+          conversionTiming_.wlock()->add(timing);
+        }};
+    auto entries = std::make_unique<Entries>(iobufFactory_);
+    entries->numRows = rows->size();
+    entryDecoder_(
+        rows,
+        keyCursor,
+        entries->keyStorage,
+        entries->valueStorage,
+        entries->keys,
+        entries->values);
+    NIMBLE_CHECK_EQ(
+        entries->values.size(),
+        entries->keys.size(),
+        "Entry decoder returned different key and value counts");
+    NIMBLE_CHECK(
+        !entries->keys.empty(),
+        "Entry decoder returned no entries for a stripe");
+    return entries;
+  }
+
+  // The projected schema of the stripes.
+  const std::shared_ptr<const Type> schema_;
+  // The Velox type of the rows that a point lookup reads.
+  const velox::TypePtr rowType_;
+  // Owns the storage of the entries and the allocations of the stream reader.
+  velox::memory::MemoryPool* const pool_;
+  // Decoding options of the file, which each stripe binds the stream reader
+  // with, together with the scratch-buffer pool of the decoder.
+  const Encoding::Options encodingOptions_;
+  // Decodes the rows of a decoded stripe into entries.
+  const NimbleIterator::EntryDecoder entryDecoder_;
+  // Whether each stripe binds the stream reader with buffers that hold its
+  // loaded streams, so that dense decodes return strings as views over them.
+  const bool zeroCopyStrings_;
+  // Whether decoding a stripe reads the CPU and wall clocks.
+  const bool collectTimings_;
+  // Keeps the executor borrowed by the stream reader alive.
+  const folly::Executor::KeepAlive<> decodeExecutor_;
+  // Configures the stream reader to decode the fields of a stripe in parallel
+  // on 'decodeExecutor_'.
+  const StreamReader::Options readerOptions_;
+  // Whether the iterator serves point lookups, which keep their stripe.
+  bool forGet_;
+  // Allocates the storage of the entries from the pool.
+  folly::IOBufFactory iobufFactory_;
+  // Counts the rows decoded from the selected rows of stripes.
+  std::atomic_uint64_t numMaterializedRows_{0};
+  // Decodes the stripes, built for the first stripe and kept until the
+  // materializer is destroyed.
+  std::unique_ptr<StripeDecoder> stripeDecoder_;
+  // The output of the last Get, reused when the entry decoder released it,
+  // also across reset().
+  velox::VectorPtr rows_;
+  // Track the time spent decoding stripes, and converting their rows into
+  // entries.
+  folly::Synchronized<velox::CpuWallTiming> decodingTiming_;
+  folly::Synchronized<velox::CpuWallTiming> conversionTiming_;
+};
+
+// Serves the entries of the stripes that its cursor materializes on demand.
+// The base class navigates the file rows and stays at the first selected row
+// of a stripe while this class serves its entries.
 class NimbleRowIterator final : public NimbleIterator {
  public:
   NimbleRowIterator(
       std::unique_ptr<NimbleIndexProjector> projector,
       velox::memory::MemoryPool* pool,
-      NimbleIterator::OutputRowSerializer outputSerializer,
+      NimbleIterator::EntryDecoder entryDecoder,
       const NimbleIterator::Options& options)
-      : outputSerializer_{std::move(outputSerializer)},
-        pool_{pool},
-        bufferPool_{options.bufferPool},
-        collectTimings_{options.collectTimings},
-        cursor_{IndexScanCursor::create(std::move(projector), options)},
-        schema_{cursor_->projectedNimbleType()},
-        streamReader_{std::make_unique<StreamReader>(
-            schema_,
-            velox::checkedNotNull(pool_),
-            cursor_->encodingOptions(&encodingBufferPool_))} {
-    NIMBLE_CHECK_NOT_NULL(
-        outputSerializer_, "Output row serializer is not configured");
-  }
+      : materializer_{std::make_shared<StripeMaterializer>(
+            projector->projectedNimbleType(),
+            pool,
+
+            IndexScanCursor::encodingOptions(
+                *projector,
+                options.cacheEncodingView,
+                /*bufferPool=*/nullptr),
+            std::move(entryDecoder),
+            options)},
+        cursor_{IndexScanCursor::create(
+            std::move(projector),
+            materializer_,
+            options)} {}
 
   NimbleRowIterator(const NimbleRowIterator&) = delete;
   NimbleRowIterator& operator=(const NimbleRowIterator&) = delete;
@@ -204,11 +537,6 @@ class NimbleRowIterator final : public NimbleIterator {
     setRowRange(cursor_->seek(bounds));
   }
 
-  void seek(std::string encodedKey) override {
-    resetState();
-    setRowRange(cursor_->seek(std::move(encodedKey)));
-  }
-
   void seekToFirst() override {
     resetState();
     setRowRange(cursor_->seekToFirst());
@@ -217,253 +545,135 @@ class NimbleRowIterator final : public NimbleIterator {
   void reset() override {
     resetState();
     cursor_->reset();
+    materializer_->reset();
   }
 
   void nextRow() override {
-    advanceRows(1);
-    if (!key_.has_value()) {
-      // Keep key reads lazy by reopening at the new row after an unread key.
-      keyCursor_.reset();
+    checkOnEntry();
+    prepareStripe();
+    if (++entryIndex_ < entries_->keys.size()) {
+      return;
     }
-    key_.reset();
+    // Moves to the first row after the stripe. The stripe after it loads when
+    // it is read.
+    entryIndex_ = 0;
+    advanceRows(stripeEndRow_ - currentRow());
   }
 
-  folly::coro::Task<bool> co_nextBatch(
-      velox::RowVectorPtr& /*output*/) override {
-    NIMBLE_UNSUPPORTED("Row iterator cannot produce batch output");
-    co_return false;
-  }
-
-  void prepareValue() override {
-    const auto row = currentRow();
-    if (row < stripeStartRow_ || row >= stripeEndRow_) {
-      loadStripe(row);
-    }
+  bool hasNext() const override {
+    checkOnEntry();
+    prepareStripe();
+    return entryIndex_ + 1 < entries_->keys.size() ||
+        isBeforeEndRow(stripeEndRow_);
   }
 
   std::string_view value() override {
-    const auto row = currentRow();
-    if (row < stripeStartRow_ || row >= stripeEndRow_) {
-      loadStripe(row);
-    }
-    return serializedRows_.row(row - stripeStartRow_);
+    checkOnEntry();
+    prepareStripe();
+    return entries_->values.at(entryIndex_);
   }
 
   std::string_view key() const override {
-    const auto row = currentRow();
-    if (!key_.has_value()) {
-      if (keyCursor_ == nullptr) {
-        keyCursor_ = cursor_->keyCursor(row);
-      }
-      key_ = keyCursor_->next();
-    }
-    return *key_;
+    checkOnEntry();
+    prepareStripe();
+    return entries_->keys.at(entryIndex_);
   }
 
-  uint32_t rowNumber() const override {
-    return currentRow();
+  void setVerifyStreamChecksums(bool verifyStreamChecksums) override {
+    cursor_->setVerifyStreamChecksums(verifyStreamChecksums);
+  }
+
+  void setForGet(bool forGet) override {
+    cursor_->setForGet(forGet);
+    materializer_->setForGet(forGet);
+  }
+
+  void setProgressiveDecode(bool progressiveDecode) override {
+    cursor_->setProgressiveDecode(progressiveDecode);
   }
 
   NimbleIterator::Stats stats() const override {
     auto result = cursor_->stats();
-    result.numMaterializedRows = numMaterializedRows_;
-    result.materializationTiming = materializationTiming_;
+    result.numMaterializedRows = materializer_->numMaterializedRows();
+    result.decodingTiming = materializer_->decodingTiming();
+    result.conversionTiming = materializer_->conversionTiming();
     return result;
   }
 
  private:
-  // Resets navigation and key/value state while preserving reusable buffers.
+  // Drops the current stripe, preserving row navigation.
   void resetState() {
     resetValues();
     setRowRange(std::nullopt);
-    resetKeys();
   }
 
-  // Releases key chunks when navigation starts a different scan.
-  void resetKeys() {
-    key_.reset();
-    keyCursor_.reset();
-  }
-
-  // Waits for the stripe of the row, which serves all of its rows. Stays out of
-  // line to keep the blocking wait out of the per-row path of value().
-  [[gnu::noinline]] void loadStripe(uint32_t row) {
-    folly::coro::blockingWait(ensureStripe(row));
-  }
-
-  // Serializes all rows of the decoded stripe in one call.
-  void serializeRows() {
-    const auto numRows = rowVector_->size();
-    outputSerializer_(
-        velox::checkedPointerCast<velox::RowVector>(rowVector_),
-        /*rowOffset=*/0,
-        numRows,
-        pool_,
-        bufferPool_,
-        serializedRows_);
-    NIMBLE_CHECK_EQ(
-        serializedRows_.offsets.size(),
-        static_cast<size_t>(numRows) + 1,
-        "Output row serializer must set an offset per row and the end of the last row");
-    const auto serializedBytes =
-        serializedRows_.offsets.at(static_cast<size_t>(numRows));
-    NIMBLE_CHECK(
-        serializedBytes == 0 || serializedRows_.buffer != nullptr,
-        "Output row serializer returned bytes without an output buffer");
-    NIMBLE_CHECK(
-        serializedRows_.buffer == nullptr ||
-            serializedBytes <= serializedRows_.buffer->size(),
-        "Output row serializer returned more bytes than the buffer contains");
-  }
-
-  // Clears decoder views before releasing stripe storage, preserving row
-  // navigation, key state, and reusable output buffers. Returns the buffer of
-  // serialized rows to the buffer pool when there is one.
-  void resetValues() {
-    streamReader_->reset();
-    stripeStreams_.reset();
-    stripeStartRow_ = 0;
-    stripeEndRow_ = 0;
-    if (bufferPool_ != nullptr) {
-      bufferPool_->release(std::move(serializedRows_.buffer));
+  // Loads the stripe of the current row, when the previous entries did not, and
+  // checks that the iterator is on an entry. The stripe loads from const
+  // methods that read an entry.
+  void prepareStripe() const {
+    const auto row = currentRow();
+    if (row < stripeStartRow_ || row >= stripeEndRow_) {
+      loadStripe(row);
     }
   }
 
-  // Loads the projected stripe and decodes its remaining rows into one vector.
-  folly::coro::Task<void> ensureStripe(uint32_t row) {
+  // Waits for the stripe of the row, which serves all of its entries. Stays out
+  // of line to keep the blocking wait out of the per-entry path.
+  [[gnu::noinline]] void loadStripe(uint32_t row) const {
+    folly::coro::blockingWait(ensureStripe(row));
+  }
+
+  // Drops the current stripe, preserving row navigation.
+  void resetValues() const {
+    entries_.reset();
+    entryIndex_ = 0;
+    stripeStartRow_ = 0;
+    stripeEndRow_ = 0;
+  }
+
+  // Waits for the materialized stripe of the row.
+  folly::coro::Task<void> ensureStripe(uint32_t row) const {
     if (row >= stripeStartRow_ && row < stripeEndRow_) {
-      NIMBLE_CHECK_NOT_NULL(rowVector_);
       co_return;
     }
 
     resetValues();
-
-    stripeStreams_ = co_await cursor_->co_nextStripe(row);
-    const auto& streams = *stripeStreams_;
-    const auto& selection = streams.selection;
-    const auto stripeStartRow =
-        selection.startRow + selection.rowRange.startRow;
-    NIMBLE_CHECK_EQ(
-        stripeStartRow,
-        row,
-        "Projected stripe streams do not match the iterator position");
-    const auto numRows = selection.rowRange.numRows();
-    NIMBLE_CHECK_GT(numRows, 0);
-    streamReader_->setStreams(streams.streams);
-    if (selection.rowRange.startRow > 0) {
-      co_await streamReader_->co_skip(selection.rowRange.startRow);
-    }
-
-    // Times the decoding and the serialization of the stripe.
-    velox::OptionalCpuWallTimer timer{
-        collectTimings_, [this](const velox::CpuWallTiming& timing) {
-          materializationTiming_.add(timing);
-        }};
-    {
-      velox::VectorPtr decodedRows{std::move(rowVector_)};
-      SCOPE_EXIT {
-        rowVector_ =
-            std::static_pointer_cast<velox::RowVector>(std::move(decodedRows));
-      };
-      co_await streamReader_->co_next(numRows, decodedRows);
-    }
-    NIMBLE_CHECK_NOT_NULL(rowVector_);
-    NIMBLE_CHECK_EQ(rowVector_->size(), numRows);
-    numMaterializedRows_ += numRows;
-    serializeRows();
-    // Publish the materialized interval only after decoding and serializing
-    // succeed.
-    stripeStartRow_ = stripeStartRow;
-    stripeEndRow_ = stripeStartRow + numRows;
-    co_return;
+    entries_ = co_await cursor_->co_nextStripe(row);
+    NIMBLE_CHECK_NOT_NULL(entries_);
+    stripeStartRow_ = row;
+    stripeEndRow_ = row + static_cast<uint32_t>(entries_->numRows);
   }
 
-  // Serializes the rows of a decoded stripe in the format selected by the
-  // factory.
-  const NimbleIterator::OutputRowSerializer outputSerializer_;
-  // Owns allocations made while decoding rows and serializing output.
-  velox::memory::MemoryPool* const pool_;
-  // Recycles the buffer of serialized rows when it is set.
-  velox::BufferPool* const bufferPool_;
-  // Whether decoding a stripe reads the CPU and wall clocks.
-  const bool collectTimings_;
+  // Materializes the stripes loaded by the cursor.
+  // Declared before the cursor, which takes it at construction.
+  const std::shared_ptr<StripeMaterializer> materializer_;
   // Shares stripe-loading state with active prefetch operations.
   const std::shared_ptr<IndexScanCursor> cursor_;
-  // Projected Nimble schema for the stream reader.
-  const std::shared_ptr<const Type> schema_;
-  // Reuses scratch buffers created by encoding views.
-  velox::BufferPool encodingBufferPool_{velox::BufferPool::kDefaultCapacity};
-  const std::unique_ptr<StreamReader> streamReader_;
-  // Reuses decoded vectors across serialized-row requests.
-  velox::VectorPtr rowVector_;
-  // Keeps the current stripe streams alive while they are decoded.
-  std::optional<ProjectedStripe> stripeStreams_;
-  // Holds all rows of the decoded stripe serialized back to back. Row i of the
-  // stripe occupies the bytes [offsets[i], offsets[i + 1]) of the buffer, and
-  // the buffer is reused across stripes.
-  NimbleIterator::SerializedRows serializedRows_;
-  // Counts the rows decoded and serialized from the selected rows of stripes.
-  uint64_t numMaterializedRows_{0};
-  // Tracks the time spent decoding and serializing stripes.
-  velox::CpuWallTiming materializationTiming_{};
-  // File-level row represented by the first materialized row in rowVector_.
-  uint32_t stripeStartRow_{0};
-  // Exclusive file-level end of the rows materialized in rowVector_.
-  uint32_t stripeEndRow_{0};
-  // Retains decoded key chunks independently of lazy projected data streams.
-  // When present, points to the current row if key_ is unset, or the next row
-  // if key_ is cached.
-  mutable std::unique_ptr<index::KeyCursor> keyCursor_;
-  // Caches a view owned by the key cursor for the iterator's current row.
-  mutable std::optional<std::string_view> key_;
+  // The stripe loads when a read needs it, which reads do from const methods.
+  //
+  // The entries of the current stripe, or null.
+  mutable std::unique_ptr<IndexScanCursor::StripeMaterializer::Entries>
+      entries_;
+  // The position in the entries of the current stripe.
+  mutable size_t entryIndex_{0};
+  // File-level row represented by the first row of the current stripe.
+  mutable uint32_t stripeStartRow_{0};
+  // Exclusive file-level end of the rows of the current stripe.
+  mutable uint32_t stripeEndRow_{0};
 };
 
 } // namespace
 
-void registerDefaultOutputRowSerializers() {
-  static std::once_flag registered;
-  std::call_once(registered, []() {
-    auto serializers = outputRowSerializerRegistry().wlock();
-    serializers->emplace(
-        NimbleIterator::OutputRowFormat{NimbleIterator::kCompactRowFormat},
-        serializeCompactRows);
-    serializers->emplace(
-        NimbleIterator::OutputRowFormat{NimbleIterator::kUnsafeRowFormat},
-        serializeUnsafeRows);
-  });
-}
-
-void registerOutputRowSerializer(
-    NimbleIterator::OutputRowFormat rowFormat,
-    const NimbleIterator::OutputRowSerializer& serializer) {
-  NIMBLE_CHECK(!rowFormat.empty(), "Output row format cannot be empty");
-  const std::string_view formatView{rowFormat};
-  NIMBLE_CHECK(
-      formatView != NimbleIterator::kCompactRowFormat &&
-          formatView != NimbleIterator::kUnsafeRowFormat,
-      "Cannot register a built-in output row format: {}",
-      rowFormat);
-  NIMBLE_CHECK(
-      static_cast<bool>(serializer),
-      "Output row serializer cannot be empty for format: {}",
-      rowFormat);
-
-  auto serializers = outputRowSerializerRegistry().wlock();
-  const auto inserted = serializers->emplace(rowFormat, serializer).second;
-  NIMBLE_CHECK(
-      inserted,
-      "Output row serializer is already registered for format: {}",
-      rowFormat);
-}
-
 std::unique_ptr<NimbleIterator> NimbleIterator::createRowIterator(
     std::unique_ptr<NimbleIndexProjector> projector,
     velox::memory::MemoryPool* pool,
+    EntryDecoder entryDecoder,
     const Options& options) {
-  NIMBLE_CHECK_NOT_NULL(pool);
-  auto outputSerializer = getOutputRowSerializer(options.rowFormat);
+  NIMBLE_USER_CHECK_NOT_NULL(projector, "Projector must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(pool, "Memory pool must not be null");
+  NIMBLE_USER_CHECK_NOT_NULL(entryDecoder, "Entry decoder is not configured");
   return std::make_unique<NimbleRowIterator>(
-      std::move(projector), pool, std::move(outputSerializer), options);
+      std::move(projector), pool, std::move(entryDecoder), options);
 }
 
 } // namespace facebook::nimble

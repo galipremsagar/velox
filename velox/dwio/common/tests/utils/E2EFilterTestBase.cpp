@@ -17,6 +17,7 @@
 #include "velox/dwio/common/tests/utils/E2EFilterTestBase.h"
 
 #include <fmt/format.h>
+#include <functional>
 #include <random>
 
 #include "velox/dwio/common/tests/utils/DataSetBuilder.h"
@@ -433,16 +434,16 @@ void E2EFilterTestBase::readWithoutFilter(
     const std::vector<RowVectorPtr>& batches,
     uint64_t& time) {
   SCOPED_TRACE("Read without filter");
-  dwio::common::ReaderOptions readerOpts{leafPool_.get()};
+  dwio::common::ReaderOptions readerOpts{leafPool_.get(), spec};
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   dwio::common::RowReaderOptions rowReaderOpts;
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(sinkData_), readerOpts.memoryPool());
+      std::make_shared<InMemoryReadFile>(sinkData_),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
   auto reader = makeReader(readerOpts, std::move(input));
 
-  // The spec must stay live over the lifetime of the reader.
-  setUpRowReaderOptions(rowReaderOpts, spec);
+  setUpRowReaderOptions(rowReaderOpts);
   OwnershipChecker ownershipChecker;
   auto rowReader = reader->createRowReader(rowReaderOpts);
 
@@ -489,16 +490,16 @@ void E2EFilterTestBase::readWithFilter(
     bool useValueHook,
     bool skipCheck) {
   SCOPED_TRACE("Read with filter");
-  dwio::common::ReaderOptions readerOpts{leafPool_.get()};
+  dwio::common::ReaderOptions readerOpts{leafPool_.get(), spec};
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   dwio::common::RowReaderOptions rowReaderOpts;
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(sinkData_), readerOpts.memoryPool());
+      std::make_shared<InMemoryReadFile>(sinkData_),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
   auto reader = makeReader(readerOpts, std::move(input));
 
-  // The spec must stay live over the lifetime of the reader.
-  setUpRowReaderOptions(rowReaderOpts, spec);
+  setUpRowReaderOptions(rowReaderOpts);
   VLOG(1) << "spec: " << spec->toString();
   if (!mutationSpec.deletedRows.empty()) {
     VLOG(1) << "numDeletedRows=" << mutationSpec.deletedRows.size();
@@ -879,14 +880,15 @@ void E2EFilterTestBase::testMetadataFilterImpl(
   specB->setChannel(1);
   specC->setProjectOut(true);
   specC->setChannel(0);
-  ReaderOptions readerOpts{leafPool_.get()};
+  ReaderOptions readerOpts{leafPool_.get(), spec};
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   RowReaderOptions rowReaderOpts;
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(sinkData_), readerOpts.memoryPool());
+      std::make_shared<InMemoryReadFile>(sinkData_),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
   auto reader = makeReader(readerOpts, std::move(input));
-  setUpRowReaderOptions(rowReaderOpts, spec);
+  setUpRowReaderOptions(rowReaderOpts);
   rowReaderOpts.setMetadataFilter(metadataFilter);
   auto rowReader = reader->createRowReader(rowReaderOpts);
   auto result = BaseVector::create(batches[0]->type(), 1, leafPool_.get());
@@ -970,7 +972,7 @@ void E2EFilterTestBase::testMetadataFilter() {
   testMetadataFilterImpl(
       batches,
       common::Subfield("a"),
-      exec::greaterThanOrEqual(1),
+      Filter::greaterThanOrEqual(1),
       &evaluator,
       "a >= 9 or not (a < 4 and b.c >= 2)",
       [](int64_t a, int64_t c) {
@@ -1045,8 +1047,8 @@ void E2EFilterTestBase::testMetadataFilter() {
 
   {
     SCOPED_TRACE("Values not unique in row group");
-    auto a = vectorMaker.flatVector<int64_t>(batchSize_, folly::identity);
-    auto c = vectorMaker.flatVector<int64_t>(batchSize_, folly::identity);
+    auto a = vectorMaker.flatVector<int64_t>(batchSize_, std::identity{});
+    auto c = vectorMaker.flatVector<int64_t>(batchSize_, std::identity{});
     auto b = vectorMaker.rowVector({"c"}, {c});
     batches = {vectorMaker.rowVector({"a", "b"}, {a, b})};
     writeToMemory(batches[0]->type(), batches, false);
@@ -1060,7 +1062,7 @@ void E2EFilterTestBase::testMetadataFilter() {
   }
   {
     SCOPED_TRACE("Leaf node lifecycle");
-    auto column = vectorMaker.flatVector<int64_t>(batchSize_, folly::identity);
+    auto column = vectorMaker.flatVector<int64_t>(batchSize_, std::identity{});
     batches = {
         vectorMaker.rowVector({"a", "b", "c"}, {column, column, column})};
     writeToMemory(batches[0]->type(), batches, false);
@@ -1130,7 +1132,7 @@ void E2EFilterTestBase::testSubfieldsPruning() {
     requiredB.push_back(i);
   }
   auto specB = spec->addFieldRecursively("b", *MAP(BIGINT(), BIGINT()), 1);
-  specB->setFilter(exec::isNotNull());
+  specB->setFilter(Filter::isNotNull());
   specB->childByName(common::ScanSpec::kMapKeysFieldName)
       ->setFilter(common::createBigintValues(requiredB, false));
   spec->addFieldRecursively("c", *ARRAY(BIGINT()), 2)
@@ -1144,14 +1146,15 @@ void E2EFilterTestBase::testSubfieldsPruning() {
   auto specF = spec->addFieldRecursively("f", *ARRAY(BIGINT()), 5);
   specF->childByName(common::ScanSpec::kArrayElementsFieldName)
       ->setFilter(common::createBigintValues({0, 2, 4}, false));
-  ReaderOptions readerOpts{leafPool_.get()};
+  ReaderOptions readerOpts{leafPool_.get(), spec};
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   RowReaderOptions rowReaderOpts;
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(sinkData_), readerOpts.memoryPool());
+      std::make_shared<InMemoryReadFile>(sinkData_),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
   auto reader = makeReader(readerOpts, std::move(input));
-  setUpRowReaderOptions(rowReaderOpts, spec);
+  setUpRowReaderOptions(rowReaderOpts);
   auto rowReader = reader->createRowReader(rowReaderOpts);
   auto result = BaseVector::create(batches[0]->type(), 1, leafPool_.get());
   int totalIndex = 0;
@@ -1236,20 +1239,21 @@ void E2EFilterTestBase::testMutationCornerCases() {
   }
   auto& rowType = batches[0]->type();
   writeToMemory(rowType, batches, false);
-  ReaderOptions readerOpts{leafPool_.get()};
+  auto spec = std::make_shared<common::ScanSpec>("<root>");
+  spec->addAllChildFields(*rowType);
+  ReaderOptions readerOpts{leafPool_.get(), spec};
   readerOpts.setDataIoStats(dataIoStats_);
   readerOpts.setMetadataIoStats(metadataIoStats_);
   auto input = std::make_unique<BufferedInput>(
-      std::make_shared<InMemoryReadFile>(sinkData_), readerOpts.memoryPool());
+      std::make_shared<InMemoryReadFile>(sinkData_),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
   auto reader = makeReader(readerOpts, std::move(input));
 
   // 1. Interleave batches with and without deletions.
   // 2. Whole batch deletion.
   // 3. Delete last a few rows in a batch.
-  auto spec = std::make_shared<common::ScanSpec>("<root>");
-  spec->addAllChildFields(*rowType);
   RowReaderOptions rowReaderOpts;
-  setUpRowReaderOptions(rowReaderOpts, spec);
+  setUpRowReaderOptions(rowReaderOpts);
   auto rowReader = reader->createRowReader(rowReaderOpts);
   auto result = BaseVector::create(rowType, 0, leafPool_.get());
   constexpr int kReadBatchSize = 10;
@@ -1305,7 +1309,14 @@ void E2EFilterTestBase::testMutationCornerCases() {
 
   // No child reader.
   spec = std::make_shared<common::ScanSpec>("<root>");
-  setUpRowReaderOptions(rowReaderOpts, spec);
+  readerOpts = ReaderOptions(leafPool_.get(), spec);
+  readerOpts.setDataIoStats(dataIoStats_);
+  readerOpts.setMetadataIoStats(metadataIoStats_);
+  input = std::make_unique<BufferedInput>(
+      std::make_shared<InMemoryReadFile>(sinkData_),
+      FileIoContext{.pool = &readerOpts.memoryPool()});
+  reader = makeReader(readerOpts, std::move(input));
+  setUpRowReaderOptions(rowReaderOpts);
   rowReader = reader->createRowReader(rowReaderOpts);
   result = BaseVector::create(ROW({}), 0, leafPool_.get());
   totalScanned = 0;

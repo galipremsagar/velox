@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Validation.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -60,8 +61,8 @@
 #include <cudf/strings/convert/convert_floats.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
 #include <cudf/strings/find.hpp>
+#include <cudf/strings/padding.hpp>
 #include <cudf/strings/replace.hpp>
-#include <cudf/strings/split/split.hpp>
 #include <cudf/strings/string_view.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/strings/strip.hpp>
@@ -70,9 +71,13 @@
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_uvector.hpp>
+
+#include <cuda/std/chrono>
 
 #include <cctype>
 #include <cmath>
@@ -154,10 +159,18 @@ std::unique_ptr<cudf::scalar> castDecimalScalar(
         "castDecimalScalar: target must be DECIMAL64 or DECIMAL128");
     if (targetType.id() == cudf::type_id::DECIMAL128) {
       return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
-          0, numeric::scale_type{targetType.scale()}, false, stream, mr);
+          0,
+          numeric::scale_type{targetType.scale()},
+          false,
+          stream,
+          withTempMr(mr));
     }
     return std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
-        0, numeric::scale_type{targetType.scale()}, false, stream, mr);
+        0,
+        numeric::scale_type{targetType.scale()},
+        false,
+        stream,
+        withTempMr(mr));
   }
 
   __int128_t rep;
@@ -184,13 +197,13 @@ std::unique_ptr<cudf::scalar> castDecimalScalar(
 
   if (targetType.id() == cudf::type_id::DECIMAL128) {
     return cudf::make_fixed_point_scalar<numeric::decimal128>(
-        rep, numeric::scale_type{targetType.scale()}, stream, mr);
+        rep, numeric::scale_type{targetType.scale()}, stream, withTempMr(mr));
   }
   return cudf::make_fixed_point_scalar<numeric::decimal64>(
       static_cast<int64_t>(rep),
       numeric::scale_type{targetType.scale()},
       stream,
-      mr);
+      withTempMr(mr));
 }
 
 int32_t getDecimalPrecision(const TypePtr& type) {
@@ -228,6 +241,12 @@ std::unordered_map<std::string, std::vector<CudfFunctionSpec>>&
 getCudfFunctionRegistry() {
   static std::unordered_map<std::string, std::vector<CudfFunctionSpec>>
       registry;
+  return registry;
+}
+
+std::unordered_map<std::string, CudfSpecialFormSpec>&
+getCudfSpecialFormRegistry() {
+  static std::unordered_map<std::string, CudfSpecialFormSpec> registry;
   return registry;
 }
 
@@ -307,13 +326,14 @@ void collectReferencedInputFields(
 // Returns the highest-priority evaluator entry that can handle `expr`, or
 // nullptr when none can.
 const CudfExpressionEvaluatorEntry* findBestEvaluator(
-    const core::TypedExprPtr& expr) {
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config) {
   ensureBuiltinExpressionEvaluatorsRegistered();
   const auto& registry = getCudfExpressionEvaluatorRegistry();
 
   const CudfExpressionEvaluatorEntry* best = nullptr;
   for (const auto& [name, entry] : registry) {
-    if (entry.canEvaluate && entry.canEvaluate(expr)) {
+    if (entry.canEvaluate && entry.canEvaluate(expr, config)) {
       if (best == nullptr || entry.priority > best->priority) {
         best = &entry;
       }
@@ -322,12 +342,17 @@ const CudfExpressionEvaluatorEntry* findBestEvaluator(
   return best;
 }
 
-// Returns true if the tree holds a CAST from VARCHAR, which fails on a string
-// that spells no value of the target type; a TRY_CAST gives NULL instead.
-bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
-  if (expr->isCastKind() &&
+// A CAST from VARCHAR fails on a string that spells no value of the target
+// type; a TRY_CAST gives NULL instead.
+bool isFailingCastFromVarchar(const core::TypedExprPtr& expr) {
+  return expr->isCastKind() &&
       !expr->asUnchecked<core::CastTypedExpr>()->isTryCast() &&
-      !expr->inputs().empty() && expr->inputs()[0]->type()->isVarchar()) {
+      !expr->inputs().empty() && expr->inputs()[0]->type()->isVarchar();
+}
+
+// Returns true if the tree holds a failing CAST from VARCHAR.
+bool containsFailingCastFromVarchar(const core::TypedExprPtr& expr) {
+  if (isFailingCastFromVarchar(expr)) {
     return true;
   }
   for (const auto& input : expr->inputs()) {
@@ -368,17 +393,19 @@ bool castFromVarcharNeedsCpu(const core::TypedExprPtr& expr) {
   return nonConstantOrNullInputs >= 2 && containsFailingCastFromVarchar(expr);
 }
 
-// Recursive, context-free check that some cuDF evaluator supports every node in
-// the expression tree. canExprRunOnGpu wraps this with expression optimization
-// and the session-dependent fallbacks.
-bool canBeEvaluatedByCudf(const core::TypedExprPtr& expr) {
+// Recursively checks that some cuDF evaluator supports every node with the
+// session config. canExprRunOnGpu wraps this with expression optimization and
+// the centralized session-dependent fallbacks.
+bool canBeEvaluatedByCudf(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config) {
   ensureBuiltinExpressionEvaluatorsRegistered();
 
   const auto& registry = getCudfExpressionEvaluatorRegistry();
 
   bool supported = false;
   for (const auto& [name, entry] : registry) {
-    if (entry.canEvaluate && entry.canEvaluate(expr)) {
+    if (entry.canEvaluate && entry.canEvaluate(expr, config)) {
       supported = true;
       break;
     }
@@ -400,7 +427,7 @@ bool canBeEvaluatedByCudf(const core::TypedExprPtr& expr) {
     if (input->isConstantKind() || input->isInputKind()) {
       continue;
     }
-    if (!canBeEvaluatedByCudf(input)) {
+    if (!canBeEvaluatedByCudf(input, config)) {
       return false;
     }
   }
@@ -425,43 +452,11 @@ void checkAllTrue(
       *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
       boolType,
       stream,
-      mr);
+      withTempMr(mr));
   auto* result = static_cast<cudf::scalar_type_t<bool>*>(allTrue.get());
   VELOX_USER_CHECK(
       result->is_valid(stream) && result->value(stream), "{}", userMessage);
 }
-
-class SplitFunction : public CudfFunction {
- public:
-  SplitFunction(const core::TypedExprPtr& expr, memory::MemoryPool* pool) {
-    VELOX_CHECK(
-        expr->inputs()[1]->isConstantKind(),
-        "split delimiter must be a constant");
-    delimiter_ = constantToString(expr->inputs()[1], pool);
-
-    VELOX_CHECK(
-        expr->inputs()[2]->isConstantKind(), "split limit must be a constant");
-    maxSplitCount_ = std::stoll(constantToString(expr->inputs()[2], pool));
-
-    // Presto specifies maxSplitCount as the maximum size of the returned array
-    // while cuDF understands the parameter as how many splits can it perform.
-    maxSplitCount_ -= 1;
-  }
-
-  ColumnOrView eval(
-      std::vector<ColumnOrView>& inputColumns,
-      cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
-    auto inputCol = asView(inputColumns[0]);
-    cudf::string_scalar delimiterScalar(delimiter_, true, stream, mr);
-    return cudf::strings::split_record(
-        inputCol, delimiterScalar, maxSplitCount_, stream, mr);
-  };
-
- private:
-  std::string delimiter_;
-  cudf::size_type maxSplitCount_;
-};
 
 // Lists the characters the Presto cast hooks skip around a floating-point
 // literal: ASCII whitespace only (stringImpl::isAsciiWhiteSpace()).
@@ -669,23 +664,269 @@ bool isPlainType(const TypePtr& type) {
   return std::string_view(type->name()) == type->kindName();
 }
 
-// Whether the GPU casts VARCHAR at all: CastFunction follows Presto's rules,
-// so the Presto function registration turns it on and the Spark one off.
+namespace {
+
+// Whether the GPU runs the casts CastFunction implements with Presto's rules:
+// the cast from VARCHAR, whose strings it parses as Presto does, and the cast
+// from TIMESTAMP to VARCHAR, which it prints as Presto does. The Presto
+// function registration turns them on and the Spark one off.
 // TODO: Register cast as a special form per dialect in place of this switch
 // (https://github.com/facebookincubator/velox/issues/19748).
-bool castFromVarcharEnabled = false;
+bool prestoCastEnabled{false};
 
 // Returns true if CastFunction casts 'sourceType' to 'targetType'.
 bool isCastFromVarcharEnabled(
     const TypePtr& sourceType,
     const TypePtr& targetType) {
-  if (!castFromVarcharEnabled || !sourceType->isVarchar() ||
+  if (!prestoCastEnabled || !sourceType->isVarchar() ||
       !isPlainType(sourceType) || !isPlainType(targetType)) {
     return false;
   }
   const auto target = cudf_velox::tryVeloxToCudfDataType(targetType);
   return target.has_value() && isCastFromVarcharSupported(*target);
 }
+
+// Returns true if CastFunction formats 'sourceType', a DATE or TIMESTAMP, as
+// 'targetType', a plain VARCHAR. A DATE prints the same in every dialect; a
+// TIMESTAMP prints Presto's text, so it needs the switch.
+bool isTemporalToVarcharCastEnabled(
+    const TypePtr& sourceType,
+    const TypePtr& targetType) {
+  if (!targetType->isVarchar() || !isPlainType(targetType)) {
+    return false;
+  }
+  if (sourceType->isDate()) {
+    return true;
+  }
+  return prestoCastEnabled && sourceType->isTimestamp() &&
+      isPlainType(sourceType);
+}
+
+// The day numbers, counted from 1970-01-01, of the first days of the years 0
+// and 10000: cuDF's %Y prints the years between them as the CPU does.
+constexpr int64_t kFirstDayOfYear0{-719'528};
+constexpr int64_t kFirstDayOfYear10000{2'932'897};
+
+// The days cudf::strings::from_timestamps places on the calendar: it floors a
+// timestamp to a 32-bit day count and, as cuda::std::chrono::year_month_day,
+// adds 719468 to it in 32-bit arithmetic.
+constexpr int64_t kFirstDayOnCalendar{std::numeric_limits<int32_t>::min()};
+constexpr int64_t kLastDayOnCalendar{
+    std::numeric_limits<int32_t>::max() - 719'468};
+
+// A count of days wide enough for the ticks of any timestamp type.
+using Days = cuda::std::chrono::duration<int64_t, cuda::std::ratio<86'400>>;
+
+// Finds the first and last day, counted from 1970-01-01, that the valid rows
+// of a timestamp column fall on, from the column's minimum and maximum. The
+// two values are copied straight to the host and read after one stream.sync().
+struct DaySpanOf {
+  template <typename T, CUDF_ENABLE_IF(cudf::is_timestamp<T>())>
+  std::pair<int64_t, int64_t> operator()(
+      cudf::column_view input,
+      cuda::stream_ref stream) const {
+    using Rep = typename T::rep;
+    auto tempMr = get_temp_mr();
+    auto [minimum, maximum] =
+        cudf::minmax(input, stream, cudf::memory_resources{tempMr, tempMr});
+    // A copy into pageable host memory may block until it is done, but CUDA
+    // promises only that it might; the sync is what makes ticks safe to read.
+    Rep ticks[2];
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        &ticks[0],
+        static_cast<cudf::timestamp_scalar<T>&>(*minimum).data(),
+        sizeof(Rep),
+        cudaMemcpyDeviceToHost,
+        stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        &ticks[1],
+        static_cast<cudf::timestamp_scalar<T>&>(*maximum).data(),
+        sizeof(Rep),
+        cudaMemcpyDeviceToHost,
+        stream.get()));
+    stream.sync();
+    const auto dayOf = [](Rep rep) {
+      return cuda::std::chrono::floor<Days>(typename T::duration{rep}).count();
+    };
+    return {dayOf(ticks[0]), dayOf(ticks[1])};
+  }
+
+  template <typename T, CUDF_ENABLE_IF(!cudf::is_timestamp<T>())>
+  std::pair<int64_t, int64_t> operator()(cudf::column_view, cuda::stream_ref)
+      const {
+    VELOX_UNREACHABLE("Not a timestamp column");
+  }
+};
+
+// How a batch of DATE or TIMESTAMP values prints its years.
+enum class YearRange {
+  // Every year lies in 0 to 9999, which %Y prints as the CPU does.
+  kFourDigits,
+  // Some year lies outside 0 to 9999, so the batch formats its years apart.
+  kFormatted,
+  // Some day lies off the calendar from_timestamps places a day on
+  // (https://github.com/facebookincubator/velox/issues/19785).
+  kBeyond,
+};
+
+// Classifies the years 'input' spans. An empty or all-null column spans no
+// year and takes the %Y path.
+YearRange yearRangeOf(cudf::column_view input, cuda::stream_ref stream) {
+  if (input.size() == input.null_count()) {
+    return YearRange::kFourDigits;
+  }
+  const auto [firstDay, lastDay] =
+      cudf::type_dispatcher(input.type(), DaySpanOf{}, input, stream);
+  if (firstDay >= kFirstDayOfYear0 && lastDay < kFirstDayOfYear10000) {
+    return YearRange::kFourDigits;
+  }
+  if (firstDay >= kFirstDayOnCalendar && lastDay <= kLastDayOnCalendar) {
+    return YearRange::kFormatted;
+  }
+  return YearRange::kBeyond;
+}
+
+// Writes the proleptic Gregorian year of a timestamp, found the way
+// cuda::std::chrono::year_month_day finds it (Howard Hinnant's
+// civil_from_days) but in 64-bit arithmetic, since cuda::std::chrono::year
+// holds 16 bits. makeYearUdf() defines T, the timestamp type, ahead of it.
+constexpr std::string_view kYearUdf = R"***(
+__device__ void velox_year(int32_t* year, T timestamp) {
+  using Days = cuda::std::chrono::duration<int64_t, cuda::std::ratio<86400>>;
+  const int64_t days =
+      cuda::std::chrono::floor<Days>(timestamp.time_since_epoch()).count();
+  const int64_t z = days + 719468;
+  const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const int64_t doe = z - era * 146097;
+  const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const int64_t mp = (5 * doy + 2) / 153;
+  const int64_t month = mp < 10 ? mp + 3 : mp - 9;
+  *year = static_cast<int32_t>(yoe + era * 400 + (month <= 2 ? 1 : 0));
+}
+)***";
+
+// Returns kYearUdf for the timestamp 'type', with T defined ahead of it.
+std::string makeYearUdf(cudf::data_type type) {
+  return fmt::format("using T = {};\n{}", cudf::type_to_name(type), kYearUdf);
+}
+
+// Returns the year of each row of the timestamp column 'input' as INT32, with
+// the input's nulls.
+std::unique_ptr<cudf::column> yearsOf(
+    cudf::column_view input,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  const cudf::transform_input inputs[] = {input};
+  const cudf::transform_output outputs[] = {
+      {cudf::data_type{cudf::type_id::INT32},
+       cudf::output_nullability::PRESERVE}};
+  return std::move(
+      cudf::transform(
+          makeYearUdf(input.type()),
+          cudf::udf_source_type::CUDA,
+          cudf::null_aware::NO,
+          std::nullopt,
+          inputs,
+          outputs,
+          {},
+          std::nullopt,
+          stream,
+          withTempMr(mr))
+          ->release()
+          .front());
+}
+
+// Formats a DATE as YYYY-MM-DD and a TIMESTAMP as YYYY-MM-DD HH:MM:SS.mmm, as
+// the CPU's Presto cast prints them: the year padded to four digits and led by
+// a minus sign when negative, the fraction cut to milliseconds. 'isDate' comes
+// from the Velox type, since a TIMESTAMP a reader stores at day resolution is
+// a TIMESTAMP_DAYS column as well. cuDF's %Y writes the low four digits of a
+// year and nothing for a negative one, so a batch with a year outside 0 to
+// 9999 takes its years from velox_year and the rest of the text from
+// from_timestamps; a batch with a day the latter cannot place on the calendar,
+// which a TIMESTAMP in the seconds or milliseconds unit or a DATE in its last
+// 719468 days reaches, fails rather than print a wrong date.
+std::unique_ptr<cudf::column> castTemporalToVarchar(
+    cudf::column_view input,
+    bool isDate,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  const std::string afterYear{isDate ? "-%m-%d" : "-%m-%d %H:%M:%S.%3f"};
+  switch (yearRangeOf(input, stream)) {
+    case YearRange::kFourDigits:
+      return cudf::strings::from_timestamps(
+          input,
+          "%Y" + afterYear,
+          cudf::strings_column_view{},
+          stream,
+          withTempMr(mr));
+    case YearRange::kFormatted:
+      break;
+    case YearRange::kBeyond:
+      VELOX_UNSUPPORTED(
+          "Cast to VARCHAR of a {} before day {} or after day {} of "
+          "1970-01-01 is not supported on the GPU "
+          "(https://github.com/facebookincubator/velox/issues/19785)",
+          isDate ? "DATE" : "TIMESTAMP",
+          kFirstDayOnCalendar,
+          kLastDayOnCalendar);
+  }
+
+  auto tempMr = get_temp_mr();
+  auto years = yearsOf(input, stream, tempMr);
+  auto yearStrings = cudf::strings::from_integers(
+      years->view(), stream, cudf::memory_resources{tempMr, tempMr});
+  // zfill_by_widths() counts the minus sign toward the width, so a negative
+  // year needs five.
+  cudf::numeric_scalar<int32_t> zero(
+      0, /*is_valid=*/true, stream, cudf::memory_resources{tempMr, tempMr});
+  auto negative = cudf::binary_operation(
+      years->view(),
+      zero,
+      cudf::binary_operator::LESS,
+      cudf::data_type{cudf::type_id::BOOL8},
+      stream,
+      cudf::memory_resources{tempMr, tempMr});
+  auto widths = cudf::copy_if_else(
+      cudf::numeric_scalar<int32_t>(
+          5, /*is_valid=*/true, stream, cudf::memory_resources{tempMr, tempMr}),
+      cudf::numeric_scalar<int32_t>(
+          4, /*is_valid=*/true, stream, cudf::memory_resources{tempMr, tempMr}),
+      negative->view(),
+      stream,
+      cudf::memory_resources{tempMr, tempMr});
+  auto year = cudf::strings::zfill_by_widths(
+      cudf::strings_column_view(yearStrings->view()),
+      widths->view(),
+      stream,
+      cudf::memory_resources{tempMr, tempMr});
+  auto rest = cudf::strings::from_timestamps(
+      input,
+      afterYear,
+      cudf::strings_column_view{},
+      stream,
+      cudf::memory_resources{tempMr, tempMr});
+  return cudf::strings::concatenate(
+      cudf::table_view({year->view(), rest->view()}),
+      /*separator=*/
+      cudf::string_scalar(
+          "",
+          /*is_valid=*/true,
+          stream,
+          cudf::memory_resources{tempMr, tempMr}),
+      /*narep=*/
+      cudf::string_scalar(
+          "",
+          /*is_valid=*/false,
+          stream,
+          cudf::memory_resources{tempMr, tempMr}),
+      cudf::strings::separator_on_nulls::YES,
+      stream,
+      cudf::memory_resources{mr, tempMr});
+}
+
+} // namespace
 
 class CastFunction : public CudfFunction {
  public:
@@ -709,6 +950,12 @@ class CastFunction : public CudfFunction {
       }
       return;
     }
+    temporalToVarchar_ =
+        isTemporalToVarcharCastEnabled(sourceType, expr->type());
+    if (temporalToVarchar_) {
+      isDate_ = sourceType->isDate();
+      return;
+    }
     const auto sourceCudfType = cudf_velox::veloxToCudfDataType(sourceType);
     VELOX_CHECK(
         cudf::is_supported_cast(sourceCudfType, targetCudfType_),
@@ -725,7 +972,10 @@ class CastFunction : public CudfFunction {
     if (fromVarchar_) {
       return castFromVarchar(inputCol, stream, mr);
     }
-    return cudf::cast(inputCol, targetCudfType_, stream, mr);
+    if (temporalToVarchar_) {
+      return castTemporalToVarchar(inputCol, isDate_, stream, mr);
+    }
+    return cudf::cast(inputCol, targetCudfType_, stream, withTempMr(mr));
   }
 
  private:
@@ -754,7 +1004,7 @@ class CastFunction : public CudfFunction {
                {},
                std::nullopt,
                stream,
-               mr)
+               withTempMr(mr))
         ->release();
   }
 
@@ -798,14 +1048,14 @@ class CastFunction : public CudfFunction {
               std::string(kFloatingPointCastTrimCharacters),
               true,
               stream,
-              tempMr),
+              cudf::memory_resources{tempMr, tempMr}),
           stream,
-          tempMr);
+          cudf::memory_resources{tempMr, tempMr});
       values = cudf::strings::to_floats(
           cudf::strings_column_view(stripped->view()),
           targetCudfType_,
           stream,
-          mr);
+          cudf::memory_resources{mr, tempMr});
     } else {
       auto columns = transformStrings(
           integralUdf_, input, {targetCudfType_, boolType}, stream, mr);
@@ -818,8 +1068,8 @@ class CastFunction : public CudfFunction {
       // false and a null alike, so a null input stays NULL as well. A count
       // of zero means every input row spelled a value, and 'values' stays as
       // it is.
-      auto [nullMask, nullCount] =
-          cudf::bools_to_mask(valid->view(), stream, mr);
+      auto [nullMask, nullCount] = cudf::bools_to_mask(
+          valid->view(), stream, cudf::memory_resources{mr, tempMr});
       if (nullCount > 0) {
         values->set_null_mask(std::move(*nullMask), nullCount);
       }
@@ -829,17 +1079,18 @@ class CastFunction : public CudfFunction {
     // The rows whose string spells no value; a null input is not one of them.
     auto invalid = cudf::binary_operation(
         valid->view(),
-        cudf::numeric_scalar<bool>(false, true, stream, tempMr),
+        cudf::numeric_scalar<bool>(
+            false, true, stream, cudf::memory_resources{tempMr, tempMr}),
         cudf::binary_operator::NULL_EQUALS,
         boolType,
         stream,
-        tempMr);
+        cudf::memory_resources{tempMr, tempMr});
     auto anyInvalid = cudf::reduce(
         invalid->view(),
         *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
         boolType,
         stream,
-        tempMr);
+        cudf::memory_resources{tempMr, tempMr});
     const auto* anyInvalidScalar =
         static_cast<const cudf::numeric_scalar<bool>*>(anyInvalid.get());
     if (!anyInvalidScalar->is_valid(stream) ||
@@ -848,9 +1099,15 @@ class CastFunction : public CudfFunction {
     }
     // Name the first offending string, as the CPU cast does.
     auto invalidStrings = cudf::apply_retention_mask(
-        cudf::table_view({input}), invalid->view(), stream, tempMr);
-    auto first =
-        cudf::get_element(invalidStrings->view().column(0), 0, stream, tempMr);
+        cudf::table_view({input}),
+        invalid->view(),
+        stream,
+        cudf::memory_resources{tempMr, tempMr});
+    auto first = cudf::get_element(
+        invalidStrings->view().column(0),
+        0,
+        stream,
+        cudf::memory_resources{tempMr, tempMr});
     VELOX_USER_FAIL(
         "Cannot cast VARCHAR '{}' to {}.",
         static_cast<const cudf::string_scalar*>(first.get())->to_string(stream),
@@ -860,6 +1117,11 @@ class CastFunction : public CudfFunction {
   cudf::data_type targetCudfType_;
   // Set when the source is VARCHAR.
   bool fromVarchar_{false};
+  // Set when eval() formats a DATE or TIMESTAMP as text itself, which
+  // cudf::cast cannot, and whether that source is the DATE: a TIMESTAMP a
+  // reader stores at day resolution shares cuDF's TIMESTAMP_DAYS with it.
+  bool temporalToVarchar_{false};
+  bool isDate_{false};
   bool isTryCast_{false};
   std::string targetTypeName_;
   // The kernel casting strings to the integral target type.
@@ -880,22 +1142,7 @@ class CardinalityFunction : public CudfFunction {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
-    return cudf::lists::count_elements(inputCol, stream, mr);
-  }
-};
-
-class IsNullFunction : public CudfFunction {
- public:
-  explicit IsNullFunction(const core::TypedExprPtr& expr) {
-    VELOX_CHECK_EQ(expr->inputs().size(), 1, "is_null expects 1 input");
-  }
-
-  ColumnOrView eval(
-      std::vector<ColumnOrView>& inputColumns,
-      cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
-    VELOX_CHECK_EQ(inputColumns.size(), 1, "is_null expects 1 input");
-    return cudf::is_null(asView(inputColumns[0]), stream, mr);
+    return cudf::lists::count_elements(inputCol, stream, withTempMr(mr));
   }
 };
 
@@ -910,7 +1157,7 @@ class IsNotNullFunction : public CudfFunction {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
     VELOX_CHECK_EQ(inputColumns.size(), 1, "isnotnull expects 1 input");
-    return cudf::is_valid(asView(inputColumns[0]), stream, mr);
+    return cudf::is_valid(asView(inputColumns[0]), stream, withTempMr(mr));
   }
 };
 
@@ -965,10 +1212,21 @@ __device__ void velox_round_double(
   const double truncated = trunc(number);
   const double fraction = number - truncated;
   if (fraction == 0.0) { *out = number; return; }
+  const double scaled = number * factor;
+  // 2^52 is the reciprocal of DOUBLE epsilon.
+  if (isfinite(factor) && fabs(scaled) >= 0x1p52) {
+    // Decrementing the bits of a finite, nonzero value moves toward zero.
+    const double spacing = fabs(
+        number - __longlong_as_double(__double_as_longlong(number) - 1));
+    if (spacing * factor > 1) {
+      *out = number;
+      return;
+    }
+  }
   // Threshold matches Velox CPU: for small magnitudes the factor-multiply
   // path has less precision loss than the truncate + fraction path.
   if (fabs(number) < 17592186044415.0) {
-    *out = round(number * factor) / factor;
+    *out = round(scaled) / factor;
     return;
   }
   const double roundedFractions = round(fraction * factor) / factor;
@@ -1011,12 +1269,16 @@ __device__ void velox_round_double(
           {},
           std::nullopt,
           stream,
-          mr);
+          withTempMr(mr));
       return std::move(transformed->release().front());
     }
 
     return cudf::round_decimal(
-        inputCol, scale_, cudf::rounding_method::HALF_UP, stream, mr);
+        inputCol,
+        scale_,
+        cudf::rounding_method::HALF_UP,
+        stream,
+        withTempMr(mr));
   }
 
  private:
@@ -1048,7 +1310,7 @@ std::unique_ptr<cudf::column> finalizeDecimalDivision(
   if (result->type() == resultType) {
     return result;
   }
-  return cudf::cast(result->view(), resultType, stream, mr);
+  return cudf::cast(result->view(), resultType, stream, withTempMr(mr));
 }
 
 class BinaryFunction : public CudfFunction {
@@ -1103,13 +1365,13 @@ class BinaryFunction : public CudfFunction {
           if (lhsView.type().id() == cudf::type_id::DECIMAL64) {
             auto castType = cudf::data_type{
                 cudf::type_id::DECIMAL128, lhsView.type().scale()};
-            lhsCast = cudf::cast(lhsView, castType, stream, mr);
+            lhsCast = cudf::cast(lhsView, castType, stream, withTempMr(mr));
             lhsView = lhsCast->view();
           }
           if (rhsView.type().id() == cudf::type_id::DECIMAL64) {
             auto castType = cudf::data_type{
                 cudf::type_id::DECIMAL128, rhsView.type().scale()};
-            rhsCast = cudf::cast(rhsView, castType, stream, mr);
+            rhsCast = cudf::cast(rhsView, castType, stream, withTempMr(mr));
             rhsView = rhsCast->view();
           }
         }
@@ -1137,15 +1399,16 @@ class BinaryFunction : public CudfFunction {
         std::unique_ptr<cudf::column> lhsCast;
         std::unique_ptr<cudf::column> rhsCast;
         if (lhsView.type() != targetType) {
-          lhsCast = cudf::cast(lhsView, targetType, stream, mr);
+          lhsCast = cudf::cast(lhsView, targetType, stream, withTempMr(mr));
           lhsView = lhsCast->view();
         }
         if (rhsView.type() != targetType) {
-          rhsCast = cudf::cast(rhsView, targetType, stream, mr);
+          rhsCast = cudf::cast(rhsView, targetType, stream, withTempMr(mr));
           rhsView = rhsCast->view();
         }
         // @TODO Check for divide-by-zero as in the DECIMAL case above?
-        return cudf::binary_operation(lhsView, rhsView, op_, type_, stream, mr);
+        return cudf::binary_operation(
+            lhsView, rhsView, op_, type_, stream, withTempMr(mr));
       }
       if (cudf::is_fixed_point(type_)) {
         if (op_ == cudf::binary_operator::ADD ||
@@ -1163,7 +1426,8 @@ class BinaryFunction : public CudfFunction {
         }
       }
       // @TODO Check for divide-by-zero as in the DECIMAL case above?
-      return cudf::binary_operation(lhsView, rhsView, op_, type_, stream, mr);
+      return cudf::binary_operation(
+          lhsView, rhsView, op_, type_, stream, withTempMr(mr));
     } else if (left_ == nullptr) {
       if (op_ == cudf::binary_operator::DIV && cudf::is_fixed_point(type_)) {
         if (decimalScalarIsZero(*right_, stream)) {
@@ -1178,7 +1442,7 @@ class BinaryFunction : public CudfFunction {
               lhsView,
               cudf::data_type{workingType.id(), lhsView.type().scale()},
               stream,
-              mr);
+              withTempMr(mr));
           lhsView = lhsCast->view();
         }
         auto lhsScale = -lhsView.type().scale();
@@ -1203,15 +1467,16 @@ class BinaryFunction : public CudfFunction {
             cudf::data_type{targetTypeId, numeric::scale_type{-targetScale}};
         std::unique_ptr<cudf::column> lhsCast;
         if (lhsView.type() != targetType) {
-          lhsCast = cudf::cast(lhsView, targetType, stream, mr);
+          lhsCast = cudf::cast(lhsView, targetType, stream, withTempMr(mr));
           lhsView = lhsCast->view();
         }
         if (right_->type() != targetType) {
           auto rhsScalar = castDecimalScalar(*right_, targetType, stream, mr);
           return cudf::binary_operation(
-              lhsView, *rhsScalar, op_, type_, stream, mr);
+              lhsView, *rhsScalar, op_, type_, stream, withTempMr(mr));
         }
-        return cudf::binary_operation(lhsView, *right_, op_, type_, stream, mr);
+        return cudf::binary_operation(
+            lhsView, *right_, op_, type_, stream, withTempMr(mr));
       }
       if (cudf::is_fixed_point(type_)) {
         if (op_ == cudf::binary_operator::ADD ||
@@ -1225,7 +1490,7 @@ class BinaryFunction : public CudfFunction {
         }
       }
       return cudf::binary_operation(
-          asView(inputColumns[0]), *right_, op_, type_, stream, mr);
+          asView(inputColumns[0]), *right_, op_, type_, stream, withTempMr(mr));
     }
     if (op_ == cudf::binary_operator::DIV && cudf::is_fixed_point(type_)) {
       auto rhsView = asView(inputColumns[0]);
@@ -1237,7 +1502,7 @@ class BinaryFunction : public CudfFunction {
             rhsView,
             cudf::data_type{workingType.id(), rhsView.type().scale()},
             stream,
-            mr);
+            withTempMr(mr));
         rhsView = rhsCast->view();
       }
       auto lhsScale = -left_->type().scale();
@@ -1262,15 +1527,16 @@ class BinaryFunction : public CudfFunction {
           cudf::data_type{targetTypeId, numeric::scale_type{-targetScale}};
       std::unique_ptr<cudf::column> rhsCast;
       if (rhsView.type() != targetType) {
-        rhsCast = cudf::cast(rhsView, targetType, stream, mr);
+        rhsCast = cudf::cast(rhsView, targetType, stream, withTempMr(mr));
         rhsView = rhsCast->view();
       }
       if (left_->type() != targetType) {
         auto lhsScalar = castDecimalScalar(*left_, targetType, stream, mr);
         return cudf::binary_operation(
-            *lhsScalar, rhsView, op_, type_, stream, mr);
+            *lhsScalar, rhsView, op_, type_, stream, withTempMr(mr));
       }
-      return cudf::binary_operation(*left_, rhsView, op_, type_, stream, mr);
+      return cudf::binary_operation(
+          *left_, rhsView, op_, type_, stream, withTempMr(mr));
     }
     if (cudf::is_fixed_point(type_)) {
       if (op_ == cudf::binary_operator::ADD ||
@@ -1283,7 +1549,8 @@ class BinaryFunction : public CudfFunction {
             *left_, rhsView, op_, type_, decimalPrecision_, stream, mr);
       }
     }
-    return cudf::binary_operation(*left_, rhsView, op_, type_, stream, mr);
+    return cudf::binary_operation(
+        *left_, rhsView, op_, type_, stream, withTempMr(mr));
   }
 
  private:
@@ -1349,7 +1616,7 @@ class LogicalFunction : public CudfFunction {
     // columns if not all the inputs are literals.
     if (shortCircuitScalar_) {
       return cudf::make_column_from_scalar(
-          *shortCircuitScalar_, rowCount, stream, mr);
+          *shortCircuitScalar_, rowCount, stream, withTempMr(mr));
     }
 
     // Now build the vector of actual operands, each of which is either a
@@ -1380,7 +1647,7 @@ class LogicalFunction : public CudfFunction {
       const auto& only = operands[0];
       if (only.scalar) {
         return cudf::make_column_from_scalar(
-            *only.scalar, rowCount, stream, mr);
+            *only.scalar, rowCount, stream, withTempMr(mr));
       }
       return ColumnOrView(only.column);
     }
@@ -1395,28 +1662,38 @@ class LogicalFunction : public CudfFunction {
       // This case may still happen even in the case where a short-circuit
       // result was not determined in the constructor, for example, if the
       // inputs are 'true OR true' or 'false AND false'.
-      auto tmp =
-          cudf::make_column_from_scalar(*left.scalar, rowCount, stream, mr);
+      auto tmp = cudf::make_column_from_scalar(
+          *left.scalar, rowCount, stream, withTempMr(mr));
       result = cudf::binary_operation(
-          tmp->view(), *right.scalar, op_, kBoolType, stream, mr);
+          tmp->view(), *right.scalar, op_, kBoolType, stream, withTempMr(mr));
     } else if (left.scalar) {
       result = cudf::binary_operation(
-          *left.scalar, right.column, op_, kBoolType, stream, mr);
+          *left.scalar, right.column, op_, kBoolType, stream, withTempMr(mr));
     } else if (right.scalar) {
       result = cudf::binary_operation(
-          left.column, *right.scalar, op_, kBoolType, stream, mr);
+          left.column, *right.scalar, op_, kBoolType, stream, withTempMr(mr));
     } else {
       result = cudf::binary_operation(
-          left.column, right.column, op_, kBoolType, stream, mr);
+          left.column, right.column, op_, kBoolType, stream, withTempMr(mr));
     }
     for (size_t i = 2; i < operands.size(); ++i) {
       const auto& next = operands[i];
       if (next.scalar) {
         result = cudf::binary_operation(
-            result->view(), *next.scalar, op_, kBoolType, stream, mr);
+            result->view(),
+            *next.scalar,
+            op_,
+            kBoolType,
+            stream,
+            withTempMr(mr));
       } else {
         result = cudf::binary_operation(
-            result->view(), next.column, op_, kBoolType, stream, mr);
+            result->view(),
+            next.column,
+            op_,
+            kBoolType,
+            stream,
+            withTempMr(mr));
       }
     }
     return result;
@@ -1448,7 +1725,8 @@ class UnaryFunction : public CudfFunction {
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    return cudf::unary_operation(asView(inputColumns[0]), op_, stream, mr);
+    return cudf::unary_operation(
+        asView(inputColumns[0]), op_, stream, withTempMr(mr));
   }
 
  private:
@@ -1488,7 +1766,7 @@ class BetweenFunction : public CudfFunction {
           cudf::binary_operator::GREATER_EQUAL,
           kBoolType,
           stream,
-          mr);
+          withTempMr(mr));
     } else {
       geResultColumn = cudf::binary_operation(
           asView(inputColumns[0]),
@@ -1496,7 +1774,7 @@ class BetweenFunction : public CudfFunction {
           cudf::binary_operator::GREATER_EQUAL,
           kBoolType,
           stream,
-          mr);
+          withTempMr(mr));
     }
     if (maxLiteral_) {
       leResultColumn = cudf::binary_operation(
@@ -1505,7 +1783,7 @@ class BetweenFunction : public CudfFunction {
           cudf::binary_operator::LESS_EQUAL,
           kBoolType,
           stream,
-          mr);
+          withTempMr(mr));
     } else {
       leResultColumn = cudf::binary_operation(
           asView(inputColumns[0]),
@@ -1513,7 +1791,7 @@ class BetweenFunction : public CudfFunction {
           cudf::binary_operator::LESS_EQUAL,
           kBoolType,
           stream,
-          mr);
+          withTempMr(mr));
     }
     return cudf::binary_operation(
         geResultColumn->view(),
@@ -1521,7 +1799,7 @@ class BetweenFunction : public CudfFunction {
         cudf::binary_operator::LOGICAL_AND,
         kBoolType,
         stream,
-        mr);
+        withTempMr(mr));
   }
 
  private:
@@ -1588,7 +1866,8 @@ class GreatestLeastFunction : public CudfFunction {
       rmm::device_async_resource_ref mr) const override {
     // All inputs were constant -- return the pre-folded scalar as a column.
     if (order_.empty()) {
-      return cudf::make_column_from_scalar(*foldedScalar_, 1, stream, mr);
+      return cudf::make_column_from_scalar(
+          *foldedScalar_, 1, stream, withTempMr(mr));
     }
 
     // Accumulate across column inputs.
@@ -1597,15 +1876,20 @@ class GreatestLeastFunction : public CudfFunction {
       cudf::column_view lhs =
           result ? result->view() : asView(inputColumns[order_[0]]);
       result = cudf::binary_operation(
-          lhs, asView(inputColumns[order_[i]]), op_, type_, stream, mr);
+          lhs,
+          asView(inputColumns[order_[i]]),
+          op_,
+          type_,
+          stream,
+          withTempMr(mr));
     }
 
     // Apply the folded constant as a final (column, scalar) operation.
     if (foldedScalar_) {
       cudf::column_view lhs =
           result ? result->view() : asView(inputColumns[order_[0]]);
-      result =
-          cudf::binary_operation(lhs, *foldedScalar_, op_, type_, stream, mr);
+      result = cudf::binary_operation(
+          lhs, *foldedScalar_, op_, type_, stream, withTempMr(mr));
     }
     return result;
   }
@@ -1676,7 +1960,8 @@ class SwitchFunction : public CudfFunction {
     std::unique_ptr<cudf::scalar> nullElse;
     const auto* right = right_.get();
     if (!hasElseClause_) {
-      nullElse = cudf::make_default_constructed_scalar(resultType_, stream, mr);
+      nullElse = cudf::make_default_constructed_scalar(
+          resultType_, stream, withTempMr(mr));
       right = nullElse.get();
     }
     if (left_ == nullptr && right == nullptr) {
@@ -1685,17 +1970,25 @@ class SwitchFunction : public CudfFunction {
           asView(inputColumns[2]),
           asView(inputColumns[0]),
           stream,
-          mr);
+          withTempMr(mr));
     } else if (left_ == nullptr) {
       return cudf::copy_if_else(
-          asView(inputColumns[1]), *right, asView(inputColumns[0]), stream, mr);
+          asView(inputColumns[1]),
+          *right,
+          asView(inputColumns[0]),
+          stream,
+          withTempMr(mr));
     } else if (right == nullptr) {
       return cudf::copy_if_else(
-          *left_, asView(inputColumns[1]), asView(inputColumns[0]), stream, mr);
+          *left_,
+          asView(inputColumns[1]),
+          asView(inputColumns[0]),
+          stream,
+          withTempMr(mr));
     }
     // right != null and left != null
     return cudf::copy_if_else(
-        *left_, *right, asView(inputColumns[0]), stream, mr);
+        *left_, *right, asView(inputColumns[0]), stream, withTempMr(mr));
   }
 
  private:
@@ -1739,7 +2032,8 @@ class CoalesceFunction : public CudfFunction {
         VELOX_NYI("coalesce with only literal inputs is not supported");
       }
       auto size = asView(inputColumns[0]).size();
-      return cudf::make_column_from_scalar(*literalScalar_, size, stream, mr);
+      return cudf::make_column_from_scalar(
+          *literalScalar_, size, stream, withTempMr(mr));
     }
 
     VELOX_CHECK(
@@ -1756,11 +2050,12 @@ class CoalesceFunction : public CudfFunction {
     size_t stop = std::min(numColumnsBeforeLiteral_, inputColumns.size());
     for (size_t i = 1; i < stop && asView(result).has_nulls(); ++i) {
       result = cudf::replace_nulls(
-          asView(result), asView(inputColumns[i]), stream, mr);
+          asView(result), asView(inputColumns[i]), stream, withTempMr(mr));
     }
 
     if (literalScalar_ && asView(result).has_nulls()) {
-      result = cudf::replace_nulls(asView(result), *literalScalar_, stream, mr);
+      result = cudf::replace_nulls(
+          asView(result), *literalScalar_, stream, withTempMr(mr));
     }
 
     return result;
@@ -1787,7 +2082,7 @@ class ExtractComponentFunction : public CudfFunction {
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     return cudf::datetime::extract_datetime_component(
-        inputCol, component_, stream, mr);
+        inputCol, component_, stream, withTempMr(mr));
   }
 
  private:
@@ -1802,7 +2097,8 @@ struct ExtractComponentFactory {
   std::shared_ptr<CudfFunction> operator()(
       const std::string&,
       const core::TypedExprPtr& expr,
-      memory::MemoryPool*) const {
+      memory::MemoryPool*,
+      const core::QueryConfig&) const {
     return std::make_shared<ExtractComponentFunction>(expr, component);
   }
 };
@@ -1819,7 +2115,7 @@ class QuarterFunction : public CudfFunction {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
-    return cudf::datetime::extract_quarter(inputCol, stream, mr);
+    return cudf::datetime::extract_quarter(inputCol, stream, withTempMr(mr));
   }
 };
 
@@ -1835,7 +2131,7 @@ class DayOfYearFunction : public CudfFunction {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
-    return cudf::datetime::day_of_year(inputCol, stream, mr);
+    return cudf::datetime::day_of_year(inputCol, stream, withTempMr(mr));
   }
 };
 
@@ -1852,12 +2148,12 @@ class WeekFunction : public CudfFunction {
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     auto weekStrings = cudf::strings::from_timestamps(
-        inputCol, "%V", cudf::strings_column_view{}, stream, mr);
+        inputCol, "%V", cudf::strings_column_view{}, stream, withTempMr(mr));
     return cudf::strings::to_integers(
         cudf::strings_column_view(weekStrings->view()),
         cudf::data_type(cudf::type_id::INT32),
         stream,
-        mr);
+        withTempMr(mr));
   }
 };
 
@@ -1876,12 +2172,12 @@ class YearOfWeekFunction : public CudfFunction {
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
     auto yearStrings = cudf::strings::from_timestamps(
-        inputCol, "%G", cudf::strings_column_view{}, stream, mr);
+        inputCol, "%G", cudf::strings_column_view{}, stream, withTempMr(mr));
     return cudf::strings::to_integers(
         cudf::strings_column_view(yearStrings->view()),
         cudf::data_type(cudf::type_id::INT32),
         stream,
-        mr);
+        withTempMr(mr));
   }
 };
 
@@ -1897,7 +2193,7 @@ class LengthFunction : public CudfFunction {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
-    return cudf::strings::count_characters(inputCol, stream, mr);
+    return cudf::strings::count_characters(inputCol, stream, withTempMr(mr));
   }
 };
 
@@ -1913,7 +2209,7 @@ class LowerFunction : public CudfFunction {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
-    return cudf::strings::to_lower(inputCol, stream, mr);
+    return cudf::strings::to_lower(inputCol, stream, withTempMr(mr));
   }
 };
 
@@ -1929,7 +2225,7 @@ class UpperFunction : public CudfFunction {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
     auto inputCol = asView(inputColumns[0]);
-    return cudf::strings::to_upper(inputCol, stream, mr);
+    return cudf::strings::to_upper(inputCol, stream, withTempMr(mr));
   }
 };
 
@@ -1981,18 +2277,24 @@ class ReplaceFunction : public CudfFunction {
     // replace(x, NULL, y) and replace(x, s, NULL) are NULL for every row.
     // Match Velox null propagation by producing an all-null varchar column.
     if (searchIsNull_ || replacementIsNull_) {
-      cudf::string_scalar nullString("", false, stream, mr);
+      cudf::string_scalar nullString("", false, stream, withTempMr(mr));
       return cudf::make_column_from_scalar(
-          nullString, inputCol.size(), stream, mr);
+          nullString, inputCol.size(), stream, withTempMr(mr));
     }
 
     const cudf::strings_column_view stringsView(inputCol);
-    cudf::string_scalar searchScalar(search_, true, stream, mr);
-    cudf::string_scalar replacementScalar(replacement_, true, stream, mr);
+    cudf::string_scalar searchScalar(search_, true, stream, withTempMr(mr));
+    cudf::string_scalar replacementScalar(
+        replacement_, true, stream, withTempMr(mr));
     // maxrepl == -1 replaces all occurrences. Nulls in the input column
     // propagate to a null result.
     return cudf::strings::replace(
-        stringsView, searchScalar, replacementScalar, -1, stream, mr);
+        stringsView,
+        searchScalar,
+        replacementScalar,
+        -1,
+        stream,
+        withTempMr(mr));
   }
 
  private:
@@ -2076,9 +2378,10 @@ class LikeFunction : public CudfFunction {
     std::unique_ptr<cudf::column> inputColumnHolder;
     cudf::column_view inputCol;
     if (inputIsConstant_) {
-      cudf::string_scalar inputScalar(input_, !inputIsNull_, stream, mr);
+      cudf::string_scalar inputScalar(
+          input_, !inputIsNull_, stream, withTempMr(mr));
       inputColumnHolder = cudf::make_column_from_scalar(
-          inputScalar, outputRowCount, stream, mr);
+          inputScalar, outputRowCount, stream, withTempMr(mr));
       inputCol = inputColumnHolder->view();
     } else {
       inputCol = asView(inputColumns[nextInput++]);
@@ -2087,9 +2390,10 @@ class LikeFunction : public CudfFunction {
     auto makeAllNullResult = [&]() {
       // Match Velox CPU null propagation for constant null pattern/escape
       // inputs by producing a fully null boolean column.
-      auto nullScalar = cudf::numeric_scalar<bool>(false, false, stream, mr);
+      auto nullScalar =
+          cudf::numeric_scalar<bool>(false, false, stream, withTempMr(mr));
       return cudf::make_column_from_scalar(
-          nullScalar, inputCol.size(), stream, mr);
+          nullScalar, inputCol.size(), stream, withTempMr(mr));
     };
 
     if (patternIsConstant_ && patternIsNull_) {
@@ -2110,7 +2414,8 @@ class LikeFunction : public CudfFunction {
       if (hasEscape_) {
         validateConstantPattern(pattern_, escapeChar);
       }
-      return cudf::strings::like(inputCol, pattern_, escape_, stream, mr);
+      return cudf::strings::like(
+          inputCol, pattern_, escape_, stream, withTempMr(mr));
     }
 
     auto patternCol = asView(inputColumns[nextInput]);
@@ -2124,15 +2429,15 @@ class LikeFunction : public CudfFunction {
       // libcudf rejects null pattern rows for column/column LIKE. Replace them
       // only for the LIKE call after validation so the temporary column
       // overlaps less with the validation intermediates above.
-      cudf::string_scalar emptyPattern("", true, stream, mr);
+      cudf::string_scalar emptyPattern("", true, stream, withTempMr(mr));
       sanitizedPatternHolder =
-          cudf::replace_nulls(patternCol, emptyPattern, stream, mr);
+          cudf::replace_nulls(patternCol, emptyPattern, stream, withTempMr(mr));
       sanitizedPattern = sanitizedPatternHolder->view();
     }
 
-    cudf::string_scalar escapeScalar(escape_, true, stream, mr);
+    cudf::string_scalar escapeScalar(escape_, true, stream, withTempMr(mr));
     auto result = cudf::strings::like(
-        inputCol, sanitizedPattern, escapeScalar, stream, mr);
+        inputCol, sanitizedPattern, escapeScalar, stream, withTempMr(mr));
     sanitizedPatternHolder.reset();
     // Velox returns null if either the input or pattern row is null. cuDF
     // already propagated input nulls into the result, so only merge the pattern
@@ -2202,11 +2507,11 @@ std::unique_ptr<cudf::column> LikeFunction::makeEscapeTargetsColumn(
   // strip them before checking whether any invalid escape usage remains. This
   // keeps cuDF aligned with Velox CPU pattern validation semantics.
   cudf::string_scalar escapedEscapeScalar(
-      std::string(2, escape), true, stream, mr);
+      std::string(2, escape), true, stream, withTempMr(mr));
   cudf::string_scalar escapedPercentScalar(
-      std::string(1, escape) + '%', true, stream, mr);
+      std::string(1, escape) + '%', true, stream, withTempMr(mr));
   cudf::string_scalar escapedUnderscoreScalar(
-      std::string(1, escape) + '_', true, stream, mr);
+      std::string(1, escape) + '_', true, stream, withTempMr(mr));
   auto escapedEscapeView = escapedEscapeScalar.value(stream);
   auto escapedPercentView = escapedPercentScalar.value(stream);
   auto escapedUnderscoreView = escapedUnderscoreScalar.value(stream);
@@ -2218,7 +2523,7 @@ std::unique_ptr<cudf::column> LikeFunction::makeEscapeTargetsColumn(
       cudf::device_span<cudf::string_view const>{deviceTargetViews},
       cudf::string_view{nullptr, 0},
       stream,
-      mr);
+      withTempMr(mr));
   // The temporary scalars and string_view array above back async work used to
   // build the output column, so wait for the stream before returning.
   stream.sync();
@@ -2228,9 +2533,9 @@ std::unique_ptr<cudf::column> LikeFunction::makeEscapeTargetsColumn(
 std::unique_ptr<cudf::column> LikeFunction::makeEscapeReplacementsColumn(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  cudf::string_scalar emptyString("", true, stream, mr);
+  cudf::string_scalar emptyString("", true, stream, withTempMr(mr));
   auto replacementsColumn =
-      cudf::make_column_from_scalar(emptyString, 1, stream, mr);
+      cudf::make_column_from_scalar(emptyString, 1, stream, withTempMr(mr));
   // make_column_from_scalar(string_scalar) reads the scalar's device string
   // data asynchronously, so keep the scalar alive until the stream completes.
   stream.sync();
@@ -2253,12 +2558,15 @@ void LikeFunction::validatePatternColumn(
       cudf::strings_column_view(targetsColumn_->view()),
       cudf::strings_column_view(replacementsColumn_->view()),
       stream,
-      mr);
+      withTempMr(mr));
 
   auto escapeScalar =
-      cudf::string_scalar(std::string(1, escape), true, stream, mr);
+      cudf::string_scalar(std::string(1, escape), true, stream, withTempMr(mr));
   auto hasDanglingEscape = cudf::strings::contains(
-      cudf::strings_column_view(normalized->view()), escapeScalar, stream, mr);
+      cudf::strings_column_view(normalized->view()),
+      escapeScalar,
+      stream,
+      withTempMr(mr));
   normalized.reset();
 
   auto anyAggregation = cudf::make_any_aggregation<cudf::reduce_aggregation>();
@@ -2267,7 +2575,7 @@ void LikeFunction::validatePatternColumn(
       *anyAggregation,
       cudf::data_type{cudf::type_id::BOOL8},
       stream,
-      mr);
+      withTempMr(mr));
   hasDanglingEscape.reset();
 
   auto const& invalidBool =
@@ -2327,9 +2635,10 @@ class StringPatternPredicateFunction : public CudfFunction {
     std::unique_ptr<cudf::column> inputColumnHolder;
     cudf::column_view inputCol;
     if (inputIsConstant_) {
-      cudf::string_scalar inputScalar(input_, !inputIsNull_, stream, mr);
-      inputColumnHolder =
-          cudf::make_column_from_scalar(inputScalar, rowCount, stream, mr);
+      cudf::string_scalar inputScalar(
+          input_, !inputIsNull_, stream, withTempMr(mr));
+      inputColumnHolder = cudf::make_column_from_scalar(
+          inputScalar, rowCount, stream, withTempMr(mr));
       inputCol = inputColumnHolder->view();
     } else {
       inputCol = asView(inputColumns[nextInput++]);
@@ -2337,11 +2646,12 @@ class StringPatternPredicateFunction : public CudfFunction {
 
     if (patternIsConstant_) {
       if (patternIsNull_) {
-        auto nullScalar = cudf::numeric_scalar<bool>(false, false, stream, mr);
+        auto nullScalar =
+            cudf::numeric_scalar<bool>(false, false, stream, withTempMr(mr));
         return cudf::make_column_from_scalar(
-            nullScalar, inputCol.size(), stream, mr);
+            nullScalar, inputCol.size(), stream, withTempMr(mr));
       }
-      cudf::string_scalar patternScalar(pattern_, true, stream, mr);
+      cudf::string_scalar patternScalar(pattern_, true, stream, withTempMr(mr));
       return evaluateMatch(inputCol, patternScalar, stream, mr);
     }
 
@@ -2387,7 +2697,8 @@ class StartswithFunction : public StringPatternPredicateFunction {
       cudf::string_scalar const& patternScalar,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    return cudf::strings::starts_with(inputCol, patternScalar, stream, mr);
+    return cudf::strings::starts_with(
+        inputCol, patternScalar, stream, withTempMr(mr));
   }
 
   std::unique_ptr<cudf::column> evaluateMatch(
@@ -2395,7 +2706,8 @@ class StartswithFunction : public StringPatternPredicateFunction {
       cudf::column_view patternCol,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    return cudf::strings::starts_with(inputCol, patternCol, stream, mr);
+    return cudf::strings::starts_with(
+        inputCol, patternCol, stream, withTempMr(mr));
   }
 };
 
@@ -2410,7 +2722,8 @@ class EndswithFunction : public StringPatternPredicateFunction {
       cudf::string_scalar const& patternScalar,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    return cudf::strings::ends_with(inputCol, patternScalar, stream, mr);
+    return cudf::strings::ends_with(
+        inputCol, patternScalar, stream, withTempMr(mr));
   }
 
   std::unique_ptr<cudf::column> evaluateMatch(
@@ -2418,7 +2731,8 @@ class EndswithFunction : public StringPatternPredicateFunction {
       cudf::column_view patternCol,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    return cudf::strings::ends_with(inputCol, patternCol, stream, mr);
+    return cudf::strings::ends_with(
+        inputCol, patternCol, stream, withTempMr(mr));
   }
 };
 
@@ -2433,7 +2747,8 @@ class ContainsFunction : public StringPatternPredicateFunction {
       cudf::string_scalar const& patternScalar,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    return cudf::strings::contains(inputCol, patternScalar, stream, mr);
+    return cudf::strings::contains(
+        inputCol, patternScalar, stream, withTempMr(mr));
   }
 
   std::unique_ptr<cudf::column> evaluateMatch(
@@ -2441,7 +2756,8 @@ class ContainsFunction : public StringPatternPredicateFunction {
       cudf::column_view patternCol,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const override {
-    return cudf::strings::contains(inputCol, patternCol, stream, mr);
+    return cudf::strings::contains(
+        inputCol, patternCol, stream, withTempMr(mr));
   }
 };
 
@@ -2491,23 +2807,23 @@ class ConcatFunction : public CudfFunction {
       } else {
         // Create a column of the literal repeated for the entire output size.
         auto const& literal = it->second;
-        cudf::string_scalar scalar(literal, true, stream, mr);
-        auto col =
-            cudf::make_column_from_scalar(scalar, outputSize, stream, mr);
+        cudf::string_scalar scalar(literal, true, stream, withTempMr(mr));
+        auto col = cudf::make_column_from_scalar(
+            scalar, outputSize, stream, withTempMr(mr));
         columnViews.push_back(col->view());
         literalColumns.emplace_back(std::move(col));
       }
     }
 
     // Concatenate the columns, nulls as empty strings, no separators.
-    cudf::string_scalar emptyString("", true, stream, mr);
+    cudf::string_scalar emptyString("", true, stream, withTempMr(mr));
     return cudf::strings::concatenate(
         cudf::table_view(columnViews),
         emptyString,
         emptyString,
         cudf::strings::separator_on_nulls::YES,
         stream,
-        mr);
+        withTempMr(mr));
   }
 
  private:
@@ -2533,9 +2849,9 @@ class RowConstructorFunction : public CudfFunction {
         literals_.push_back(nullptr);
       }
     }
-    if (!hasNonLiteralInput) {
-      VELOX_NYI("row_constructor with only literal inputs is not supported");
-    }
+    VELOX_NYI_CHECK(
+        hasNonLiteralInput,
+        "row_constructor with only literal inputs is not supported");
   }
 
   ColumnOrView eval(
@@ -2554,7 +2870,8 @@ class RowConstructorFunction : public CudfFunction {
     for (const auto& literal : literals_) {
       if (literal) {
         children.push_back(
-            cudf::make_column_from_scalar(*literal, outputSize, stream, mr));
+            cudf::make_column_from_scalar(
+                *literal, outputSize, stream, withTempMr(mr)));
       } else {
         VELOX_CHECK_LT(nextInputColumnIndex, inputColumns.size());
         children.push_back(
@@ -2568,12 +2885,9 @@ class RowConstructorFunction : public CudfFunction {
         std::move(children),
         0,
         cudf::create_null_mask(
-            0,
-            cudf::mask_state::UNALLOCATED,
-            stream,
-            cudf::memory_resources{mr, get_temp_mr()}),
+            0, cudf::mask_state::UNALLOCATED, stream, withTempMr(mr)),
         stream,
-        mr);
+        withTempMr(mr));
   }
 
  private:
@@ -2594,7 +2908,7 @@ std::unique_ptr<cudf::column> RowConstructorFunction::makeOwnedColumn(
       [&](auto& value) -> std::unique_ptr<cudf::column> {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, cudf::column_view>) {
-          return std::make_unique<cudf::column>(value, stream, mr);
+          return std::make_unique<cudf::column>(value, stream, withTempMr(mr));
         } else {
           return std::move(value);
         }
@@ -2607,13 +2921,18 @@ bool registerCudfFunction(
     CudfFunctionFactory factory,
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite,
-    CudfCanEvaluate canEvaluate) {
+    CudfCanEvaluate canEvaluate,
+    CudfFailsOnInvalidRow failsOnInvalidRow) {
   auto& registry = getCudfFunctionRegistry();
   if (!overwrite && !registry[name].empty()) {
     return false;
   }
   registry[name].push_back(
-      CudfFunctionSpec{std::move(factory), signatures, std::move(canEvaluate)});
+      CudfFunctionSpec{
+          std::move(factory),
+          signatures,
+          std::move(canEvaluate),
+          std::move(failsOnInvalidRow)});
   return true;
 }
 
@@ -2622,16 +2941,19 @@ void registerCudfFunctions(
     CudfFunctionFactory factory,
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite,
-    CudfCanEvaluate canEvaluate) {
+    CudfCanEvaluate canEvaluate,
+    CudfFailsOnInvalidRow failsOnInvalidRow) {
   for (const auto& name : aliases) {
-    registerCudfFunction(name, factory, signatures, overwrite, canEvaluate);
+    registerCudfFunction(
+        name, factory, signatures, overwrite, canEvaluate, failsOnInvalidRow);
   }
 }
 
 std::shared_ptr<CudfFunction> createCudfFunction(
     const std::string& name,
     const core::TypedExprPtr& expr,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config) {
   auto& registry = getCudfFunctionRegistry();
   auto it = registry.find(name);
   if (it == registry.end()) {
@@ -2644,10 +2966,10 @@ std::shared_ptr<CudfFunction> createCudfFunction(
         !matchCallAgainstSignatures(expr, spec.signatures)) {
       continue;
     }
-    if (spec.canEvaluate && !spec.canEvaluate(expr)) {
+    if (spec.canEvaluate && !spec.canEvaluate(expr, config)) {
       continue;
     }
-    return spec.factory(name, expr, pool);
+    return spec.factory(name, expr, pool, config);
   }
   return nullptr;
 }
@@ -2656,33 +2978,11 @@ bool registerBuiltinFunctions(const std::string& prefix) {
   using exec::FunctionSignatureBuilder;
 
   registerCudfFunction(
-      prefix + "split",
-      [](const std::string&,
-         const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
-        return std::make_shared<SplitFunction>(expr, pool);
-      },
-      {FunctionSignatureBuilder()
-           .returnType("array(varchar)")
-           .argumentType("varchar")
-           .constantArgumentType("varchar")
-           .constantArgumentType("integer")
-           .build(),
-       FunctionSignatureBuilder()
-           .returnType("array(varchar)")
-           .argumentType("varchar")
-           .constantArgumentType("varchar")
-           // cuDF expects cudf::size_type (int32) but we may get bigint from
-           // presto. SplitFunction hacks around this by converting to string
-           // and back
-           .constantArgumentType("bigint")
-           .build()});
-
-  registerCudfFunction(
       prefix + "cardinality",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
         return std::make_shared<CardinalityFunction>(expr);
       },
       {FunctionSignatureBuilder()
@@ -2695,7 +2995,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       "coalesce",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<CoalesceFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -2710,7 +3011,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       "row_constructor",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<RowConstructorFunction>(expr, pool);
       },
       {});
@@ -2719,7 +3021,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       "and",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<LogicalFunction>(
             expr, cudf::binary_operator::NULL_LOGICAL_AND, pool);
       },
@@ -2733,7 +3036,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       "or",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<LogicalFunction>(
             expr, cudf::binary_operator::NULL_LOGICAL_OR, pool);
       },
@@ -2743,11 +3047,16 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .variableArity("boolean")
            .build()});
 
+  registerCudfSpecialForm(
+      {"and", "or"},
+      {.create = ConjunctExpression::create, .operandsCommute = true});
+
   registerCudfFunction(
       "not",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
         return std::make_shared<UnaryFunction>(expr, cudf::unary_operator::NOT);
       },
       {FunctionSignatureBuilder()
@@ -2756,23 +3065,11 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .build()});
 
   registerCudfFunction(
-      "is_null",
-      [](const std::string&,
-         const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
-        return std::make_shared<IsNullFunction>(expr);
-      },
-      {FunctionSignatureBuilder()
-           .typeVariable("T")
-           .returnType("boolean")
-           .argumentType("T")
-           .build()});
-
-  registerCudfFunction(
       "isnotnull",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
         return std::make_shared<IsNotNullFunction>(expr);
       },
       {FunctionSignatureBuilder()
@@ -2785,7 +3082,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "round",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<RoundFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -2881,7 +3179,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       {prefix + "doy", prefix + "day_of_year"},
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
         return std::make_shared<DayOfYearFunction>(expr);
       },
       timestampDateIntegerSignatures);
@@ -2890,14 +3189,18 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       {prefix + "week", prefix + "week_of_year"},
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) { return std::make_shared<WeekFunction>(expr); },
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
+        return std::make_shared<WeekFunction>(expr);
+      },
       timestampDateIntegerSignatures);
 
   registerCudfFunction(
       prefix + "quarter",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
         return std::make_shared<QuarterFunction>(expr);
       },
       timestampDateIntegerSignatures);
@@ -2906,7 +3209,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       {prefix + "yow", prefix + "year_of_week"},
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
         return std::make_shared<YearOfWeekFunction>(expr);
       },
       timestampDateIntegerSignatures);
@@ -2935,7 +3239,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "length",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) {
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
         return std::make_shared<LengthFunction>(expr);
       },
       {FunctionSignatureBuilder()
@@ -2947,7 +3252,10 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "lower",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) { return std::make_shared<LowerFunction>(expr); },
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
+        return std::make_shared<LowerFunction>(expr);
+      },
       {FunctionSignatureBuilder()
            .returnType("varchar")
            .argumentType("varchar")
@@ -2957,7 +3265,10 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "upper",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) { return std::make_shared<UpperFunction>(expr); },
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
+        return std::make_shared<UpperFunction>(expr);
+      },
       {FunctionSignatureBuilder()
            .returnType("varchar")
            .argumentType("varchar")
@@ -2967,7 +3278,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "replace",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<ReplaceFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -2983,7 +3295,7 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .build()},
       /*overwrite=*/true,
       /*canEvaluate=*/
-      [](const core::TypedExprPtr& expr) {
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
         // Decline an empty constant search_str: the expected semantics insert
         // the replacement_str around every character, i.e. replace('abc', '',
         // 'X') → 'XaXbXcX', which cudf::strings::replace does not implement.
@@ -2995,7 +3307,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "like",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<LikeFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -3008,13 +3321,21 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("varchar")
            .argumentType("varchar")
            .constantArgumentType("varchar")
-           .build()});
+           .build()},
+      /*overwrite=*/true,
+      /*canEvaluate=*/nullptr,
+      // A pattern column row that misuses the escape character.
+      [](const core::TypedExprPtr& expr) {
+        return expr->inputs().size() == 3 &&
+            !expr->inputs()[1]->isConstantKind();
+      });
 
   registerCudfFunction(
       prefix + "startswith",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<StartswithFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -3027,7 +3348,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "endswith",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<EndswithFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -3040,7 +3362,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "contains",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<ContainsFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -3053,7 +3376,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "concat",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<ConcatFunction>(expr, pool);
       },
       {FunctionSignatureBuilder()
@@ -3066,7 +3390,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
   // form needs a scalar for the implicit null ELSE.
   auto switchFactory = [](const std::string&,
                           const core::TypedExprPtr& expr,
-                          memory::MemoryPool* pool) {
+                          memory::MemoryPool* pool,
+                          const core::QueryConfig&) {
     return std::make_shared<SwitchFunction>(expr, pool);
   };
   registerCudfFunctions(
@@ -3079,7 +3404,7 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("T")
            .build()},
       /*overwrite=*/true,
-      [](const core::TypedExprPtr& expr) {
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
         return !expr->inputs()[0]->isConstantKind() &&
             supportsImplicitNullElse(expr->type());
       });
@@ -3094,18 +3419,34 @@ bool registerBuiltinFunctions(const std::string& prefix) {
            .argumentType("T")
            .build()},
       /*overwrite=*/true,
-      [](const core::TypedExprPtr& expr) {
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
         return !expr->inputs()[0]->isConstantKind();
       });
+
+  registerCudfSpecialForm(
+      {"switch", "if"},
+      {.create = ConditionalExpression::create,
+       .canEvaluate = ConditionalExpression::canEvaluate});
 
   registerCudfFunctions(
       // No signatures required for cast and try_cast. They are special forms.
       {"try_cast", "cast"},
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool*) { return std::make_shared<CastFunction>(expr); },
+         memory::MemoryPool*,
+         const core::QueryConfig&) {
+        return std::make_shared<CastFunction>(expr);
+      },
       {
           // Cast needs special handling dynamically using cudf.
+      },
+      /*overwrite=*/true,
+      /*canEvaluate=*/nullptr,
+      [](const core::TypedExprPtr& expr) {
+        return isFailingCastFromVarchar(expr) ||
+            (expr->isCastKind() && !expr->inputs().empty() &&
+             isTemporalToVarcharCastEnabled(
+                 expr->inputs()[0]->type(), expr->type()));
       });
 
   //
@@ -3133,7 +3474,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
         [op](
             const std::string&,
             const core::TypedExprPtr& expr,
-            memory::MemoryPool* pool) {
+            memory::MemoryPool* pool,
+            const core::QueryConfig&) {
           return std::make_shared<BinaryFunction>(expr, op, pool);
         },
         {FunctionSignatureBuilder()
@@ -3141,7 +3483,13 @@ bool registerBuiltinFunctions(const std::string& prefix) {
              .argumentType("double")
              .argumentType("double")
              .build(),
-         decimalBinarySignature()});
+         decimalBinarySignature()},
+        /*overwrite=*/true,
+        /*canEvaluate=*/nullptr,
+        // DECIMAL division by zero and overflow.
+        [](const core::TypedExprPtr& expr) {
+          return expr->type()->isDecimal();
+        });
   };
 
   registerBinaryOp(
@@ -3194,7 +3542,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
         [op](
             const std::string&,
             const core::TypedExprPtr& expr,
-            memory::MemoryPool* pool) {
+            memory::MemoryPool* pool,
+            const core::QueryConfig&) {
           return std::make_shared<BinaryFunction>(expr, op, pool);
         },
         comparisonSignatures);
@@ -3227,7 +3576,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
         [op](
             const std::string&,
             const core::TypedExprPtr& expr,
-            memory::MemoryPool*) {
+            memory::MemoryPool*,
+            const core::QueryConfig&) {
           return std::make_shared<UnaryFunction>(expr, op);
         },
         {FunctionSignatureBuilder()
@@ -3288,7 +3638,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "between",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<BetweenFunction>(expr, pool);
       },
       betweenSignatures);
@@ -3301,7 +3652,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "greatest",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<GreatestLeastFunction>(
             expr, cudf::binary_operator::NULL_MAX, pool);
       },
@@ -3322,7 +3674,8 @@ bool registerBuiltinFunctions(const std::string& prefix) {
       prefix + "least",
       [](const std::string&,
          const core::TypedExprPtr& expr,
-         memory::MemoryPool* pool) {
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
         return std::make_shared<GreatestLeastFunction>(
             expr, cudf::binary_operator::NULL_MIN, pool);
       },
@@ -3372,7 +3725,7 @@ std::shared_ptr<FunctionExpression> FunctionExpression::create(
   node->inputRowSchema_ = inputRowSchema;
 
   auto name = exprRegistryName(expr);
-  node->function_ = createCudfFunction(name, expr, pool);
+  node->function_ = createCudfFunction(name, expr, pool, config);
 
   // For nested field accesses on computed ROW values (e.g. dereferencing the
   // result of row_constructor), pre-resolve the child index inside the parent
@@ -3434,7 +3787,8 @@ std::unique_ptr<cudf::column> FunctionExpression::makeStructChildColumn(
           auto const childView =
               cudf::structs_column_view(value).get_sliced_child(
                   childIndex, stream);
-          auto child = std::make_unique<cudf::column>(childView, stream, mr);
+          auto child =
+              std::make_unique<cudf::column>(childView, stream, withTempMr(mr));
           mergeNullSourceNullsIntoResult(*child, value, stream, mr);
           return child;
         } else {
@@ -3458,76 +3812,204 @@ std::unique_ptr<cudf::column> FunctionExpression::makeStructChildColumn(
 
 namespace {
 
-/// True for the special forms registered as SwitchFunction.
-bool isConditionalFunction(const core::TypedExprPtr& expr) {
-  if (expr->kind() != core::ExprKind::kCall) {
-    return false;
-  }
-  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
-  return name == "switch" || name == "if";
-}
-
-/// Maps each entry of subexpressions_ back to its expr_->inputs() index.
-/// create() drops constant children, so `if(c, x, 1)` yields {0, 1}.
-std::vector<size_t> conditionalOperandIndex(const core::TypedExprPtr& expr) {
-  std::vector<size_t> indices;
-  indices.reserve(expr->inputs().size());
-  for (size_t input = 0; input < expr->inputs().size(); ++input) {
-    const auto& child = expr->inputs()[input];
-    if (!child->isConstantKind() && !child->isInputKind()) {
-      indices.push_back(input);
+// Returns true if a node in 'expr' calls a function whose registration
+// declares that, for that call, its kernel fails the whole batch on one row's
+// value; see CudfFailsOnInvalidRow.
+bool hasFailFastSubexpr(const core::TypedExprPtr& expr) {
+  if (expr->isCallKind() || expr->isCastKind()) {
+    const auto& registry = getCudfFunctionRegistry();
+    // Any registration whose signature the call matches may be the one picked,
+    // so count the call as failing if any of them can fail.
+    if (auto it = registry.find(exprRegistryName(expr)); it != registry.end()) {
+      for (const auto& spec : it->second) {
+        if (spec.failsOnInvalidRow &&
+            (spec.signatures.empty() ||
+             matchCallAgainstSignatures(expr, spec.signatures)) &&
+            spec.failsOnInvalidRow(expr)) {
+          return true;
+        }
+      }
     }
   }
-  return indices;
+  return std::any_of(
+      expr->inputs().begin(), expr->inputs().end(), hasFailFastSubexpr);
 }
 
-/// Rows where copy_if_else takes the branch chosen by \p takeWhenTrue. It
-/// selects `(valid(i) and condition[i]) ? then : else`, so a null condition row
-/// belongs to the else branch alone.
-cuda::device_buffer<std::byte> makeBranchRowMask(
-    const cudf::column_view& condition,
-    bool takeWhenTrue,
-    cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
-  // bools_to_mask clears false and null alike, already the then branch's set.
-  if (takeWhenTrue) {
-    auto [mask, unusedUnsetCount] = cudf::bools_to_mask(condition, stream, mr);
-    return std::move(*mask);
+// The columns of 'inputRowSchema' that 'operand' reads if it can fail on a
+// row, else none: an operand that cannot fail gives the same result on the
+// rows its special form takes from it whether or not it sees the others.
+std::vector<cudf::size_type> columnsToMask(
+    const core::TypedExprPtr& operand,
+    const RowTypePtr& inputRowSchema) {
+  std::vector<cudf::size_type> columns;
+  if (!hasFailFastSubexpr(operand)) {
+    return columns;
   }
-  // The else branch also owns the null rows, and NOT maps null to null.
-  auto negated =
-      cudf::unary_operation(condition, cudf::unary_operator::NOT, stream, mr);
-  std::unique_ptr<cudf::column> elseCondition;
-  if (negated->view().has_nulls()) {
-    const cudf::numeric_scalar<bool> nullsTakeElse(true, true, stream, mr);
-    elseCondition =
-        cudf::replace_nulls(negated->view(), nullsTakeElse, stream, mr);
+  for (const auto& name : referencedInputFields(operand)) {
+    if (const auto index = inputRowSchema->getChildIdxIfExists(name)) {
+      columns.push_back(static_cast<cudf::size_type>(*index));
+    }
   }
-  auto [mask, unusedUnsetCount] = cudf::bools_to_mask(
-      elseCondition ? elseCondition->view() : negated->view(), stream, mr);
-  return std::move(*mask);
+  std::sort(columns.begin(), columns.end());
+  return columns;
 }
 
-/// Views over \p inputs' data with \p rowMask ANDed into every null mask, so a
-/// branch subtree sees the rows its conditional discards as null. The masks
-/// travel with the views because the views only borrow them, and a subtree
-/// result can itself be a view (e.g. a bare field reference).
-struct MaskedInputs {
-  std::vector<cudf::column_view> views;
-  std::vector<cuda::device_buffer<std::byte>> masks;
+// A row mask and its count of unset bits. Shared, because the views over the
+// inputs it masks can borrow it.
+struct RowMask {
+  std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>> bits;
+  cudf::size_type unsetCount{0};
+
+  const cudf::bitmask_type* data() const {
+    return reinterpret_cast<const cudf::bitmask_type*>(bits->data());
+  }
 };
 
+// Rows where 'condition' is anything but a valid 'value', nulls included.
+RowMask makeRowMaskExcept(
+    const cudf::column_view& condition,
+    bool value,
+    cuda::stream_ref stream) {
+  // bools_to_mask keeps valid true rows alone, so negate to exclude true
+  // instead, and turn nulls true to keep them. NOT maps null to null.
+  std::unique_ptr<cudf::column> negated;
+  if (value) {
+    negated = cudf::unary_operation(
+        condition, cudf::unary_operator::NOT, stream, tempMrs());
+  }
+  const auto selector = negated ? negated->view() : condition;
+  std::unique_ptr<cudf::column> nullsKept;
+  if (selector.has_nulls()) {
+    const cudf::numeric_scalar<bool> keepNulls(true, true, stream, tempMrs());
+    nullsKept = cudf::replace_nulls(selector, keepNulls, stream, tempMrs());
+  }
+  auto [mask, unsetCount] = cudf::bools_to_mask(
+      nullsKept ? nullsKept->view() : selector, stream, tempMrs());
+  return {std::move(mask), unsetCount};
+}
+
+// Rows where copy_if_else takes the branch chosen by 'takeWhenTrue'. It
+// selects `(valid(i) and condition[i]) ? then : else`, so a null condition row
+// belongs to the else branch alone.
+RowMask makeBranchRowMask(
+    const cudf::column_view& condition,
+    bool takeWhenTrue,
+    cuda::stream_ref stream) {
+  // bools_to_mask clears false and null alike, already the then branch's set.
+  if (takeWhenTrue) {
+    auto [mask, unsetCount] = cudf::bools_to_mask(condition, stream, tempMrs());
+    return {std::move(mask), unsetCount};
+  }
+  // The else branch also owns the null rows.
+  return makeRowMaskExcept(condition, /*value=*/true, stream);
+}
+
+// Rows set in both 'left' and 'right', each 'size' bits long.
+RowMask intersectRowMasks(
+    const RowMask& left,
+    const RowMask& right,
+    cudf::size_type size,
+    cuda::stream_ref stream) {
+  const std::vector<const cudf::bitmask_type*> masks{left.data(), right.data()};
+  const std::vector<cudf::size_type> beginBits{0, 0};
+  auto [bits, unsetCount] =
+      cudf::bitmask_and(masks, beginBits, size, stream, tempMrs());
+  return {
+      std::make_shared<cuda::device_buffer<cudf::bitmask_type>>(
+          std::move(bits)),
+      unsetCount};
+}
+
+// Inputs with a row mask ANDed into some null masks. Owns the masks, which
+// the views and any view-valued subtree result borrow.
+struct MaskedInputs {
+  std::vector<cudf::column_view> views;
+  std::vector<std::shared_ptr<cuda::device_buffer<cudf::bitmask_type>>> masks;
+};
+
+// Queues {rowMask, null mask} segments for 'column' and its ROW fields. A
+// field needs no parent mask: cuDF already ANDs struct nulls into fields.
+void appendNullMaskSegments(
+    const cudf::column_view& column,
+    const RowMask& rowMask,
+    std::vector<const cudf::bitmask_type*>& segmentMasks,
+    std::vector<cudf::size_type>& segmentOffsets) {
+  if (column.has_nulls()) {
+    segmentMasks.push_back(rowMask.data());
+    segmentMasks.push_back(column.null_mask());
+    segmentOffsets.push_back(static_cast<cudf::size_type>(segmentMasks.size()));
+  }
+  if (column.type().id() != cudf::type_id::STRUCT) {
+    return;
+  }
+  for (cudf::size_type field = 0; field < column.num_children(); ++field) {
+    const auto child = column.child(field);
+    VELOX_CHECK(
+        child.offset() == 0 && child.size() == column.size(),
+        "ROW field not aligned with its parent in row masking");
+    appendNullMaskSegments(child, rowMask, segmentMasks, segmentOffsets);
+  }
+}
+
+// Rebuilds 'column', and the fields of a ROW, over the masks
+// appendNullMaskSegments queued for them, taken in the same order from
+// 'combined' starting at 'next'. A column with no null takes 'rowMask' itself.
+cudf::column_view maskColumnRows(
+    const cudf::column_view& column,
+    const RowMask& rowMask,
+    const MaskedInputs& combined,
+    const std::vector<cudf::size_type>& nullCounts,
+    size_t& next,
+    bool& borrowsRowMask) {
+  const cudf::bitmask_type* nullMask = rowMask.data();
+  cudf::size_type nullCount = rowMask.unsetCount;
+  if (column.has_nulls()) {
+    nullMask = reinterpret_cast<const cudf::bitmask_type*>(
+        combined.masks[next]->data());
+    nullCount = nullCounts[next];
+    ++next;
+  } else {
+    borrowsRowMask = true;
+  }
+  const bool isRow = column.type().id() == cudf::type_id::STRUCT;
+  std::vector<cudf::column_view> children;
+  children.reserve(column.num_children());
+  for (cudf::size_type child = 0; child < column.num_children(); ++child) {
+    children.push_back(
+        isRow ? maskColumnRows(
+                    column.child(child),
+                    rowMask,
+                    combined,
+                    nullCounts,
+                    next,
+                    borrowsRowMask)
+              : column.child(child));
+  }
+  return cudf::column_view(
+      column.type(),
+      column.size(),
+      column.head<void>(),
+      nullMask,
+      nullCount,
+      0,
+      children);
+}
+
+// 'inputs' with 'rowMask' ANDed into the null masks of the columns at
+// 'columns'. A column with no null takes 'rowMask' as is, and the ones with
+// nulls share one segmented_bitmask_and.
 MaskedInputs maskInputRows(
     const std::vector<cudf::column_view>& inputs,
-    const cudf::bitmask_type* rowMask,
-    cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
-  MaskedInputs masked;
-  masked.views.reserve(inputs.size());
-  masked.masks.reserve(inputs.size());
-  for (const auto& input : inputs) {
+    const std::vector<cudf::size_type>& columns,
+    const RowMask& rowMask,
+    cuda::stream_ref stream) {
+  MaskedInputs masked{inputs, {}};
+  std::vector<const cudf::bitmask_type*> segmentMasks;
+  std::vector<cudf::size_type> segmentOffsets{0};
+  cudf::size_type rowCount = 0;
+  for (const auto column : columns) {
+    const auto& input = inputs[column];
     if (input.size() == 0) {
-      masked.views.push_back(input);
       continue;
     }
     // rowMask is indexed from row 0, so a view carrying its own offset would
@@ -3541,33 +4023,31 @@ MaskedInputs maskInputRows(
     VELOX_CHECK_EQ(
         input.offset(),
         0,
-        "Non-zero column_view offset not yet supported in branch masking");
-    std::vector<const cudf::bitmask_type*> masks{rowMask};
-    std::vector<cudf::size_type> beginBits{0};
-    if (input.nullable()) {
-      masks.push_back(input.null_mask());
-      beginBits.push_back(0);
+        "Non-zero column_view offset not yet supported in row masking");
+    rowCount = input.size();
+    appendNullMaskSegments(input, rowMask, segmentMasks, segmentOffsets);
+  }
+
+  std::vector<cudf::size_type> nullCounts;
+  if (!segmentMasks.empty()) {
+    auto [combined, unsetCounts] = cudf::segmented_bitmask_and(
+        segmentMasks, segmentOffsets, rowCount, stream, tempMrs());
+    for (auto& mask : combined) {
+      masked.masks.emplace_back(std::move(mask));
     }
-    auto [combined, nullCount] = cudf::bitmask_and(
-        masks,
-        beginBits,
-        input.size(),
-        stream,
-        cudf::memory_resources{mr, get_temp_mr()});
-    std::vector<cudf::column_view> children;
-    children.reserve(input.num_children());
-    for (cudf::size_type child = 0; child < input.num_children(); ++child) {
-      children.push_back(input.child(child));
+    nullCounts = std::move(unsetCounts);
+  }
+
+  size_t next = 0;
+  bool borrowsRowMask = false;
+  for (const auto column : columns) {
+    if (inputs[column].size() > 0) {
+      masked.views[column] = maskColumnRows(
+          inputs[column], rowMask, masked, nullCounts, next, borrowsRowMask);
     }
-    masked.masks.push_back(std::move(combined));
-    masked.views.emplace_back(
-        input.type(),
-        input.size(),
-        input.head<void>(),
-        reinterpret_cast<const cudf::bitmask_type*>(masked.masks.back().data()),
-        nullCount,
-        0,
-        children);
+  }
+  if (borrowsRowMask) {
+    masked.masks.push_back(rowMask.bits);
   }
   return masked;
 }
@@ -3620,52 +4100,8 @@ ColumnOrView FunctionExpression::eval(
   if (function_) {
     std::vector<ColumnOrView> subexprResults;
     subexprResults.reserve(subexpressions_.size());
-
-    // Borrowed by the masked views until after function_->eval.
-    std::vector<MaskedInputs> branchInputs;
-    std::vector<cuda::device_buffer<std::byte>> branchRowMasks;
-
-    // Operand 0 is the condition, 1 and 2 the branches. Not positionally
-    // aligned with subexpressions_, which omits constant branches.
-    const auto operandIndex = isConditionalFunction(expr_)
-        ? conditionalOperandIndex(expr_)
-        : std::vector<size_t>{};
-
-    const bool maskBranches = operandIndex.size() == subexpressions_.size() &&
-        !operandIndex.empty() && operandIndex.front() == 0;
-
-    if (maskBranches) {
-      // Branches are materialized over every row before copy_if_else selects,
-      // so a fail-fast kernel in one would abort the batch over rows the
-      // conditional discards. Hand each branch inputs whose null mask excludes
-      // the rows it does not supply; the kernels already skip null rows. Velox
-      // CPU narrows a SelectivityVector per branch instead.
-      auto condition = subexpressions_[0]->eval(inputColumnViews, stream, mr);
-      const auto conditionView = asView(condition);
-      subexprResults.push_back(std::move(condition));
-
-      branchInputs.reserve(subexpressions_.size() - 1);
-      branchRowMasks.reserve(subexpressions_.size() - 1);
-      for (size_t branch = 1; branch < subexpressions_.size(); ++branch) {
-        branchRowMasks.push_back(makeBranchRowMask(
-            conditionView,
-            /*takeWhenTrue=*/operandIndex[branch] == 1,
-            stream,
-            mr));
-        branchInputs.push_back(maskInputRows(
-            inputColumnViews,
-            reinterpret_cast<const cudf::bitmask_type*>(
-                branchRowMasks.back().data()),
-            stream,
-            mr));
-        subexprResults.push_back(
-            subexpressions_[branch]->eval(
-                branchInputs.back().views, stream, mr));
-      }
-    } else {
-      for (const auto& subexpr : subexpressions_) {
-        subexprResults.push_back(subexpr->eval(inputColumnViews, stream, mr));
-      }
+    for (const auto& subexpr : subexpressions_) {
+      subexprResults.push_back(subexpr->eval(inputColumnViews, stream, mr));
     }
 
     auto result = function_->eval(subexprResults, stream, mr);
@@ -3673,7 +4109,7 @@ ColumnOrView FunctionExpression::eval(
       const auto requestedType = cudf_velox::veloxToCudfDataType(expr_->type());
       auto resultView = asView(result);
       if (resultView.type() != requestedType) {
-        return cudf::cast(resultView, requestedType, stream, mr);
+        return cudf::cast(resultView, requestedType, stream, withTempMr(mr));
       }
     }
     return result;
@@ -3689,7 +4125,215 @@ void FunctionExpression::close() {
   subexpressions_.clear();
 }
 
-bool FunctionExpression::canEvaluate(const core::TypedExprPtr& expr) {
+std::shared_ptr<ConjunctExpression> ConjunctExpression::create(
+    const core::TypedExprPtr& expr,
+    const RowTypePtr& inputRowSchema,
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config) {
+  auto node = std::make_shared<ConjunctExpression>();
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  node->isAnd_ = name == "and";
+  // The operands that cannot fail go first, keeping their written order, so
+  // they narrow the rest. LogicalFunction matches its constants to operands
+  // by position, so it is built from the reordered call too.
+  auto inputs = expr->inputs();
+  std::stable_partition(
+      inputs.begin(), inputs.end(), [](const core::TypedExprPtr& input) {
+        return !hasFailFastSubexpr(input);
+      });
+  const auto reordered =
+      std::make_shared<core::CallTypedExpr>(expr->type(), inputs, name);
+  node->function_ = createCudfFunction(name, reordered, pool, config);
+  VELOX_CHECK_NOT_NULL(
+      node->function_, "No cuDF function for {}", expr->toString());
+  for (const auto& input : inputs) {
+    if (!input->isConstantKind()) {
+      node->subexpressions_.push_back(
+          createCudfExpression(input, inputRowSchema, pool, config));
+      node->maskedColumns_.push_back(columnsToMask(input, inputRowSchema));
+    }
+  }
+  return node;
+}
+
+ColumnOrView ConjunctExpression::eval(
+    std::vector<cudf::column_view> inputColumnViews,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    bool /*finalize*/) {
+  std::vector<ColumnOrView> operandResults;
+  operandResults.reserve(subexpressions_.size());
+  // Inputs that a view in operandResults borrows, kept until function_->eval.
+  std::vector<MaskedInputs> borrowedInputs;
+
+  // Hiding a decided row cannot change its result: false AND null is false,
+  // and true OR null is true.
+  std::optional<RowMask> undecided;
+  for (size_t operand = 0; operand < subexpressions_.size(); ++operand) {
+    const auto& columns = maskedColumns_[operand];
+    if (!undecided.has_value() || undecided->unsetCount == 0 ||
+        columns.empty()) {
+      operandResults.push_back(
+          subexpressions_[operand]->eval(inputColumnViews, stream, mr));
+    } else {
+      auto masked =
+          maskInputRows(inputColumnViews, columns, *undecided, stream);
+      operandResults.push_back(
+          subexpressions_[operand]->eval(masked.views, stream, mr));
+      if (std::holds_alternative<cudf::column_view>(operandResults.back())) {
+        borrowedInputs.push_back(std::move(masked));
+      }
+    }
+    if (operand + 1 == subexpressions_.size()) {
+      break;
+    }
+    // A false decides AND and a true decides OR. Rows hidden from this
+    // operand may have evaluated to anything, so only the rows it saw can stay
+    // undecided.
+    const auto result = asView(operandResults.back());
+    auto stillUndecided = makeRowMaskExcept(result, /*value=*/!isAnd_, stream);
+    undecided = undecided.has_value()
+        ? intersectRowMasks(*undecided, stillUndecided, result.size(), stream)
+        : std::move(stillUndecided);
+    if (undecided->unsetCount == result.size()) {
+      // Every row is false for AND or true for OR, whatever the rest give.
+      const cudf::numeric_scalar<bool> decided(
+          !isAnd_, true, stream, tempMrs());
+      return cudf::make_column_from_scalar(
+          decided, result.size(), stream, withTempMr(mr));
+    }
+  }
+  return function_->eval(operandResults, stream, mr);
+}
+
+void ConjunctExpression::close() {
+  function_.reset();
+  subexpressions_.clear();
+}
+
+std::shared_ptr<ConditionalExpression> ConditionalExpression::create(
+    const core::TypedExprPtr& expr,
+    const RowTypePtr& inputRowSchema,
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config) {
+  auto node = std::make_shared<ConditionalExpression>();
+  node->expr_ = expr;
+  const auto& name = expr->asUnchecked<core::CallTypedExpr>()->name();
+  node->function_ = createCudfFunction(name, expr, pool, config);
+  VELOX_CHECK_NOT_NULL(
+      node->function_, "No cuDF function for {}", expr->toString());
+  const auto& inputs = expr->inputs();
+  VELOX_CHECK(
+      !inputs[0]->isConstantKind() && !inputs[0]->isInputKind(),
+      "The condition should be computed: {}",
+      expr->toString());
+  for (size_t input = 0; input < inputs.size(); ++input) {
+    if (inputs[input]->isConstantKind() || inputs[input]->isInputKind()) {
+      continue;
+    }
+    node->subexpressions_.push_back(
+        createCudfExpression(inputs[input], inputRowSchema, pool, config));
+    if (input > 0) {
+      node->isThenBranch_.push_back(input == 1);
+      node->maskedColumns_.push_back(
+          columnsToMask(inputs[input], inputRowSchema));
+    }
+  }
+  return node;
+}
+
+ColumnOrView ConditionalExpression::eval(
+    std::vector<cudf::column_view> inputColumnViews,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    bool finalize) {
+  std::vector<ColumnOrView> operandResults;
+  operandResults.reserve(subexpressions_.size());
+  // Inputs that a view in operandResults borrows, kept until function_->eval.
+  std::vector<MaskedInputs> borrowedInputs;
+
+  auto condition = subexpressions_[0]->eval(inputColumnViews, stream, mr);
+  const auto conditionView = asView(condition);
+  operandResults.push_back(std::move(condition));
+
+  // Each branch that can fail sees the rows it does not supply as null, and
+  // its kernels already skip null rows.
+  for (size_t branch = 0; branch < isThenBranch_.size(); ++branch) {
+    const auto& columns = maskedColumns_[branch];
+    if (columns.empty()) {
+      operandResults.push_back(
+          subexpressions_[branch + 1]->eval(inputColumnViews, stream, mr));
+      continue;
+    }
+    auto masked = maskInputRows(
+        inputColumnViews,
+        columns,
+        makeBranchRowMask(
+            conditionView, /*takeWhenTrue=*/isThenBranch_[branch], stream),
+        stream);
+    operandResults.push_back(
+        subexpressions_[branch + 1]->eval(masked.views, stream, mr));
+    if (std::holds_alternative<cudf::column_view>(operandResults.back())) {
+      borrowedInputs.push_back(std::move(masked));
+    }
+  }
+
+  auto result = function_->eval(operandResults, stream, mr);
+  if (finalize) {
+    const auto requestedType = cudf_velox::veloxToCudfDataType(expr_->type());
+    auto resultView = asView(result);
+    if (resultView.type() != requestedType) {
+      return cudf::cast(resultView, requestedType, stream, withTempMr(mr));
+    }
+  }
+  return result;
+}
+
+void ConditionalExpression::close() {
+  function_.reset();
+  subexpressions_.clear();
+}
+
+bool ConditionalExpression::canEvaluate(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& /*config*/) {
+  return !expr->inputs().empty() && !expr->inputs()[0]->isConstantKind() &&
+      !expr->inputs()[0]->isInputKind();
+}
+
+void registerCudfSpecialForm(
+    const std::vector<std::string>& names,
+    CudfSpecialFormSpec spec) {
+  auto& registry = getCudfSpecialFormRegistry();
+  for (const auto& name : names) {
+    registry[name] = spec;
+  }
+}
+
+bool canEvaluateSpecialForm(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config) {
+  if (!needsOperandNarrowing(expr)) {
+    return false;
+  }
+  const auto& spec = getCudfSpecialFormRegistry().at(exprRegistryName(expr));
+  return (!spec.canEvaluate || spec.canEvaluate(expr, config)) &&
+      FunctionExpression::canEvaluate(expr, config);
+}
+
+std::shared_ptr<CudfExpression> createSpecialFormExpression(
+    const core::TypedExprPtr& expr,
+    const RowTypePtr& inputRowSchema,
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config) {
+  return getCudfSpecialFormRegistry()
+      .at(exprRegistryName(expr))
+      .create(expr, inputRowSchema, pool, config);
+}
+
+bool FunctionExpression::canEvaluate(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config) {
   if (isInputFieldReference(expr)) {
     return true;
   }
@@ -3725,22 +4369,30 @@ bool FunctionExpression::canEvaluate(const core::TypedExprPtr& expr) {
       return false;
     }
     if (srcType->isVarchar()) {
-      return isCastFromVarcharEnabled(srcType, dstType);
+      if (!isCastFromVarcharEnabled(srcType, dstType)) {
+        return false;
+      }
+    } else if (
+        !isTemporalToVarcharCastEnabled(srcType, dstType) &&
+        !cudf::is_supported_cast(*src, *dst)) {
+      return false;
     }
-    return cudf::is_supported_cast(*src, *dst);
+    // A supported type pair must also satisfy the registered cast function's
+    // eligibility predicate, including any session restrictions.
   }
 
   auto& registry = getCudfFunctionRegistry();
   auto it = registry.find(opName);
   if (it == registry.end()) {
-    return false;
+    // Preserve the standalone cast type check when no cast is registered.
+    return expr->isCastKind();
   }
   for (const auto& spec : it->second) {
     if (!spec.signatures.empty() &&
         !matchCallAgainstSignatures(expr, spec.signatures)) {
       continue;
     }
-    if (spec.canEvaluate && !spec.canEvaluate(expr)) {
+    if (spec.canEvaluate && !spec.canEvaluate(expr, config)) {
       continue;
     }
     return true;
@@ -3812,13 +4464,18 @@ bool containsTimezoneSensitiveDateTrunc(const core::TypedExprPtr& expr) {
 
 // True if `expr` must fall back to CPU because it contains a timezone-sensitive
 // date_trunc while the session enables adjust_timestamp_to_session_timezone,
-// which cuDF cannot honor. False when `queryCtx` is null or the config is
-// disabled.
+// or a cast from TIMESTAMP to VARCHAR while the session enables that and sets
+// a time zone, which cuDF cannot honor: the CPU prints such a cast in the
+// session time zone, cuDF formats in UTC. False when `queryCtx` is null or the
+// config is disabled.
 bool requiresCpuForTimezone(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx) {
-  if (queryCtx == nullptr ||
-      !queryCtx->queryConfig().adjustTimestampToTimezone()) {
+  if (queryCtx == nullptr) {
+    return false;
+  }
+  const auto& config = queryCtx->queryConfig();
+  if (!config.adjustTimestampToTimezone()) {
     return false;
   }
   if (containsTimezoneSensitiveDateTrunc(expr)) {
@@ -3827,15 +4484,24 @@ bool requiresCpuForTimezone(
         "adjust_timestamp_to_session_timezone is enabled");
     return true;
   }
+  if (!config.sessionTimezone().empty() &&
+      containsTimestampToVarcharCast(expr)) {
+    LOG_FALLBACK(
+        "cast(timestamp as varchar) requires CPU evaluation when "
+        "adjust_timestamp_to_session_timezone is enabled with a session time "
+        "zone");
+    return true;
+  }
   return false;
 }
 
-// Returns true if 'expr' must stay on the CPU because it casts from VARCHAR
-// while a session config selects rules CastFunction does not implement:
-// legacy_cast, for every target, and
+// Returns true if 'expr' must stay on the CPU because it holds a cast whose
+// rules a session config changes in a way CastFunction does not implement:
+// legacy_cast, for every cast from VARCHAR and for the cast from TIMESTAMP to
+// VARCHAR, which it prints with a 'T' separator and an unpadded year, and
 // cast_string_to_floating_point_lenient_inf_nan, which admits inf, infinity
-// and nan in any letter case, for REAL and DOUBLE. False when 'queryCtx' is
-// null or both configs are off.
+// and nan in any letter case, for the casts from VARCHAR to REAL and DOUBLE.
+// False when 'queryCtx' is null or both configs are off.
 bool requiresCpuForCastConfig(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx) {
@@ -3844,8 +4510,11 @@ bool requiresCpuForCastConfig(
   }
   const auto& config = queryCtx->queryConfig();
   if (config.isLegacyCast() &&
-      containsCastFromVarchar(expr, /*floatingPointOnly=*/false)) {
-    LOG_FALLBACK("A cast from VARCHAR stays on the CPU under legacy_cast");
+      (containsCastFromVarchar(expr, /*floatingPointOnly=*/false) ||
+       containsTimestampToVarcharCast(expr))) {
+    LOG_FALLBACK(
+        "A cast from VARCHAR, or from TIMESTAMP to VARCHAR, stays on the CPU "
+        "under legacy_cast");
     return true;
   }
   if (config.isCastStringToFloatingPointLenientInfNan() &&
@@ -3870,13 +4539,20 @@ core::TypedExprPtr optimizeForCheck(
       : expr;
 }
 
+// Returns the session config, or the default settings when there is no
+// session.
+const core::QueryConfig& sessionConfigOrDefault(core::QueryCtx* queryCtx) {
+  static const core::QueryConfig kDefaultConfig{{}};
+  return queryCtx != nullptr ? queryCtx->queryConfig() : kDefaultConfig;
+}
+
 // Decides canExprRunOnGpu() for an expression optimizeForCheck() returned.
 bool canOptimizedExprRunOnGpu(
     const core::TypedExprPtr& checked,
     core::QueryCtx* queryCtx) {
   return !requiresCpuForTimezone(checked, queryCtx) &&
       !requiresCpuForCastConfig(checked, queryCtx) &&
-      canBeEvaluatedByCudf(checked);
+      canBeEvaluatedByCudf(checked, sessionConfigOrDefault(queryCtx));
 }
 
 } // namespace
@@ -3896,6 +4572,38 @@ bool containsCastFromVarchar(
     }
   }
   return false;
+}
+
+bool containsTimestampToVarcharCast(const core::TypedExprPtr& expr) {
+  if (expr->isCastKind() && !expr->inputs().empty()) {
+    const auto& sourceType = expr->inputs()[0]->type();
+    if (sourceType->isTimestamp() && isPlainType(sourceType) &&
+        expr->type()->isVarchar() && isPlainType(expr->type())) {
+      return true;
+    }
+  }
+  for (const auto& input : expr->inputs()) {
+    if (containsTimestampToVarcharCast(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool needsOperandNarrowing(const core::TypedExprPtr& expr) {
+  if (!expr->isCallKind() || expr->inputs().size() < 2) {
+    return false;
+  }
+  const auto& registry = getCudfSpecialFormRegistry();
+  const auto it = registry.find(exprRegistryName(expr));
+  if (it == registry.end()) {
+    return false;
+  }
+  const auto& inputs = expr->inputs();
+  return std::any_of(
+      it->second.operandsCommute ? inputs.begin() : inputs.begin() + 1,
+      inputs.end(),
+      hasFailFastSubexpr);
 }
 
 bool canExprRunOnGpu(
@@ -3927,7 +4635,7 @@ std::shared_ptr<CudfExpression> createCudfExpression(
     const RowTypePtr& inputRowSchema,
     memory::MemoryPool* pool,
     const core::QueryConfig& config) {
-  const auto* best = findBestEvaluator(expr);
+  const auto* best = findBestEvaluator(expr, config);
   VELOX_CHECK_NOT_NULL(
       best, "No cuDF expression evaluator can handle: {}", expr->toString());
   return best->create(expr, inputRowSchema, pool, config);
@@ -3936,11 +4644,12 @@ std::shared_ptr<CudfExpression> createCudfExpression(
 void unregisterFunctions() {
   auto& registry = getCudfFunctionRegistry();
   registry.clear();
-  castFromVarcharEnabled = false;
+  getCudfSpecialFormRegistry().clear();
+  prestoCastEnabled = false;
 }
 
-void setCastFromVarcharEnabled(bool enabled) {
-  castFromVarcharEnabled = enabled;
+void setPrestoCastEnabled(bool enabled) {
+  prestoCastEnabled = enabled;
 }
 
 } // namespace facebook::velox::cudf_velox

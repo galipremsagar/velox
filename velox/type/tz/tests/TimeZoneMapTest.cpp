@@ -257,6 +257,43 @@ TEST(TimeZoneMapTest, timePointBoundary) {
       "Timepoint is outside of supported timestamp seconds since epoch range:");
 }
 
+TEST(TimeZoneMapTest, correctNonexistentTime) {
+  using namespace date;
+
+  const auto* tz = locateZone("America/Los_Angeles");
+  EXPECT_NE(tz, nullptr);
+
+  // 2021-03-14 02:30 doesn't exist in Los Angeles: clocks go from 02:00 to
+  // 03:00. It moves to 03:30. A time that exists is returned as is.
+  const auto gapStart =
+      seconds(sys_days{year(2021) / 3 / 14}.time_since_epoch());
+  EXPECT_EQ(
+      gapStart + hours(3) + minutes(30),
+      tz->correct_nonexistent_time(gapStart + hours(2) + minutes(30)));
+  EXPECT_EQ(
+      gapStart + hours(4), tz->correct_nonexistent_time(gapStart + hours(4)));
+
+  // Time points just outside the supported range throw.
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(
+          seconds{std::numeric_limits<int64_t>::max() / 1000 + 1}),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(
+          seconds{std::numeric_limits<int64_t>::min() / 1000 - 1}),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+
+  // Time points past year INT32_MAX, in both directions, throw too.
+  const seconds pastMaxYear{
+      int64_t{std::numeric_limits<int32_t>::max()} * 366 * 86400};
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(pastMaxYear),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+  VELOX_ASSERT_THROW(
+      tz->correct_nonexistent_time(-pastMaxYear),
+      "Timepoint is outside of supported timestamp seconds since epoch range:");
+}
+
 TEST(TimeZoneMapTest, getTimeZoneName) {
   EXPECT_EQ("America/Los_Angeles", getTimeZoneName(1825));
   EXPECT_EQ("Europe/Moscow", getTimeZoneName(2079));
@@ -400,6 +437,38 @@ TEST(TimeZoneMapTest, offset) {
     ASSERT_NE(tz, nullptr);
     auto offset = tz->offset();
     EXPECT_FALSE(offset.has_value());
+  }
+}
+
+TEST(TimeZoneMapTest, utcOffset) {
+  using namespace date;
+
+  {
+    const auto* tz = locateZone("America/Los_Angeles");
+    ASSERT_NE(tz, nullptr);
+
+    // 01:30 local happens twice on 2023-11-05: at 08:30 UTC in daylight time
+    // and at 09:30 UTC in standard time.
+    const auto fallBack =
+        seconds(sys_days{year(2023) / 11 / 5}.time_since_epoch());
+    EXPECT_EQ(hours(-7), tz->utcOffset(fallBack + hours(8) + minutes(30)));
+    EXPECT_EQ(hours(-8), tz->utcOffset(fallBack + hours(9) + minutes(30)));
+
+    // Clocks jump from 02:00 to 03:00 local at 10:00 UTC on 2023-03-12.
+    const auto springForward =
+        seconds(sys_days{year(2023) / 3 / 12}.time_since_epoch());
+    EXPECT_EQ(hours(-8), tz->utcOffset(springForward + hours(9)));
+    EXPECT_EQ(hours(-7), tz->utcOffset(springForward + hours(10)));
+
+    VELOX_ASSERT_THROW(
+        tz->utcOffset(seconds{std::numeric_limits<int64_t>::max()}),
+        "Timepoint is outside of supported timestamp seconds since epoch range:");
+  }
+
+  {
+    const auto* tz = locateZone("+05:30");
+    ASSERT_NE(tz, nullptr);
+    EXPECT_EQ(hours(5) + minutes(30), tz->utcOffset(seconds{0}));
   }
 }
 

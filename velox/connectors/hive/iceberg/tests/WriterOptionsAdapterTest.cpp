@@ -42,7 +42,7 @@ TEST(WriterOptionsAdapterTest, icebergColumnHandleCarriesMetadata) {
       "u",
       HiveColumnHandle::ColumnType::kRegular,
       VARBINARY(),
-      parquet::ParquetFieldId{/*fieldId*/ 5, /*children*/ {}},
+      dwio::common::FieldId{/*fieldId*/ 5, /*children*/ {}},
       /*requiredSubfields*/ {},
       /*initialDefaultValue*/ std::nullopt,
       metadata);
@@ -57,7 +57,7 @@ TEST(WriterOptionsAdapterTest, icebergColumnHandleCarriesMetadata) {
       "a",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      parquet::ParquetFieldId{/*fieldId*/ 1, /*children*/ {}});
+      dwio::common::FieldId{/*fieldId*/ 1, /*children*/ {}});
   EXPECT_TRUE(legacyHandle.icebergMetadata().empty());
 }
 
@@ -131,6 +131,26 @@ TEST(WriterOptionsAdapterTest, parquetPreConfigsSetsTimestampSerdeParameters) {
       options.serdeParameters[std::string(
           parquet::ParquetConfig::kWriterSerdeTimestampTimezone)],
       "");
+}
+
+TEST(
+    WriterOptionsAdapterTest,
+    parquetPreConfigsPreservesCallerTimestampTimezone) {
+  auto adapter = createWriterOptionsAdapter(dwio::common::FileFormat::PARQUET);
+  ASSERT_NE(adapter, nullptr);
+
+  dwio::common::WriterOptions options;
+  const auto tzKey =
+      std::string(parquet::ParquetConfig::kWriterSerdeTimestampTimezone);
+  options.serdeParameters[tzKey] = "UTC";
+
+  adapter->applyPreConfigs(options);
+
+  EXPECT_EQ(
+      options.serdeParameters[std::string(
+          parquet::ParquetConfig::kWriterSerdeTimestampUnit)],
+      "6");
+  EXPECT_EQ(options.serdeParameters[tzKey], "UTC");
 }
 
 // Verifies the DWRF adapter's post-config hook overrides timestamp settings

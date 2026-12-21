@@ -50,20 +50,23 @@ CudfIcebergDataSource::CudfIcebergDataSource(
           // The Iceberg split reader resolves partition columns per data file.
           PartitionKeySource::kSplitReader),
       hiveConfig_(hiveConfig) {
-  const auto recordColumn = [this](const velox_hive::FileColumnHandle& handle) {
-    if (handle.columnType() ==
-        velox_hive::FileColumnHandle::ColumnType::kPartitionKey) {
-      partitionColumnNames_.insert(handle.name());
-    }
-    if (const auto* icebergHandle =
-            dynamic_cast<const velox_iceberg::IcebergColumnHandle*>(&handle)) {
-      sourceFieldIds_.emplace(
-          icebergHandle->name(), icebergHandle->field().fieldId);
-    }
-  };
+  const auto recordColumn =
+      [this](const ::facebook::velox::connector::FileColumnHandle& handle) {
+        if (handle.columnType() ==
+            ::facebook::velox::connector::FileColumnHandle::ColumnType::
+                kPartitionKey) {
+          partitionColumnNames_.insert(handle.name());
+        }
+        if (const auto* icebergHandle =
+                dynamic_cast<const velox_iceberg::IcebergColumnHandle*>(
+                    &handle)) {
+          sourceFieldIds_.emplace(
+              icebergHandle->name(), icebergHandle->field().fieldId);
+        }
+      };
   for (const auto& [_, handle] : columnHandles) {
-    recordColumn(
-        *checkedPointerCast<const velox_hive::FileColumnHandle>(handle));
+    recordColumn(*checkedPointerCast<
+                 const ::facebook::velox::connector::FileColumnHandle>(handle));
   }
   for (const auto& handle : tableHandle_->filterColumnHandles()) {
     recordColumn(*handle);
@@ -91,6 +94,14 @@ void CudfIcebergDataSource::setFromDataSource(
 
 std::unique_ptr<CudfSplitReader>
 CudfIcebergDataSource::createCudfSplitReader() {
+  // No CudfSplitReader::setHostRowGroupPruning() here, on purpose: cuDF's
+  // statistics pass prunes the row groups of Iceberg splits
+  // (velox-foundation/velox#20173). The host test finds a filtered column in
+  // the file by its table name and tests the table's subfield filters as they
+  // are. An Iceberg column is identified by its field id, so after a rename
+  // the file column of that name can be another column. The split reader also
+  // folds or defers the filters on injected columns per split, so the filter
+  // it pushes can differ from the table's.
   return std::make_unique<CudfIcebergSplitReader>(
       split_,
       icebergSplit_,

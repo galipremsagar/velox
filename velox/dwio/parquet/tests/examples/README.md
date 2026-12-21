@@ -190,6 +190,17 @@ annotation, definition level, repetition level, and compression when useful.
   advance by a constant multiple of the fixed width. A skip that instead read the
   value bytes as a 4-byte length prefix would misalign or read out of bounds.
 
+### `flba_dictionary_string_binary.parquet`
+
+- Metadata: `created_by=parquet-cpp-arrow version 25.0.1`, 8 rows, 1 row group,
+  optional column `value: FIXED_LEN_BYTE_ARRAY` (5-byte width) with no logical
+  annotation, dictionary-encoded (`RLE_DICTIONARY`), Snappy. Values are
+  `apple, null, b\0rry, cider, apple, null, cider, b\0rry`, where `\0` is a NUL
+  byte, so the dictionary page holds 3 distinct values.
+- Purpose: Tests dictionary-encoded FIXED_LEN_BYTE_ARRAY pages read as Velox
+  VARBINARY, as VARCHAR through the requested file schema, and with a filter on
+  the dictionary values.
+
 ### `uuid.parquet`
 
 - Metadata: `created_by=parquet-mr version 1.12.2`, 3 rows, 1 row group,
@@ -575,6 +586,38 @@ annotation, definition level, repetition level, and compression when useful.
 - Purpose: Legacy LIST fixture whose repeated `array` node has more than one
   child. Velox must interpret array elements as rows.
 
+### `parquet-thrift-compat.parquet`
+
+- Metadata: `created_by=parquet-mr (build
+  32c46643845ea8a705c35d4ec8fc654cc8ff816d)`, 10 rows, 1 row group, 25 leaf
+  columns, Snappy, format version 1.0. Besides `complexColumn`, it has 18
+  required and optional scalar columns, the legacy `_tuple` LISTs
+  `stringsColumn` and `intSetColumn`, and the map `intToStringColumn`.
+- Parquet schema of `complexColumn`:
+
+  ```text
+  required group complexColumn (MAP) {
+    repeated group map (MAP_KEY_VALUE) {
+      required int32 key;
+      optional group value (LIST) {
+        repeated group value_tuple {
+          required group nestedIntsColumn (LIST) {
+            repeated int32 nestedIntsColumn_tuple;
+          }
+          required binary nestedStringColumn (STRING);
+        }
+      }
+    }
+  }
+  ```
+
+- Purpose: Copied from Apache Spark's
+  `sql/core/src/test/resources/test-data/parquet-thrift-compat.snappy.parquet`.
+  Legacy two-level LIST of rows written by parquet-thrift. The two-field
+  repeated group `value_tuple` is the list element, not a wrapper, so
+  `complexColumn` must be read as
+  `MAP<INTEGER, ARRAY<ROW<nestedIntsColumn, nestedStringColumn>>>`.
+
 ### `parse_empty_nested_list.parquet`
 
 - Metadata: `created_by=parquet-cpp-arrow version 19.0.1`, 1000 rows, 1 row
@@ -749,6 +792,26 @@ annotation, definition level, repetition level, and compression when useful.
   required `a: BYTE_ARRAY String`, uncompressed.
 - Purpose: Tests DELTA_BYTE_ARRAY decoding. Expected strings are
   `axis, axle, babble, babyhood`.
+
+### `decimal_delta_byte_array.parquet`
+
+- Metadata: `created_by=parquet-mr version 1.13.1`, 500 rows, 1 row group,
+  data page v2, Snappy. Columns are required `id: INT64` and optional
+  `short5: FIXED_LEN_BYTE_ARRAY(5) Decimal(10,2)`,
+  `short8: FIXED_LEN_BYTE_ARRAY(8) Decimal(18,2)`,
+  `long13: FIXED_LEN_BYTE_ARRAY(13) Decimal(30,10)` and
+  `long16: FIXED_LEN_BYTE_ARRAY(16) Decimal(38,10)`.
+- Generation: Spark 3.5.1 with `spark.sql.parquet.writeLegacyFormat=true`,
+  `parquet.writer.version=v2`, `parquet.page.row.count.limit=100` and
+  `parquet.dictionary.page.size=1024`. Each decimal column chunk starts with a
+  dictionary page and RLE_DICTIONARY pages, then falls back to
+  DELTA_BYTE_ARRAY pages once the dictionary is full.
+- Purpose: Tests reading FIXED_LEN_BYTE_ARRAY decimals across the dictionary to
+  DELTA_BYTE_ARRAY fallback that parquet-mr v2 writers produce. Values are
+  null when `id % 11 == 5`; otherwise the unscaled value is `b * m`, negated
+  when `b / 4` is odd, where `b = id % 10` for `id < 200` and `b = id`
+  otherwise. `m` is `10'000'001`, `999'999'999'999'999`, `10^26 + 7'919` and
+  `10^34 + 7'919` for the four decimal columns.
 
 ### `bss_float.parquet`
 

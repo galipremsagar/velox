@@ -6,6 +6,7 @@ import Layout from '@theme/Layout';
 import HomepageFeatures from '@site/src/components/HomepageFeatures';
 import VeloxConBanner from '@site/src/components/VeloxConBanner';
 import useBaseUrl from '@docusaurus/useBaseUrl';
+import VeloxLogo from '@site/static/img/velox-logo.svg';
 import styles from './index.module.css';
 import Head from '@docusaurus/Head';
 
@@ -15,11 +16,7 @@ function HomepageHeader() {
   return (
     <header className={clsx(styles.heroSection)}>
       <div className={clsx('container', styles.heroContainer)}>
-        <img
-          className={styles.heroLogo}
-          src={useBaseUrl('img/velox-logo.svg')}
-          alt="Velox Logo"
-        />
+        <VeloxLogo className={styles.heroLogo} role="img" aria-label="Velox Logo" />
 
         <h1 className={styles.heroTitle}>
             An open-source composable
@@ -28,12 +25,12 @@ function HomepageHeader() {
         </h1>
 
         <div className={styles.buttonGroup}>
-          <Link className={clsx('button', styles.primaryButton)} to="https://facebookincubator.github.io/velox/">
+          <Link className={clsx('button', styles.primaryButton)} to="https://velox-lib.io/docs/">
             Get Started
           </Link>
           <Link
             className={clsx('button', styles.secondaryButton)}
-            to="https://github.com/facebookincubator/velox"
+            to="https://github.com/velox-foundation/velox"
           >
             GitHub
           </Link>
@@ -91,7 +88,7 @@ function WhatIsVeloxSection() {
               <img src={useBaseUrl('img/logo-nvidia.png')} alt="NVIDIA cuDF" />
               <h3>NVIDIA cuDF</h3>
               <p>Hardware-accelerated query execution with Velox + GPU acceleration.</p>
-              <a href="https://github.com/facebookincubator/velox/tree/main/velox/experimental/cudf" target="_blank" rel="noopener">
+              <a href="https://github.com/velox-foundation/velox/tree/main/velox/experimental/cudf" target="_blank" rel="noopener">
                 Learn More →
               </a>
             </div>

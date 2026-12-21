@@ -17,8 +17,8 @@
 #include <folly/system/HardwareConcurrency.h>
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
-#include "velox/exec/SortBuffer.h"
 #include "velox/exec/Spill.h"
+#include "velox/exec/sort/ExternalSorter.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Type.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -45,7 +45,7 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
       const size_t maxOutputRows) {
     const VectorFuzzer::Options fuzzerOpts{.vectorSize = maxOutputRows};
     const auto vectors = createVectors(numVectors, inputType_, fuzzerOpts);
-    const auto sortBuffer = std::make_unique<SortBuffer>(
+    const auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -55,13 +55,13 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
         nullptr,
         nullptr);
     for (const auto& vector : vectors) {
-      sortBuffer->addInput(vector);
+      sorter->addInput(vector);
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     std::vector<RowVectorPtr> sortedVectors;
     sortedVectors.reserve(numVectors);
     for (auto i = 0; i < numVectors; ++i) {
-      sortedVectors.emplace_back(sortBuffer->getOutput(maxOutputRows));
+      sortedVectors.emplace_back(sorter->getOutput(maxOutputRows));
     }
     return sortedVectors;
   }
@@ -105,6 +105,7 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
                 spillFile,
                 spillConfig_.readBufferSize,
                 pool_.get(),
+                /*readAheadExecutor=*/nullptr,
                 &spillStats_));
       }
       auto stream =
@@ -138,7 +139,7 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
         spillSources[outputSize] = stream->current().get();
         spillSourceRows[outputSize] = stream->currentIndex(&isEndOfBatch);
         ++outputSize;
-        if (FOLLY_UNLIKELY(isEndOfBatch)) {
+        if (isEndOfBatch) [[unlikely]] {
           // The stream is at end of input batch. Need to copy out the rows
           // before fetching next batch in 'pop'.
           gatherCopy(
@@ -154,7 +155,7 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
         // Advance the stream.
         stream->pop();
       }
-      if (FOLLY_LIKELY(outputSize != 0)) {
+      if (outputSize != 0) [[likely]] {
         gatherCopy(
             output.get(),
             outputRow,
@@ -172,7 +173,7 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
   std::vector<RowVectorPtr> makeExpectedResults(
       const std::vector<RowVectorPtr>& vectors,
       size_t maxOutputRows) {
-    const auto sortBuffer = std::make_unique<SortBuffer>(
+    const auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -182,13 +183,13 @@ class ConcatFilesSpillMergeStreamTest : public OperatorTestBase {
         nullptr,
         nullptr);
     for (const auto& vector : vectors) {
-      sortBuffer->addInput(vector);
+      sorter->addInput(vector);
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     std::vector<RowVectorPtr> sortedVectors;
     sortedVectors.reserve(vectors.size());
     for (auto i = 0; i < vectors.size(); ++i) {
-      sortedVectors.emplace_back(sortBuffer->getOutput(maxOutputRows));
+      sortedVectors.emplace_back(sorter->getOutput(maxOutputRows));
     }
     return sortedVectors;
   }

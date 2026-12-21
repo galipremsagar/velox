@@ -26,7 +26,9 @@
 #include "velox/exec/fuzzer/FuzzerUtil.h"
 #include "velox/exec/fuzzer/JoinMaker.h"
 #include "velox/exec/fuzzer/ReferenceQueryRunner.h"
+#include "velox/exec/fuzzer/ScopedOOMInjector.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 
 DEFINE_int32(steps, 10, "Number of plans to generate and test.");
@@ -98,8 +100,10 @@ class JoinFuzzer {
 
   void seed(size_t seed) {
     currentSeed_ = seed;
-    vectorFuzzer_.reSeed(seed);
     rng_.seed(currentSeed_);
+    // Use different seeds so join type and null-aware selection are
+    // independent.
+    vectorFuzzer_.reSeed(rng_());
   }
 
   void reSeed() {
@@ -367,7 +371,7 @@ RowVectorPtr JoinFuzzer::execute(
             << (plan.executionStrategy == core::ExecutionStrategy::kGrouped
                     ? fmt::format(
                           "({})",
-                          plan.mixedGroupedExecution ? "mixed" : "unmixed")
+                          plan.mixedGroupedExecution ? "mixed" : "uniform")
                     : "")
             << " strategy["
             << (plan.executionStrategy == core::ExecutionStrategy::kGrouped
@@ -436,7 +440,7 @@ RowVectorPtr JoinFuzzer::execute(
   // Wait for the task to be destroyed before start next query execution to
   // avoid the potential interference of the background activities across query
   // executions.
-  test::waitForAllTasksToBeDeleted();
+  test::TaskMonitor::waitForAllTasksDeleted();
   return result;
 }
 
@@ -520,8 +524,8 @@ RowVectorPtr JoinFuzzer::testCrossProduct(
     const JoinMaker::InputType inputType,
     const std::shared_ptr<JoinSource>& probeSource,
     const std::shared_ptr<JoinSource>& buildSource) {
-  auto plan =
-      joinMaker.makeNestedLoopJoin(inputType, JoinMaker::JoinOrder::NATURAL);
+  auto plan = joinMaker.makeNestedLoopJoin(
+      inputType, JoinMaker::JoinOrder::NATURAL, /*joinCondition=*/"");
   const auto expected = execute(plan, /*injectSpill=*/false);
 
   // If OOM injection is not enabled verify the results against Reference
@@ -542,12 +546,12 @@ RowVectorPtr JoinFuzzer::testCrossProduct(
   std::vector<JoinMaker::PlanWithSplits> altPlans;
   if (joinMaker.supportsTableScan()) {
     altPlans.push_back(joinMaker.makeNestedLoopJoinWithTableScan(
-        JoinMaker::JoinOrder::NATURAL));
+        JoinMaker::JoinOrder::NATURAL, /*joinCondition=*/""));
   }
 
   if (joinMaker.supportsFlippingNestedLoopJoin()) {
-    altPlans.push_back(
-        joinMaker.makeNestedLoopJoin(inputType, JoinMaker::JoinOrder::FLIPPED));
+    altPlans.push_back(joinMaker.makeNestedLoopJoin(
+        inputType, JoinMaker::JoinOrder::FLIPPED, /*joinCondition=*/""));
   }
 
   for (const auto& altPlan : altPlans) {
@@ -605,11 +609,12 @@ void addPlansForInputType(
   }
 
   if (joinMaker.supportsNestedLoopJoin()) {
-    plans.push_back(
-        joinMaker.makeNestedLoopJoin(inputType, JoinMaker::JoinOrder::NATURAL));
+    const auto joinCondition = joinMaker.makeNestedLoopJoinCondition();
+    plans.push_back(joinMaker.makeNestedLoopJoin(
+        inputType, JoinMaker::JoinOrder::NATURAL, joinCondition));
     if (joinMaker.supportsFlippingNestedLoopJoin()) {
       plans.push_back(joinMaker.makeNestedLoopJoin(
-          inputType, JoinMaker::JoinOrder::FLIPPED));
+          inputType, JoinMaker::JoinOrder::FLIPPED, joinCondition));
     }
   }
 }
@@ -704,8 +709,7 @@ void JoinFuzzer::verify(core::JoinType joinType) {
           {probeSource, buildSource},
           test::concat(probeSource->outputType(), buildSource->outputType())
               ->names(),
-          "" // It's a cross join, so no filter.
-      );
+          /*filter=*/"");
 
       auto result = testCrossProduct(
           crossJoinMaker,
@@ -774,14 +778,17 @@ void JoinFuzzer::verify(core::JoinType joinType) {
 
   if (joinMaker.supportsTableScan()) {
     const int32_t numGroups = randInt(1, probeSource->batches().size());
+    // Null-aware joins need the full build side, including keys in other
+    // groups.
+    const int32_t numUniformModeGroups = nullAware ? 1 : numGroups;
 
     // Use ungrouped execution.
     altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
         std::nullopt, false, JoinMaker::JoinOrder::NATURAL));
 
-    // Use unmixed mode grouped execution.
+    // Use uniform mode grouped execution.
     altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
-        numGroups, false, JoinMaker::JoinOrder::NATURAL));
+        numUniformModeGroups, false, JoinMaker::JoinOrder::NATURAL));
 
     // Use mixed mode grouped execution.
     if (!needRightSideJoin(joinType)) {
@@ -796,9 +803,9 @@ void JoinFuzzer::verify(core::JoinType joinType) {
       altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
           std::nullopt, false, JoinMaker::JoinOrder::FLIPPED));
 
-      // Use unmixed mode grouped execution.
+      // Use uniform mode grouped execution.
       altPlans.push_back(joinMaker.makeHashJoinWithTableScan(
-          numGroups, false, JoinMaker::JoinOrder::FLIPPED));
+          numUniformModeGroups, false, JoinMaker::JoinOrder::FLIPPED));
 
       // Use mixed mode grouped execution.
       if (!needRightSideJoin(flipJoinType(joinType))) {
@@ -829,11 +836,12 @@ void JoinFuzzer::verify(core::JoinType joinType) {
     }
 
     if (joinMaker.supportsNestedLoopJoin()) {
+      const auto joinCondition = joinMaker.makeNestedLoopJoinCondition();
       altPlans.push_back(joinMaker.makeNestedLoopJoinWithTableScan(
-          JoinMaker::JoinOrder::NATURAL));
+          JoinMaker::JoinOrder::NATURAL, joinCondition));
       if (joinMaker.supportsFlippingNestedLoopJoin()) {
         altPlans.push_back(joinMaker.makeNestedLoopJoinWithTableScan(
-            JoinMaker::JoinOrder::FLIPPED));
+            JoinMaker::JoinOrder::FLIPPED, joinCondition));
       }
     }
   }

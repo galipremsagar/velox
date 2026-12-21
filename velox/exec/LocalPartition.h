@@ -24,8 +24,13 @@ namespace facebook::velox::exec {
 /// LocalExchangeQueues.
 class LocalExchangeMemoryManager {
  public:
+  /// 'maxBufferSize' must be positive: producers blocked on a full buffer
+  /// resume once it holds less than 'maxBufferSize' bytes.
   explicit LocalExchangeMemoryManager(int64_t maxBufferSize)
-      : maxBufferSize_{maxBufferSize} {}
+      : maxBufferSize_{maxBufferSize} {
+    VELOX_CHECK_GT(
+        maxBufferSize_, 0, "Local exchange buffer size must be positive");
+  }
 
   /// Returns 'true' if memory limit is reached or exceeded and sets future that
   /// will be complete when memory usage is update to be below the limit.
@@ -64,6 +69,9 @@ class LocalExchangeVectorPool {
   void push(const RowVectorPtr& vector, int64_t size);
 
   RowVectorPtr pop();
+
+  /// Releases all pooled vectors immediately.
+  void reset();
 
  private:
   const int64_t capacity_;
@@ -133,6 +141,11 @@ class LocalExchangeQueue {
   /// available.
   RowVectorPtr getVector() {
     return vectorPool_->pop();
+  }
+
+  /// Releases all cached reusable vectors from the vector pool.
+  void resetVectorPool() {
+    vectorPool_->reset();
   }
 
   /// Returns true if all producers have sent no more data signal.

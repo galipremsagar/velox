@@ -15,11 +15,16 @@
  */
 
 #include "velox/exec/Spill.h"
+
+#include <folly/lang/Bits.h>
+
 #include "velox/common/Casts.h"
+#include "velox/common/base/BitUtil.h"
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/exec/OperatorUtils.h"
+#include "velox/serializers/KeyEncoder.h"
 #include "velox/serializers/PrestoSerializer.h"
 
 using facebook::velox::common::testutil::TestValue;
@@ -51,7 +56,7 @@ void gatherMerge(
     bufferSourceIndices[numBatchRows] =
         currentStream->currentIndex(&endOfBatch);
     ++numBatchRows;
-    if (FOLLY_UNLIKELY(endOfBatch)) {
+    if (endOfBatch) [[unlikely]] {
       // The stream is at end of input batch. Need to copy out the rows before
       // fetching next batch in 'pop'.
       gatherCopy(
@@ -68,7 +73,7 @@ void gatherMerge(
   }
   VELOX_CHECK_LE(totalNumRows + numBatchRows, target->size());
 
-  if (FOLLY_LIKELY(numBatchRows != 0)) {
+  if (numBatchRows != 0) [[likely]] {
     gatherCopy(
         target.get(),
         totalNumRows,
@@ -91,19 +96,111 @@ void testingGatherMerge(
       target, mergeTree, totalNumRows, bufferSources, bufferSourceIndices);
 }
 
+SpillMergeStream::SpillMergeStream(bool enablePrefixKey) {
+  if (enablePrefixKey) {
+    prefixKey_.emplace();
+  }
+}
+
+void SpillMergeStream::PrefixKey::clear() {
+  keys.clear();
+  numCompleteKeys = 0;
+}
+
+void SpillMergeStream::initBatchPrefixKey() {
+  if (!prefixKey_.has_value()) {
+    return;
+  }
+  if (closed_ || rowVector_ == nullptr || size_ == 0) {
+    prefixKey_->clear();
+    return;
+  }
+
+  ensureRows();
+  const auto& sortKeys = sortingKeys();
+  const auto& children = rowVector_->children();
+  size_t numEncodable{0};
+  // Decode leading prefix-encodable sort keys once per batch over [0, size_).
+  // Stop at the first non-encodable key (never skip over it) to preserve
+  // lexicographical key priority.
+  for (const auto& [channel, flags] : sortKeys) {
+    const auto* child = children[channel]->loadedVector();
+    if (flags.equalsOnly ||
+        flags.nullHandlingMode !=
+            CompareFlags::NullHandlingMode::kNullAsValue ||
+        child->type()->providesCustomComparison() ||
+        !child->type()->isPrimitiveType() ||
+        child->typeKind() == TypeKind::UNKNOWN) {
+      break;
+    }
+    if (numEncodable >= prefixKey_->keys.size()) {
+      prefixKey_->keys.emplace_back();
+    }
+    auto& key = prefixKey_->keys[numEncodable++];
+    key.decoded.decode(*child, rows_);
+    key.typeKind = child->typeKind();
+    key.flags = flags;
+  }
+  prefixKey_->keys.resize(numEncodable);
+  prefixKey_->numCompleteKeys = 0;
+  if (!prefixKey_->keys.empty()) {
+    encodeRowKeyPrefix();
+  }
+}
+
+void SpillMergeStream::encodeRowKeyPrefix() {
+  VELOX_DCHECK_LT(index_, size_);
+  prefixKey_->words.fill(0);
+  auto* out = reinterpret_cast<uint8_t*>(prefixKey_->words.data());
+  uint32_t offset{0};
+  uint16_t completeKeys{0};
+  for (const auto& key : prefixKey_->keys) {
+    if (!serializer::KeyEncoder::encode(
+            key.typeKind,
+            key.decoded,
+            index_,
+            key.flags.ascending,
+            key.flags.nullsFirst,
+            out,
+            offset,
+            PrefixKey::kMaxBytes)) {
+      // Truncated strings still leave valid prefix bytes in 'out' for fast
+      // inequality, while 'completeKeys' excludes this key so 64-byte ties
+      // resume full comparison from this column.
+      break;
+    }
+    ++completeKeys;
+  }
+
+  // Convert to big-endian words so byte 0 sits in the most-significant bits for
+  // direct uint64_t '<' comparison.
+  const uint32_t usedWords{
+      bits::divRoundUp(offset, static_cast<uint32_t>(sizeof(uint64_t)))};
+  VELOX_DCHECK_LE(usedWords, PrefixKey::kNumWords);
+  for (uint32_t i{0}; i < usedWords; ++i) {
+    prefixKey_->words[i] = folly::Endian::big(prefixKey_->words[i]);
+  }
+  prefixKey_->numCompleteKeys = completeKeys;
+}
+
 void SpillMergeStream::pop() {
   VELOX_CHECK(!closed_);
   if (++index_ >= size_) {
     setNextBatch();
+  } else if (prefixKey_.has_value() && !prefixKey_->keys.empty()) {
+    encodeRowKeyPrefix();
   }
 }
 
-int32_t SpillMergeStream::compare(const MergeStream& other) const {
+int32_t SpillMergeStream::compareKeysFrom(
+    const SpillMergeStream& otherStream,
+    size_t startKey) const {
   VELOX_CHECK(!closed_);
-  const auto& otherStream = static_cast<const SpillMergeStream&>(other);
   const auto& children = rowVector_->children();
   const auto& otherChildren = otherStream.current()->children();
-  for (const auto& [key, compareFlags] : sortingKeys()) {
+  const auto& keys = sortingKeys();
+  for (size_t i = startKey; i < keys.size(); ++i) {
+    const auto& [key, compareFlags] = keys[i];
     const auto result = children[key]
                             ->compare(
                                 otherChildren[key].get(),
@@ -118,14 +215,57 @@ int32_t SpillMergeStream::compare(const MergeStream& other) const {
   return 0;
 }
 
+int32_t SpillMergeStream::compareWithPrefix(
+    const SpillMergeStream& otherStream) const {
+  if (FOLLY_LIKELY(
+          prefixKey_.has_value() && !prefixKey_->keys.empty() &&
+          otherStream.prefixKey_.has_value() &&
+          !otherStream.prefixKey_->keys.empty())) {
+    for (uint32_t i{0}; i < PrefixKey::kNumWords; ++i) {
+      if (prefixKey_->words[i] != otherStream.prefixKey_->words[i]) {
+        return prefixKey_->words[i] < otherStream.prefixKey_->words[i] ? -1 : 1;
+      }
+    }
+    // Reaching here means all 64 prefix bytes matched. Because every key
+    // encoding is self-delimiting (fixed-width 1 + sizeof(T) or NUL-terminated
+    // with 0x01 escaping), both streams completed the exact same key count.
+    VELOX_CHECK_EQ(
+        prefixKey_->numCompleteKeys, otherStream.prefixKey_->numCompleteKeys);
+    if (prefixKey_->numCompleteKeys == sortingKeys().size()) {
+      return 0;
+    }
+    return compareKeysFrom(otherStream, prefixKey_->numCompleteKeys);
+  }
+  return compareKeysFrom(otherStream, 0);
+}
+
+int32_t SpillMergeStream::compare(const MergeStream& other) const {
+  VELOX_CHECK(!closed_);
+  return compareWithPrefix(static_cast<const SpillMergeStream&>(other));
+}
+
 void SpillMergeStream::close() {
   VELOX_CHECK(!closed_);
   closed_ = true;
+  childArgs_.clear();
   rowVector_.reset();
   decoded_.clear();
   rows_.resize(0);
+  if (prefixKey_.has_value()) {
+    prefixKey_->clear();
+  }
   index_ = 0;
   size_ = 0;
+}
+
+const std::vector<VectorPtr>& SpillMergeStream::initChildArgs(
+    column_index_t index) {
+  VELOX_CHECK_LT(index, rowVector_->childrenSize());
+  if (childArgs_.empty()) {
+    childArgs_.resize(rowVector_->childrenSize());
+  }
+  childArgs_[index].push_back(rowVector_->childAt(index));
+  return childArgs_[index];
 }
 
 SpillState::SpillState(
@@ -235,11 +375,18 @@ uint64_t SpillState::appendToPartition(
   });
 
   const uint64_t bytes = rows->estimateFlatSize();
-  validateSpillBytesSize(bytes);
-  updateSpilledInputBytes(bytes);
+  auto* writer = partitionWriter(id);
+  // A writer that can't split the rows into pages keeps them in one page.
+  if (!writer->canEstimateWrites(*rows->type())) {
+    validateSpillBytesSize(bytes);
+  }
 
   IndexRange range{0, rows->size()};
-  return partitionWriter(id)->write(rows, folly::Range<IndexRange*>(&range, 1));
+  // The writer can reject the rows, so count them only once they are written.
+  const auto writtenBytes =
+      writer->write(rows, folly::Range<IndexRange*>(&range, 1));
+  updateSpilledInputBytes(bytes);
+  return writtenBytes;
 }
 
 SpillWriter* SpillState::partitionWriter(const SpillPartitionId& id) const {
@@ -353,7 +500,12 @@ SpillPartition::createUnorderedReader(
   for (auto& fileInfo : files_) {
     streams.push_back(
         FileSpillBatchStream::create(
-            SpillReadFile::create(fileInfo, bufferSize, pool, spillStats)));
+            SpillReadFile::create(
+                fileInfo,
+                bufferSize,
+                pool,
+                /*readAheadExecutor=*/nullptr,
+                spillStats)));
   }
   files_.clear();
   return std::make_unique<UnorderedStreamReader<BatchStream>>(
@@ -364,17 +516,21 @@ std::unique_ptr<TreeOfLosers<SpillMergeStream>>
 SpillPartition::createOrderedReaderInternal(
     uint64_t bufferSize,
     memory::MemoryPool* pool,
+    folly::Executor* readAheadExecutor,
     exec::SpillStats* spillStats) {
+  const bool enablePrefixKey{files_.size() > 1};
   std::vector<std::unique_ptr<SpillMergeStream>> streams;
   streams.reserve(files_.size());
   for (auto& fileInfo : files_) {
     streams.push_back(
         FileSpillMergeStream::create(
-            SpillReadFile::create(fileInfo, bufferSize, pool, spillStats)));
+            SpillReadFile::create(
+                fileInfo, bufferSize, pool, readAheadExecutor, spillStats),
+            enablePrefixKey));
   }
   files_.clear();
   // Check if the partition is empty or not.
-  if (FOLLY_UNLIKELY(streams.empty())) {
+  if (streams.empty()) [[unlikely]] {
     return nullptr;
   }
   return std::make_unique<TreeOfLosers<SpillMergeStream>>(std::move(streams));
@@ -439,14 +595,18 @@ SpillFileInfo mergeSpillFiles(
     uint64_t writeBufferSize,
     SpillFileMergeParams& mergeParams,
     memory::MemoryPool* pool,
+    folly::Executor* readAheadExecutor,
     exec::SpillStats* spillStats) {
   VELOX_CHECK_GT(files.size(), 0);
+  const bool enablePrefixKey{files.size() > 1};
   std::vector<std::unique_ptr<SpillMergeStream>> streams;
   streams.reserve(files.size());
   for (const auto& fileInfo : files) {
     streams.push_back(
         FileSpillMergeStream::create(
-            SpillReadFile::create(fileInfo, readBufferSize, pool, spillStats)));
+            SpillReadFile::create(
+                fileInfo, readBufferSize, pool, readAheadExecutor, spillStats),
+            enablePrefixKey));
   }
   const auto batchRows = estimateOutputBatchRows(
       streams, mergeParams.maxBatchRows, mergeParams.maxBatchBytes);
@@ -516,7 +676,7 @@ SpillPartition::createOrderedReader(
   VELOX_CHECK_NE(numMaxMergeFiles, 1);
   if (numMaxMergeFiles == 0 || files_.size() <= numMaxMergeFiles) {
     return createOrderedReaderInternal(
-        spillConfig.readBufferSize, pool, spillStats);
+        spillConfig.readBufferSize, pool, spillConfig.executor, spillStats);
   }
 
   SpillFileHeap orderedFiles(files_.begin(), files_.end());
@@ -544,6 +704,7 @@ SpillPartition::createOrderedReader(
         spillConfig.writeBufferSize,
         mergeParams,
         pool,
+        spillConfig.executor,
         spillStats);
     orderedFiles.push(mergedFile);
     files.clear();
@@ -555,7 +716,7 @@ SpillPartition::createOrderedReader(
     orderedFiles.pop();
   }
   return createOrderedReaderInternal(
-      spillConfig.readBufferSize, pool, spillStats);
+      spillConfig.readBufferSize, pool, spillConfig.executor, spillStats);
 }
 
 IterableSpillPartitionSet::IterableSpillPartitionSet() {
@@ -641,7 +802,7 @@ std::unique_ptr<SpillMergeStream> ConcatFilesSpillMergeStream::create(
     std::vector<std::unique_ptr<SpillReadFile>> spillFiles) {
   auto spillStream = std::unique_ptr<ConcatFilesSpillMergeStream>(
       new ConcatFilesSpillMergeStream(id, std::move(spillFiles)));
-  spillStream->nextBatch();
+  spillStream->setNextBatch();
   return spillStream;
 }
 
@@ -703,7 +864,7 @@ bool ConcatFilesSpillBatchStream::nextBatch(RowVectorPtr& batch) {
 
 SpillPartitionId::SpillPartitionId(uint32_t partitionNumber)
     : encodedId_(partitionNumber) {
-  if (FOLLY_UNLIKELY(partitionNumber >= (1 << kMaxPartitionBits))) {
+  if (partitionNumber >= (1 << kMaxPartitionBits)) [[unlikely]] {
     VELOX_FAIL(
         fmt::format(
             "Partition number {} exceeds max partition number {}",
@@ -716,7 +877,7 @@ SpillPartitionId::SpillPartitionId(
     SpillPartitionId parent,
     uint32_t partitionNumber) {
   const auto childSpillLevel = parent.spillLevel() + 1;
-  if (FOLLY_UNLIKELY(childSpillLevel > kMaxSpillLevel)) {
+  if (childSpillLevel > kMaxSpillLevel) [[unlikely]] {
     VELOX_FAIL(
         fmt::format(
             "Spill level {} exceeds max spill level {}",
@@ -777,7 +938,7 @@ uint32_t SpillPartitionId::partitionNumber() const {
 /// level.
 uint32_t SpillPartitionId::partitionNumber(uint32_t level) const {
   const auto leafLevel = spillLevel();
-  if (FOLLY_UNLIKELY(level > leafLevel)) {
+  if (level > leafLevel) [[unlikely]] {
     VELOX_FAIL(
         "spillLevel needs to be equal or smaller than leaf level {} vs {}",
         level,

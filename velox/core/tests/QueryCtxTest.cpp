@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/file/PlainUserNameTokenProvider.h"
 #include "velox/core/QueryCtx.h"
 
 namespace facebook::velox::core::test {
@@ -111,6 +112,63 @@ TEST_F(QueryCtxTest, withSysRootPool) {
   uint64_t reclaimableBytes{0};
   ASSERT_FALSE(
       queryPool->reclaimer()->reclaimableBytes(*queryPool, reclaimableBytes));
+}
+
+// Registry overrides follow a derived QueryCtx, and destination-only entries
+// remain in place.
+TEST_F(QueryCtxTest, copyRegistries) {
+  struct RegistryA {};
+  struct RegistryB {};
+  struct RegistryC {};
+
+  auto source = QueryCtx::create();
+  auto destination = QueryCtx::create();
+  auto registryA = std::make_shared<RegistryA>();
+  auto registryB = std::make_shared<RegistryB>();
+  auto registryC = std::make_shared<RegistryC>();
+  source->setRegistry("a", registryA);
+  source->setRegistry("b", registryB);
+  destination->setRegistry("c", registryC);
+
+  EXPECT_EQ(destination->registry<RegistryA>("a"), nullptr);
+  EXPECT_EQ(destination->registry<RegistryB>("b"), nullptr);
+  EXPECT_EQ(destination->registry<RegistryC>("c"), registryC);
+
+  destination->copyRegistriesFrom(*source);
+
+  EXPECT_EQ(destination->registry<RegistryA>("a"), registryA);
+  EXPECT_EQ(destination->registry<RegistryB>("b"), registryB);
+  EXPECT_EQ(destination->registry<RegistryC>("c"), registryC);
+}
+
+// Registry copies reject conflicts unless replacement is requested, and a
+// rejected copy leaves the destination unchanged.
+TEST_F(QueryCtxTest, copyRegistryConflicts) {
+  struct RegistryA {};
+  struct RegistryB {};
+  struct RegistryC {};
+
+  auto source = QueryCtx::create();
+  auto destination = QueryCtx::create();
+  auto registryA = std::make_shared<RegistryA>();
+  auto sourceRegistryB = std::make_shared<RegistryB>();
+  auto destinationRegistryB = std::make_shared<RegistryB>();
+  auto registryC = std::make_shared<RegistryC>();
+  source->setRegistry("a", registryA);
+  source->setRegistry("b", sourceRegistryB);
+  destination->setRegistry("b", destinationRegistryB);
+  destination->setRegistry("c", registryC);
+
+  VELOX_ASSERT_THROW(
+      destination->copyRegistriesFrom(*source), "Registry already set: b");
+  EXPECT_EQ(destination->registry<RegistryA>("a"), nullptr);
+  EXPECT_EQ(destination->registry<RegistryB>("b"), destinationRegistryB);
+  EXPECT_EQ(destination->registry<RegistryC>("c"), registryC);
+
+  destination->copyRegistriesFrom(*source, /*overwrite=*/true);
+  EXPECT_EQ(destination->registry<RegistryA>("a"), registryA);
+  EXPECT_EQ(destination->registry<RegistryB>("b"), sourceRegistryB);
+  EXPECT_EQ(destination->registry<RegistryC>("c"), registryC);
 }
 
 TEST_F(QueryCtxTest, releaseCallbacks) {
@@ -230,5 +288,22 @@ TEST_F(QueryCtxTest, builderReleaseCallbacks) {
   // After QueryCtx destruction, all callbacks should have been invoked.
   ASSERT_EQ(callbackCount, 2);
   ASSERT_EQ(capturedQueryId, "builder_test_query_id");
+}
+
+TEST_F(QueryCtxTest, setTokenProvider) {
+  auto queryCtx = QueryCtx::create();
+  EXPECT_EQ(queryCtx->tokenProvider(), nullptr);
+
+  const auto tokenProvider =
+      std::make_shared<filesystems::PlainUserNameTokenProvider>("user");
+  queryCtx->setTokenProvider(tokenProvider);
+  EXPECT_EQ(queryCtx->tokenProvider(), tokenProvider);
+
+  VELOX_ASSERT_USER_THROW(
+      queryCtx->setTokenProvider(tokenProvider),
+      "Token provider is already set");
+  VELOX_ASSERT_USER_THROW(
+      QueryCtx::create()->setTokenProvider(nullptr),
+      "Token provider must not be null");
 }
 } // namespace facebook::velox::core::test

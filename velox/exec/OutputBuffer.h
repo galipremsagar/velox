@@ -241,8 +241,9 @@ class OutputBuffer {
       DataAvailableCallback notify,
       DataConsumerActiveCheckCallback activeCheck);
 
-  /// Continues any possibly waiting producers. Called when the producer task
-  /// has an error or cancellation.
+  /// Continues any possibly waiting producers and notifies any waiting
+  /// consumers with no data. Called when the producer task has an error or
+  /// cancellation.
   void terminate();
 
   std::string toString();
@@ -320,7 +321,7 @@ class OutputBuffer {
   /// data.
   const uint64_t maxSize_;
   // When 'bufferedBytes_' goes below 'continueSize_', blocked producers are
-  // resumed.
+  // resumed. At least 1, so an empty buffer resumes them.
   const uint64_t continueSize_;
   const std::unique_ptr<ArbitraryBuffer> arbitraryBuffer_;
 

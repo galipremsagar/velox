@@ -16,6 +16,7 @@
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 
 #include <algorithm>
+#include <type_traits>
 
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
@@ -43,8 +44,8 @@ MapTypeBuilder& TypeBuilder::asMap() {
   return dynamic_cast<MapTypeBuilder&>(*this);
 }
 
-SlidingWindowMapTypeBuilder& TypeBuilder::asSlidingWindowMap() {
-  return dynamic_cast<SlidingWindowMapTypeBuilder&>(*this);
+MapWithOffsetsTypeBuilder& TypeBuilder::asMapWithOffsets() {
+  return dynamic_cast<MapWithOffsetsTypeBuilder&>(*this);
 }
 
 RowTypeBuilder& TypeBuilder::asRow() {
@@ -63,6 +64,10 @@ ArrayWithOffsetsTypeBuilder& TypeBuilder::asArrayWithOffsets() {
   return dynamic_cast<ArrayWithOffsetsTypeBuilder&>(*this);
 }
 
+SlidingWindowArrayTypeBuilder& TypeBuilder::asSlidingWindowArray() {
+  return dynamic_cast<SlidingWindowArrayTypeBuilder&>(*this);
+}
+
 const ScalarTypeBuilder& TypeBuilder::asScalar() const {
   return dynamic_cast<const ScalarTypeBuilder&>(*this);
 }
@@ -79,8 +84,8 @@ const MapTypeBuilder& TypeBuilder::asMap() const {
   return dynamic_cast<const MapTypeBuilder&>(*this);
 }
 
-const SlidingWindowMapTypeBuilder& TypeBuilder::asSlidingWindowMap() const {
-  return dynamic_cast<const SlidingWindowMapTypeBuilder&>(*this);
+const MapWithOffsetsTypeBuilder& TypeBuilder::asMapWithOffsets() const {
+  return dynamic_cast<const MapWithOffsetsTypeBuilder&>(*this);
 }
 
 const RowTypeBuilder& TypeBuilder::asRow() const {
@@ -97,6 +102,10 @@ const HybridFlatMapTypeBuilder& TypeBuilder::asHybridFlatMap() const {
 
 const ArrayWithOffsetsTypeBuilder& TypeBuilder::asArrayWithOffsets() const {
   return dynamic_cast<const ArrayWithOffsetsTypeBuilder&>(*this);
+}
+
+const SlidingWindowArrayTypeBuilder& TypeBuilder::asSlidingWindowArray() const {
+  return dynamic_cast<const SlidingWindowArrayTypeBuilder&>(*this);
 }
 
 Kind TypeBuilder::kind() const {
@@ -211,6 +220,38 @@ void ArrayWithOffsetsTypeBuilder::setChildren(
   elements_ = std::move(elements);
 }
 
+SlidingWindowArrayTypeBuilder::SlidingWindowArrayTypeBuilder(
+    SchemaBuilder& schemaBuilder)
+    : TypeBuilder(schemaBuilder, Kind::SlidingWindowArray),
+      offsetsDescriptor_{
+          schemaBuilder_.allocateStreamOffset(),
+          ScalarKind::UInt32},
+      lengthsDescriptor_{
+          schemaBuilder_.allocateStreamOffset(),
+          ScalarKind::UInt32} {}
+
+const StreamDescriptorBuilder&
+SlidingWindowArrayTypeBuilder::offsetsDescriptor() const {
+  return offsetsDescriptor_;
+}
+
+const StreamDescriptorBuilder&
+SlidingWindowArrayTypeBuilder::lengthsDescriptor() const {
+  return lengthsDescriptor_;
+}
+
+const TypeBuilder& SlidingWindowArrayTypeBuilder::elements() const {
+  return *elements_;
+}
+
+void SlidingWindowArrayTypeBuilder::setChildren(
+    std::shared_ptr<TypeBuilder> elements) {
+  NIMBLE_CHECK_NULL(
+      elements_, "SlidingWindowArrayTypeBuilder elements already initialized.");
+  schemaBuilder_.registerChild(elements);
+  elements_ = std::move(elements);
+}
+
 RowTypeBuilder::RowTypeBuilder(
     SchemaBuilder& schemaBuilder,
     size_t childrenCount)
@@ -261,9 +302,9 @@ void RowTypeBuilder::addChild(
   children_.push_back(std::move(child));
 }
 
-SlidingWindowMapTypeBuilder::SlidingWindowMapTypeBuilder(
+MapWithOffsetsTypeBuilder::MapWithOffsetsTypeBuilder(
     SchemaBuilder& schemaBuilder)
-    : TypeBuilder{schemaBuilder, Kind::SlidingWindowMap},
+    : TypeBuilder{schemaBuilder, Kind::MapWithOffsets},
       offsetsDescriptor_{
           schemaBuilder_.allocateStreamOffset(),
           ScalarKind::UInt32},
@@ -271,31 +312,31 @@ SlidingWindowMapTypeBuilder::SlidingWindowMapTypeBuilder(
           schemaBuilder_.allocateStreamOffset(),
           ScalarKind::UInt32} {}
 
-const StreamDescriptorBuilder& SlidingWindowMapTypeBuilder::offsetsDescriptor()
+const StreamDescriptorBuilder& MapWithOffsetsTypeBuilder::offsetsDescriptor()
     const {
   return offsetsDescriptor_;
 }
 
-const StreamDescriptorBuilder& SlidingWindowMapTypeBuilder::lengthsDescriptor()
+const StreamDescriptorBuilder& MapWithOffsetsTypeBuilder::lengthsDescriptor()
     const {
   return lengthsDescriptor_;
 }
 
-const TypeBuilder& SlidingWindowMapTypeBuilder::keys() const {
+const TypeBuilder& MapWithOffsetsTypeBuilder::keys() const {
   return *keys_;
 }
 
-const TypeBuilder& SlidingWindowMapTypeBuilder::values() const {
+const TypeBuilder& MapWithOffsetsTypeBuilder::values() const {
   return *values_;
 }
 
-void SlidingWindowMapTypeBuilder::setChildren(
+void MapWithOffsetsTypeBuilder::setChildren(
     std::shared_ptr<TypeBuilder> keys,
     std::shared_ptr<TypeBuilder> values) {
   NIMBLE_CHECK_NULL(
-      keys_, "SlidingWindowMapTypeBuilder keys already initialized.");
+      keys_, "MapWithOffsetsTypeBuilder keys already initialized.");
   NIMBLE_CHECK_NULL(
-      values_, "SlidingWindowMapTypeBuilder values already initialized.");
+      values_, "MapWithOffsetsTypeBuilder values already initialized.");
   schemaBuilder_.registerChild(keys);
   schemaBuilder_.registerChild(values);
   keys_ = std::move(keys);
@@ -361,10 +402,14 @@ const StreamDescriptorBuilder& FlatMapTypeBuilder::addChild(
 HybridFlatMapTypeBuilder::HybridFlatMapTypeBuilder(
     SchemaBuilder& schemaBuilder,
     ScalarKind keyScalarKind,
-    bool requiresDefaultGroup)
+    HybridFlatMap::KeyPresenceMode defaultGroupKeyPresenceMode,
+    bool requiresDefaultGroup,
+    std::optional<EncodingLayout> groupKeysLayout)
     : TypeBuilder{schemaBuilder, Kind::HybridFlatMap},
       keyScalarKind_{keyScalarKind},
       requiresDefaultGroup_{requiresDefaultGroup},
+      defaultGroupKeyPresenceMode_{defaultGroupKeyPresenceMode},
+      groupKeysLayout_{std::move(groupKeysLayout)},
       nullsDescriptor_{
           schemaBuilder_.allocateStreamOffset(),
           ScalarKind::Bool} {}
@@ -382,44 +427,30 @@ bool HybridFlatMapTypeBuilder::requiresDefaultGroup() const {
   return requiresDefaultGroup_;
 }
 
-namespace {
-
-// Rejects Default keys that repeat or already belong to a configured group.
-// Default can arrive with thousands of keys from a projected schema, so the
-// configured keys are probed against the Default keys rather than binary
-// searching every configured group for each Default key.
-template <typename StoredGroups>
-void checkNewDefaultGroupKeys(
-    const std::vector<std::string>& groupKeys,
-    const StoredGroups& configuredGroups) {
-  folly::F14FastSet<std::string_view> defaultKeys;
-  defaultKeys.reserve(groupKeys.size());
-  for (const auto& key : groupKeys) {
-    NIMBLE_CHECK(
-        defaultKeys.insert(key).second,
-        "Duplicate Hybrid FlatMap key: '{}'.",
-        key);
-  }
-  for (const auto& group : configuredGroups) {
-    for (const auto& key : group.groupKeys) {
-      NIMBLE_CHECK(
-          !defaultKeys.contains(key),
-          "Duplicate Hybrid FlatMap key: '{}'.",
-          key);
-    }
-  }
+HybridFlatMap::KeyPresenceMode
+HybridFlatMapTypeBuilder::defaultGroupKeyPresenceMode() const {
+  return defaultGroupKeyPresenceMode_;
 }
 
-} // namespace
+bool HybridFlatMapTypeBuilder::useKeyPresentList(uint32_t groupId) const {
+  return HybridFlatMap::hasKeyPresenceList(
+      defaultGroupKeyPresenceMode_, groupId);
+}
 
-HybridFlatMapTypeBuilder::GroupDescriptor HybridFlatMapTypeBuilder::addGroup(
+const EncodingLayout* HybridFlatMapTypeBuilder::groupKeysLayout() const {
+  return groupKeysLayout_.has_value() ? &*groupKeysLayout_ : nullptr;
+}
+
+HybridFlatMapTypeBuilder::Group HybridFlatMapTypeBuilder::addGroup(
     uint32_t groupId,
-    std::vector<std::string> groupKeys,
+    const std::vector<std::string>& groupKeys,
     std::shared_ptr<TypeBuilder> valueType) {
   const auto isDefaultGroup = HybridFlatMap::isDefaultGroup(groupId);
-  NIMBLE_CHECK(
-      !isDefaultGroup || !defaultGroupIndex_.has_value(),
-      "Hybrid FlatMap has multiple Default groups.");
+  if (isDefaultGroup) {
+    NIMBLE_CHECK(
+        !defaultGroupIndex_.has_value(),
+        "Hybrid FlatMap has multiple Default groups.");
+  }
   NIMBLE_CHECK(
       std::none_of(
           groups_.begin(),
@@ -427,58 +458,34 @@ HybridFlatMapTypeBuilder::GroupDescriptor HybridFlatMapTypeBuilder::addGroup(
           [&](const auto& group) { return group.groupId == groupId; }),
       "Duplicate Hybrid FlatMap group ID: {}.",
       groupId);
-  detail::checkHybridFlatMapGroupKeys(groupId, groupKeys);
-  if (isDefaultGroup) {
-    checkNewDefaultGroupKeys(groupKeys, groups_);
-  } else {
-    for (const auto& key : groupKeys) {
-      NIMBLE_CHECK(
-          !containsKey(key), "Duplicate Hybrid FlatMap key: '{}'.", key);
-    }
-  }
+  detail::checkHybridFlatMapDefaultKeys(
+      defaultGroupKeyPresenceMode_, groupId, groupKeys);
   schemaBuilder_.registerChild(valueType);
-  auto& group = groups_.emplace_back(
+  groups_.push_back(
       StoredGroup{
           .groupId = groupId,
-          .groupKeys = std::move(groupKeys),
+          .groupKeys = groupKeys,
           .keyPresenceDescriptor = std::make_unique<StreamDescriptorBuilder>(
-              schemaBuilder_.allocateStreamOffset(), ScalarKind::Bool),
+              schemaBuilder_.allocateStreamOffset(),
+              useKeyPresentList(groupId) ? keyScalarKind_ : ScalarKind::Bool),
           .inMapDescriptor = std::make_unique<StreamDescriptorBuilder>(
               schemaBuilder_.allocateStreamOffset(), ScalarKind::Bool),
           .valueType = std::move(valueType),
       });
   if (isDefaultGroup) {
     defaultGroupIndex_ = groups_.size() - 1;
-    defaultGroupKeys_.insert(group.groupKeys.begin(), group.groupKeys.end());
   }
-  NIMBLE_CHECK_NOT_NULL(
-      group.keyPresenceDescriptor,
-      "Hybrid FlatMap key-presence descriptor is not initialized.");
-  return {
-      .keyPresenceDescriptor = *group.keyPresenceDescriptor,
-      .inMapDescriptor = *group.inMapDescriptor,
-  };
+  return groupAt(groups_.size() - 1);
 }
 
-void HybridFlatMapTypeBuilder::appendDefaultGroupKey(std::string key) {
-  NIMBLE_CHECK(
-      defaultGroupIndex_.has_value(),
-      "Hybrid FlatMap Default group is not initialized.");
-  NIMBLE_CHECK(!key.empty(), "Hybrid FlatMap key cannot be empty.");
-  NIMBLE_CHECK(!containsKey(key), "Duplicate Hybrid FlatMap key: '{}'.", key);
-  defaultGroupKeys_.insert(key);
-  groups_[*defaultGroupIndex_].groupKeys.push_back(std::move(key));
-}
-
-bool HybridFlatMapTypeBuilder::containsKey(std::string_view key) const {
-  for (const auto& group : groups_) {
-    if (!HybridFlatMap::isDefaultGroup(group.groupId) &&
-        std::binary_search(
-            group.groupKeys.begin(), group.groupKeys.end(), key)) {
-      return true;
-    }
-  }
-  return defaultGroupKeys_.contains(key);
+HybridFlatMapTypeBuilder::Group HybridFlatMapTypeBuilder::addGroup(
+    uint32_t groupId,
+    const std::vector<std::string>& groupKeys,
+    std::string_view encodedKeys,
+    std::shared_ptr<TypeBuilder> valueType) {
+  addGroup(groupId, groupKeys, std::move(valueType));
+  groups_.back().encodedKeys = encodedKeys;
+  return groupAt(groups_.size() - 1);
 }
 
 size_t HybridFlatMapTypeBuilder::groupCount() const {
@@ -498,8 +505,11 @@ HybridFlatMapTypeBuilder::Group HybridFlatMapTypeBuilder::groupAt(
       .keyPresenceDescriptor = *group.keyPresenceDescriptor,
       .inMapDescriptor = *group.inMapDescriptor,
       .valueType = *group.valueType,
+      .encodedKeys = group.encodedKeys,
   };
 }
+
+SchemaBuilder::SchemaBuilder(velox::memory::MemoryPool* pool) : pool_{pool} {}
 
 std::shared_ptr<ScalarTypeBuilder> SchemaBuilder::createScalarTypeBuilder(
     ScalarKind scalarKind) {
@@ -559,6 +569,21 @@ SchemaBuilder::createArrayWithOffsetsTypeBuilder() {
   return type;
 }
 
+std::shared_ptr<SlidingWindowArrayTypeBuilder>
+SchemaBuilder::createSlidingWindowArrayTypeBuilder() {
+  struct MakeSharedEnabler : public SlidingWindowArrayTypeBuilder {
+    explicit MakeSharedEnabler(SchemaBuilder& schemaBuilder)
+        : SlidingWindowArrayTypeBuilder{schemaBuilder} {}
+  };
+
+  auto type = std::make_shared<MakeSharedEnabler>(*this);
+
+  // This new type builder is not attached to a parent, therefore it is a new
+  // tree "root" (as of now), so we add it to the roots list.
+  roots_.insert(type);
+  return type;
+}
+
 std::shared_ptr<RowTypeBuilder> SchemaBuilder::createRowTypeBuilder(
     size_t childrenCount) {
   struct MakeSharedEnabler : public RowTypeBuilder {
@@ -586,11 +611,11 @@ std::shared_ptr<MapTypeBuilder> SchemaBuilder::createMapTypeBuilder() {
   return type;
 }
 
-std::shared_ptr<SlidingWindowMapTypeBuilder>
-SchemaBuilder::createSlidingWindowMapTypeBuilder() {
-  struct MakeSharedEnabler : public SlidingWindowMapTypeBuilder {
+std::shared_ptr<MapWithOffsetsTypeBuilder>
+SchemaBuilder::createMapWithOffsetsTypeBuilder() {
+  struct MakeSharedEnabler : public MapWithOffsetsTypeBuilder {
     explicit MakeSharedEnabler(SchemaBuilder& schemaBuilder)
-        : SlidingWindowMapTypeBuilder{schemaBuilder} {}
+        : MapWithOffsetsTypeBuilder{schemaBuilder} {}
   };
   auto type = std::make_shared<MakeSharedEnabler>(*this);
 
@@ -617,7 +642,9 @@ std::shared_ptr<FlatMapTypeBuilder> SchemaBuilder::createFlatMapTypeBuilder(
 std::shared_ptr<HybridFlatMapTypeBuilder>
 SchemaBuilder::createHybridFlatMapTypeBuilder(
     ScalarKind keyScalarKind,
-    bool projection) {
+    HybridFlatMap::KeyPresenceMode defaultGroupKeyPresenceMode,
+    bool projection,
+    std::optional<EncodingLayout> groupKeysLayout) {
   NIMBLE_USER_CHECK(
       HybridFlatMap::supportedKeyKind(keyScalarKind),
       "Hybrid FlatMap key kind is unsupported: {}.",
@@ -626,14 +653,22 @@ SchemaBuilder::createHybridFlatMapTypeBuilder(
     MakeSharedEnabler(
         SchemaBuilder& schemaBuilder,
         ScalarKind keyScalarKind,
-        bool projection)
+        HybridFlatMap::KeyPresenceMode defaultGroupKeyPresenceMode,
+        bool projection,
+        std::optional<EncodingLayout> groupKeysLayout)
         : HybridFlatMapTypeBuilder(
               schemaBuilder,
               keyScalarKind,
-              /*requiresDefaultGroup=*/!projection) {}
+              defaultGroupKeyPresenceMode,
+              /*requiresDefaultGroup=*/!projection,
+              std::move(groupKeysLayout)) {}
   };
-  auto type =
-      std::make_shared<MakeSharedEnabler>(*this, keyScalarKind, projection);
+  auto type = std::make_shared<MakeSharedEnabler>(
+      *this,
+      keyScalarKind,
+      defaultGroupKeyPresenceMode,
+      projection,
+      std::move(groupKeysLayout));
   roots_.insert(type);
   return type;
 }
@@ -672,6 +707,22 @@ std::optional<offset_size> SchemaBuilder::sharedDictionaryStreamOffset(
     return std::nullopt;
   }
   return iterator->second;
+}
+
+std::vector<offset_size> SchemaBuilder::createStripeIndexStreams(
+    uint32_t count) {
+  NIMBLE_CHECK_GT(count, 0);
+  NIMBLE_CHECK_EQ(
+      currentOffset_,
+      0,
+      "The stripe index streams must be the first streams allocated.");
+  std::vector<offset_size> streamIds;
+  streamIds.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    streamIds.emplace_back(allocateStreamOffset());
+  }
+  stripeIndexStreamCount_ = count;
+  return streamIds;
 }
 
 const std::shared_ptr<const TypeBuilder>& SchemaBuilder::root() const {
@@ -714,39 +765,118 @@ const Type& schemaChild(const std::shared_ptr<const Type>& type) {
 }
 
 void validateForSerialization(const HybridFlatMapTypeBuilder& hybridMap) {
+  folly::F14FastMap<std::string_view, size_t> groupIndices;
   detail::validateHybridFlatMapGroups(
       hybridMap.groupCount(),
       hybridMap.requiresDefaultGroup(),
       [&hybridMap](size_t index) { return hybridMap.groupAt(index).groupId; },
       [&hybridMap](size_t index) -> const auto& {
         return hybridMap.groupAt(index).groupKeys;
-      });
+      },
+      groupIndices);
 
   // Group validation guarantees at least one group, so group 0 is the
   // reference and the comparison starts at 1.
   const auto& expectedValueType = hybridMap.groupAt(0).valueType;
   for (size_t i = 1; i < hybridMap.groupCount(); ++i) {
-    const auto& valueType = hybridMap.groupAt(i).valueType;
-    const bool hasSameLogicalType =
-        detail::sameLogicalType(expectedValueType, valueType);
+    const bool hasSameLogicalType = detail::sameLogicalType(
+        expectedValueType, hybridMap.groupAt(i).valueType);
     NIMBLE_CHECK(
         hasSameLogicalType,
         "Hybrid FlatMap groups must have the same logical value type.");
   }
+
+  // The owner of the Default keys can append to them after addGroup() checked
+  // them, so a Default group that lists its keys per batch is checked again.
+  for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
+    const auto& group = hybridMap.groupAt(i);
+    detail::checkHybridFlatMapDefaultKeys(
+        hybridMap.defaultGroupKeyPresenceMode(),
+        group.groupId,
+        group.groupKeys);
+  }
 }
 
-// A reader-side type validates its groups in HybridFlatMapType's constructor.
+// A reader-side type validates its groups when its HybridFlatMap is built.
 void validateForSerialization(const HybridFlatMapType&) {}
 
+// Returns the HybridFlatMap attribute of a type builder: copies of the IDs and
+// of the keys it views, which a bitmap Default's owner appends to between
+// calls, with the keys encoded in the builder's layout, when it names one,
+// allocating from `pool`.
+std::string serializeHybridFlatMap(
+    const HybridFlatMapTypeBuilder& hybridMap,
+    velox::memory::MemoryPool* pool) {
+  std::vector<HybridFlatMap::Group> groups;
+  groups.reserve(hybridMap.groupCount());
+  for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
+    const auto group = hybridMap.groupAt(i);
+    groups.push_back(
+        HybridFlatMap::Group{
+            .groupId = group.groupId,
+            .groupKeys = group.groupKeys,
+            .encodedKeys = std::string(group.encodedKeys),
+        });
+  }
+  return HybridFlatMap::serialize(
+      hybridMap.keyScalarKind(),
+      groups,
+      hybridMap.defaultGroupKeyPresenceMode(),
+      hybridMap.groupKeysLayout(),
+      pool);
+}
+
+// Returns the HybridFlatMap attribute of a reader-side type: the groups its
+// HybridFlatMap holds, which copy the streams their keys were recorded in.
+std::string serializeHybridFlatMap(
+    const HybridFlatMapType& hybridMap,
+    velox::memory::MemoryPool* pool) {
+  return HybridFlatMap::serialize(
+      hybridMap.keyScalarKind(),
+      hybridMap.hybridFlatMap().groups(),
+      hybridMap.defaultGroupKeyPresenceMode(),
+      /*groupKeysLayout=*/nullptr,
+      pool);
+}
+
+// Stores `serialized` groups as the reserved Hybrid FlatMap attribute among
+// `attributes`, the attributes of a schema node: appends it when absent, or
+// replaces its stale value in place.
+void setHybridFlatMapAttribute(
+    std::vector<std::pair<std::string, std::string>>& attributes,
+    std::string serialized) {
+  const auto isHybridFlatMapAttribute = [](const auto& attribute) {
+    return attribute.first == HybridFlatMapType::kAttributeName;
+  };
+  const auto existing = std::find_if(
+      attributes.begin(), attributes.end(), isHybridFlatMapAttribute);
+  if (existing == attributes.end()) {
+    attributes.emplace_back(
+        HybridFlatMapType::kAttributeName, std::move(serialized));
+  } else {
+    existing->second = std::move(serialized);
+  }
+
+  NIMBLE_CHECK_EQ(
+      std::count_if(
+          attributes.begin(), attributes.end(), isHybridFlatMapAttribute),
+      1,
+      "Hybrid FlatMap metadata attribute must be unique.");
+}
+
+// Appends the nodes of `type` and its descendants, the first named `name`.
+// Hybrid FlatMap type builders that name a group keys layout encode their
+// keys, allocating from `pool`.
 template <typename TypeLike>
 void addSchemaNode(
     std::vector<SchemaNode>& nodes,
     const TypeLike& type,
-    std::optional<std::string> name = std::nullopt) {
+    std::optional<std::string> name,
+    velox::memory::MemoryPool* pool) {
   // Attributes are owned by the logical type and are emitted onto the first
   // (primary) SchemaNode for that type. Synthetic child stream
   // descriptor nodes (e.g. nanos for TimestampMicroNano, offsets for
-  // ArrayWithOffsets, lengths for SlidingWindowMap, in-map nodes for
+  // ArrayWithOffsets, lengths for MapWithOffsets, in-map nodes for
   // FlatMap) do not carry attributes.
   switch (type.kind()) {
     case Kind::Scalar: {
@@ -786,7 +916,8 @@ void addSchemaNode(
           std::move(name),
           /*childrenCount*/ 0,
           type.attributes());
-      addSchemaNode(nodes, schemaChild(array.elements()));
+      addSchemaNode(
+          nodes, schemaChild(array.elements()), /*name=*/std::nullopt, pool);
       break;
     }
     case Kind::ArrayWithOffsets: {
@@ -803,7 +934,26 @@ void addSchemaNode(
           array.offsetsDescriptor().offset(),
           ScalarKind::UInt32,
           std::nullopt);
-      addSchemaNode(nodes, schemaChild(array.elements()));
+      addSchemaNode(
+          nodes, schemaChild(array.elements()), /*name=*/std::nullopt, pool);
+      break;
+    }
+    case Kind::SlidingWindowArray: {
+      const auto& array = type.asSlidingWindowArray();
+      nodes.emplace_back(
+          type.kind(),
+          array.lengthsDescriptor().offset(),
+          ScalarKind::UInt32,
+          std::move(name),
+          /*childrenCount*/ 0,
+          type.attributes());
+      nodes.emplace_back(
+          Kind::Scalar,
+          array.offsetsDescriptor().offset(),
+          ScalarKind::UInt32,
+          std::nullopt);
+      addSchemaNode(
+          nodes, schemaChild(array.elements()), /*name=*/std::nullopt, pool);
       break;
     }
     case Kind::Row: {
@@ -816,7 +966,7 @@ void addSchemaNode(
           row.childrenCount(),
           type.attributes());
       for (size_t i = 0; i < row.childrenCount(); ++i) {
-        addSchemaNode(nodes, schemaChild(row.childAt(i)), row.nameAt(i));
+        addSchemaNode(nodes, schemaChild(row.childAt(i)), row.nameAt(i), pool);
       }
       break;
     }
@@ -829,12 +979,14 @@ void addSchemaNode(
           std::move(name),
           /*childrenCount*/ 0,
           type.attributes());
-      addSchemaNode(nodes, schemaChild(map.keys()));
-      addSchemaNode(nodes, schemaChild(map.values()));
+      addSchemaNode(
+          nodes, schemaChild(map.keys()), /*name=*/std::nullopt, pool);
+      addSchemaNode(
+          nodes, schemaChild(map.values()), /*name=*/std::nullopt, pool);
       break;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = type.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = type.asMapWithOffsets();
       nodes.emplace_back(
           type.kind(),
           map.offsetsDescriptor().offset(),
@@ -847,8 +999,10 @@ void addSchemaNode(
           map.lengthsDescriptor().offset(),
           ScalarKind::UInt32,
           std::nullopt);
-      addSchemaNode(nodes, schemaChild(map.keys()));
-      addSchemaNode(nodes, schemaChild(map.values()));
+      addSchemaNode(
+          nodes, schemaChild(map.keys()), /*name=*/std::nullopt, pool);
+      addSchemaNode(
+          nodes, schemaChild(map.values()), /*name=*/std::nullopt, pool);
       break;
     }
     case Kind::FlatMap: {
@@ -872,7 +1026,8 @@ void addSchemaNode(
             map.inMapDescriptorAt(i).offset(),
             ScalarKind::Bool,
             map.nameAt(i));
-        addSchemaNode(nodes, schemaChild(map.childAt(i)));
+        addSchemaNode(
+            nodes, schemaChild(map.childAt(i)), /*name=*/std::nullopt, pool);
       }
 
       break;
@@ -880,18 +1035,9 @@ void addSchemaNode(
     case Kind::HybridFlatMap: {
       const auto& hybridMap = type.asHybridFlatMap();
       validateForSerialization(hybridMap);
-      HybridFlatMap metadata;
-      metadata.groups.reserve(hybridMap.groupCount());
-      for (size_t i = 0; i < hybridMap.groupCount(); ++i) {
-        const auto& group = hybridMap.groupAt(i);
-        metadata.groups.push_back(
-            HybridFlatMap::Group{
-                .groupId = group.groupId,
-                .groupKeys = group.groupKeys,
-            });
-      }
       auto attributes = type.attributes();
-      metadata.setAttribute(attributes);
+      setHybridFlatMapAttribute(
+          attributes, serializeHybridFlatMap(hybridMap, pool));
       nodes.emplace_back(
           type.kind(),
           hybridMap.nullsDescriptor().offset(),
@@ -904,14 +1050,15 @@ void addSchemaNode(
         nodes.emplace_back(
             Kind::Scalar,
             group.keyPresenceDescriptor.offset(),
-            ScalarKind::Bool,
+            group.keyPresenceDescriptor.scalarKind(),
             std::nullopt);
         nodes.emplace_back(
             Kind::Scalar,
             group.inMapDescriptor.offset(),
             group.inMapDescriptor.scalarKind(),
             std::nullopt);
-        addSchemaNode(nodes, schemaChild(group.valueType));
+        addSchemaNode(
+            nodes, schemaChild(group.valueType), /*name=*/std::nullopt, pool);
       }
       break;
     }
@@ -927,13 +1074,15 @@ std::vector<SchemaNode> SchemaBuilder::schemaNodes() const {
   auto& root = this->root();
   std::vector<SchemaNode> nodes;
   nodes.reserve(currentOffset_);
-  addSchemaNode(nodes, *root);
+  addSchemaNode(nodes, *root, /*name=*/std::nullopt, pool_);
   return nodes;
 }
 
-std::vector<SchemaNode> schemaNodes(const Type& type) {
+std::vector<SchemaNode> schemaNodes(
+    const Type& type,
+    velox::memory::MemoryPool* pool) {
   std::vector<SchemaNode> nodes;
-  addSchemaNode(nodes, type);
+  addSchemaNode(nodes, type, /*name=*/std::nullopt, pool);
   return nodes;
 }
 
@@ -974,8 +1123,8 @@ void printType(
       out << "\n";
       break;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = builder.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = builder.asMapWithOffsets();
       out << "[o:" << map.offsetsDescriptor().offset()
           << ",l:" << map.lengthsDescriptor().offset() << "]SLIDINGWINDOWMAP\n";
       printType(out, map.keys(), indentation + 2, "keys");
@@ -1024,6 +1173,15 @@ void printType(
       const auto& array = builder.asArrayWithOffsets();
       out << "[" << array.offsetsDescriptor().offset() << ","
           << array.lengthsDescriptor().offset() << "]OFFSETARRAY\n";
+      printType(out, array.elements(), indentation + 2, "elements");
+      out << "\n";
+      break;
+    }
+    case Kind::SlidingWindowArray: {
+      const auto& array = builder.asSlidingWindowArray();
+      out << "[o:" << array.offsetsDescriptor().offset()
+          << ",l:" << array.lengthsDescriptor().offset()
+          << "]SLIDINGWINDOWARRAY\n";
       printType(out, array.elements(), indentation + 2, "elements");
       out << "\n";
       break;

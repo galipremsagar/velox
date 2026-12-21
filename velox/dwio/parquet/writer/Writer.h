@@ -20,11 +20,11 @@
 #include "velox/common/compression/Compression.h"
 #include "velox/common/config/Config.h"
 #include "velox/dwio/common/DataBuffer.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/FileMetadata.h"
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/common/FlushPolicy.h"
 #include "velox/dwio/common/Options.h"
-#include "velox/dwio/common/ParquetFieldId.h"
 #include "velox/dwio/common/Writer.h"
 #include "velox/dwio/common/WriterFactory.h"
 #include "velox/dwio/parquet/writer/arrow/Metadata.h"
@@ -132,6 +132,9 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   std::shared_ptr<CodecOptions> codecOptions;
   std::unordered_map<std::string, common::CompressionKind>
       columnCompressionsMap;
+  /// Encodings of the values that are not dictionary encoded, by column
+  /// path, e.g. "c0" or "c1.f0", instead of 'encoding'.
+  std::unordered_map<std::string, arrow::Encoding::type> columnEncodingsMap;
 
   /// Timestamp unit for Parquet write through Arrow bridge.
   /// Default if not specified: TimestampPrecision::kNanoseconds (9).
@@ -144,7 +147,14 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   std::optional<int64_t> dataPageSize;
   std::optional<int64_t> dictionaryPageSizeLimit;
   std::optional<uint64_t> rowGroupSizeBytes;
+  /// Maximum number of rows in a row group.
+  std::optional<uint64_t> rowGroupRows;
   std::optional<bool> enableDictionary;
+  /// Controls the level of Parquet size statistics written by the Arrow bridge.
+  /// NONE disables size statistics; COLUMN_CHUNK writes column-chunk
+  /// statistics; PAGE_AND_COLUMN_CHUNK also writes per-page statistics.
+  /// Page-level statistics require enableWritePageIndex to be enabled.
+  std::optional<arrow::SizeStatisticsLevel> sizeStatisticsLevel;
   /// Controls how DECIMAL values are stored by the Writer.
   /// - If unset, the Writer defaults to storing as integer (true),
   /// using INT32/INT64 for short DECIMAL precisions; higher precisions are
@@ -165,7 +175,7 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   /// If provided, the writer will use these IDs for the schema fields.
   /// If not provided, the field_id will be -1.
   /// The structure should match the schema hierarchy with nested children.
-  std::vector<ParquetFieldId> parquetFieldIds;
+  std::vector<dwio::common::FieldId> parquetFieldIds;
 };
 
 // Writes Velox vectors into  a DataSink using Arrow Parquet writer.
@@ -249,7 +259,7 @@ class Writer : public dwio::common::Writer {
 
   std::shared_ptr<ArrowContext> arrowContext_;
 
-  std::vector<ParquetFieldId> parquetFieldIds_;
+  std::vector<dwio::common::FieldId> parquetFieldIds_;
 
   std::unique_ptr<DefaultFlushPolicy> flushPolicy_;
   const uint64_t maxTargetFileSizeBytes_{0};

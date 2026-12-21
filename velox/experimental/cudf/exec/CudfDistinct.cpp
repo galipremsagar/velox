@@ -20,6 +20,7 @@
 
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/HashAggregation.h"
+#include "velox/exec/HashAggregationStatNames.h"
 
 #include <cudf/concatenate.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
@@ -44,6 +45,7 @@ CudfDistinct::CudfDistinct(
           std::nullopt,
           aggregationNode),
       aggregationNode_(aggregationNode),
+      ignoreNullKeys_(aggregationNode->ignoreNullKeys()),
       isPartialOutput_(
           exec::isPartialOutput(aggregationNode->step()) &&
           !hasFinalAggs(aggregationNode->aggregates())),
@@ -121,14 +123,23 @@ CudfVectorPtr CudfDistinct::getDistinctKeys(
     cudf::table_view tableView,
     std::vector<column_index_t> const& groupByKeys,
     cuda::stream_ref stream) {
+  const std::vector<cudf::size_type> keys{
+      groupingKeyOutputChannels_.begin(), groupingKeyOutputChannels_.end()};
   auto result = cudf::distinct(
       tableView.select(groupByKeys.begin(), groupByKeys.end()),
-      {groupingKeyOutputChannels_.begin(), groupingKeyOutputChannels_.end()},
+      keys,
       cudf::duplicate_keep_option::KEEP_FIRST,
       cudf::null_equality::EQUAL,
       cudf::nan_equality::ALL_EQUAL,
       stream,
       get_output_mr());
+
+  // The result holds only the grouping keys. Dropping after the distinct
+  // filters at most one row per group. drop_nulls copies the table even when
+  // it has no nulls, hence the check.
+  if (ignoreNullKeys_ && cudf::has_nulls(result->view())) {
+    result = cudf::drop_nulls(result->view(), keys, stream, get_output_mr());
+  }
 
   auto numRows = result->num_rows();
 
@@ -148,12 +159,13 @@ CudfVectorPtr CudfDistinct::releaseAndResetBufferedResult() {
   {
     auto lockedStats = stats_.wlock();
     lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregation::kFlushRowCount),
+        std::string(exec::HashAggregationStatNames::kFlushRowCount),
         RuntimeCounter(numOutputRows));
     lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregation::kFlushTimes), RuntimeCounter(1));
+        std::string(exec::HashAggregationStatNames::kFlushTimes),
+        RuntimeCounter(1));
     lockedStats->addRuntimeStat(
-        std::string(exec::HashAggregation::kPartialAggregationPct),
+        std::string(exec::HashAggregationStatNames::kPartialAggregationPct),
         RuntimeCounter(aggregationPct));
   }
 

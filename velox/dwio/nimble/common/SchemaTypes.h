@@ -53,8 +53,9 @@ enum class Kind : uint8_t {
   ArrayWithOffsets,
   Map,
   FlatMap,
-  SlidingWindowMap,
+  MapWithOffsets,
   HybridFlatMap,
+  SlidingWindowArray,
 };
 
 std::string toString(ScalarKind kind);

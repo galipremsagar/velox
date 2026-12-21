@@ -93,7 +93,7 @@ std::optional<std::string> toTextStr<float>(float val) {
   if (std::isnan(val)) {
     return std::optional("NaN");
   } else if (std::isinf(val)) {
-    return std::optional("Infinity");
+    return std::optional(std::signbit(val) ? "-Infinity" : "Infinity");
   } else {
     return {std::to_string(val)};
   }
@@ -104,7 +104,7 @@ std::optional<std::string> toTextStr<double>(double val) {
   if (std::isnan(val)) {
     return std::optional("NaN");
   } else if (std::isinf(val)) {
-    return std::optional("Infinity");
+    return std::optional(std::signbit(val) ? "-Infinity" : "Infinity");
   } else {
     return {std::to_string(val)};
   }
@@ -128,11 +128,19 @@ TextWriter::TextWriter(
       bufferedWriterSink_(
           std::make_unique<BufferedWriterSink>(
               std::move(sink),
+              // Install the writer memory reclaimer so that a capacity growth
+              // from the driver thread suspends the driver during memory
+              // arbitration. A child pool may have a reclaimer only if its
+              // parent has one.
               options->memoryPool->addLeafChild(
                   fmt::format(
                       "{}.text_writer_node.{}",
                       options->memoryPool->name(),
-                      folly::to<std::string>(folly::Random::rand64()))),
+                      folly::to<std::string>(folly::Random::rand64())),
+                  /*threadSafe=*/true,
+                  options->memoryPool->reclaimer() != nullptr
+                      ? options->memoryReclaimerFactory()
+                      : nullptr),
               options->defaultFlushCount)),
       headerLineCount_(options->headerLineCount),
       serDeOptions_(serDeOptions) {

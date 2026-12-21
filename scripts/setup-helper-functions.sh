@@ -72,6 +72,19 @@ function github_checkout {
   fi
 }
 
+# compiler_supports_mcpu <mcpu>
+# Probes whether the C++ compiler accepts -mcpu=<mcpu>. Older compilers
+# (e.g. gcc-toolset-12) predate newer Arm cores and reject their -mcpu
+# values, which fails the build at the first dependency it configures.
+function compiler_supports_mcpu {
+  local mcpu="$1"
+  # CXX may legitimately carry extra flags, so word-split it into an array.
+  # shellcheck disable=SC2206
+  local cxx_flags=(${CXX:-g++})
+  echo 'int main() { return 0; }' |
+    "${cxx_flags[@]}" -mcpu="$mcpu" -x c++ -c -o /dev/null - 2>/dev/null
+}
+
 # get_cxx_flags [$CPU_ARCH]
 # Echos appropriate compiler flags.
 # If $CPU_ARCH is set then we use that else we determine best possible set of flags
@@ -184,9 +197,18 @@ function get_cxx_flags {
           echo -n "-mcpu=neoverse-v2 "
         fi
       elif [ "$ARM_CPU_PRODUCT" = "$Neoverse_V3" ]; then
-        echo -n "-mcpu=neoverse-v3 "
+        if compiler_supports_mcpu "neoverse-v3"; then
+          echo -n "-mcpu=neoverse-v3 "
+        else
+          # Older compilers (e.g. gcc-toolset-12) predate V3 support.
+          echo -n "-mcpu=neoverse-v2 "
+        fi
       elif [ "$ARM_CPU_PRODUCT" = "$Neoverse_V3AE" ]; then
-        echo -n "-mcpu=neoverse-v3ae "
+        if compiler_supports_mcpu "neoverse-v3ae"; then
+          echo -n "-mcpu=neoverse-v3ae "
+        else
+          echo -n "-mcpu=neoverse-v2 "
+        fi
       else
         echo -n "-march=armv8-a+crc+crypto "
       fi
@@ -285,12 +307,17 @@ function cmake_install {
     CCACHE=ccache
   fi
   # CMAKE_POSITION_INDEPENDENT_CODE is required so that Velox can be built into dynamic libraries \
+  # OPENSSL_ROOT_DIR, when set (setup-macos.sh pins Homebrew's OpenSSL 3), is
+  # passed as a cache variable too: fbthrift ships its own FindOpenSSL wrapper
+  # that ignores the environment and otherwise asks Homebrew for its default
+  # openssl, which is OpenSSL 4 now.
   cmake -Wno-dev "${CMAKE_OPTIONS}" -B"${BINARY_DIR}" \
     -GNinja \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     "${INSTALL_PREFIX+-DCMAKE_PREFIX_PATH=}${INSTALL_PREFIX-}" \
     "${INSTALL_PREFIX+-DCMAKE_INSTALL_PREFIX=}${INSTALL_PREFIX-}" \
+    ${OPENSSL_ROOT_DIR:+"-DOPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}"} \
     -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}" \
     -DCMAKE_CXX_FLAGS="$COMPILER_FLAGS" \
     -DCMAKE_C_COMPILER_LAUNCHER=${CCACHE} \

@@ -15,14 +15,19 @@
  */
 
 #include <fmt/format.h>
+#include <fmt/ranges.h> // IWYU pragma: keep
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
 #include "velox/common/base/RandomUtil.h"
 #include "velox/common/base/RuntimeMetrics.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/AsyncDataCache.h"
+#include "velox/common/caching/FileHandle.h"
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/caching/ScanTracker.h"
 #include "velox/common/io/IoStatistics.h"
@@ -30,12 +35,22 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/CachedBufferedInput.h"
 #include "velox/dwio/common/DirectBufferedInput.h"
+#include "velox/dwio/common/Mutation.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/tests/utils/E2EFilterTestBase.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
+#include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
 #include "velox/dwio/nimble/index/ClusterIndexConfig.h"
+#include "velox/dwio/nimble/reader/NimbleReaderFactory.h"
+#include "velox/dwio/nimble/selective/SelectiveNimbleIndexReader.h"
 #include "velox/dwio/nimble/selective/SelectiveNimbleReader.h"
+#include "velox/dwio/nimble/tablet/BlockCache.h"
+#include "velox/dwio/nimble/tablet/Constants.h"
+#include "velox/dwio/nimble/tablet/TabletReader.h"
+#include "velox/dwio/nimble/tablet/TabletReaderCache.h"
+#include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/type/Filter.h"
 #include "velox/vector/FlatVector.h"
@@ -318,26 +333,67 @@ class E2EIndexTestBase : public ::testing::Test {
     writer.close();
   }
 
+  // Writes each of 'batches' as one stripe, clustered by column "key", with
+  // the columns in 'flatMapColumns' written as FlatMaps.
+  void writeOneStripePerBatch(
+      const std::vector<RowVectorPtr>& batches,
+      const std::vector<std::string>& flatMapColumns,
+      bool skipConstantFlatMapInMapStreams) {
+    sinkData_.clear();
+    WriterOptions options;
+    options.clusterIndexConfig =
+        ClusterIndexConfigBuilder{}
+            .withKeyColumns({"key"})
+            .withSortOrders({SortOrder{.ascending = true}})
+            .withEnforceKeyOrder(true)
+            .build();
+    for (const auto& column : flatMapColumns) {
+      options.flatMapColumns.emplace(column, std::set<std::string>{});
+    }
+    options.skipConstantFlatMapInMapStreams = skipConstantFlatMapInMapStreams;
+    options.flushPolicyFactory = []() {
+      return std::make_unique<LambdaFlushPolicy>(
+          [](const StripeProgress&) { return true; },
+          [](const StripeProgress&) { return true; });
+    };
+    Writer writer(
+        asRowType(batches[0]->type()),
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
   // Creates a reader for the written data with optional random skip.
   virtual std::unique_ptr<Reader> createReader(
+      dwio::common::ReaderOptions& readerOptions,
       double sampleRate = 1.0,
       uint32_t randomSeed = 0) {
+    std::shared_ptr<random::RandomSkipTracker> randomSkip;
+    if (sampleRate < 1.0) {
+      random::setSeed(randomSeed);
+      randomSkip = std::make_shared<random::RandomSkipTracker>(sampleRate);
+    }
+    return createReader(readerOptions, std::move(randomSkip));
+  }
+
+  // Creates a reader for the written data that samples with 'randomSkip', if
+  // set.
+  std::unique_ptr<Reader> createReader(
+      dwio::common::ReaderOptions& readerOptions,
+      std::shared_ptr<random::RandomSkipTracker> randomSkip) {
     auto readFile =
         std::make_shared<InMemoryReadFile>(std::string_view(sinkData_));
-    dwio::common::ReaderOptions readerOptions(leafPool_.get());
     readerOptions.setDataIoStats(dataIoStats_);
     readerOptions.setMetadataIoStats(metadataIoStats_);
     readerOptions.setIndexIoStats(indexIoStats_);
     readerOptions.setFileFormat(FileFormat::NIMBLE);
     readerOptions.setLoadClusterIndex(true);
     setUpReaderOptions(readerOptions);
-
-    // Set up random skip if sample rate is less than 1.0.
-    if (sampleRate < 1.0) {
-      random::setSeed(randomSeed);
-      auto randomSkip = std::make_shared<random::RandomSkipTracker>(sampleRate);
-      readerOptions.setRandomSkip(randomSkip);
-    }
+    readerOptions.setRandomSkip(std::move(randomSkip));
 
     std::unique_ptr<BufferedInput> input;
     auto& ids = fileIds();
@@ -358,7 +414,8 @@ class E2EIndexTestBase : public ::testing::Test {
           dataIoStats_,
           nullptr,
           ioExecutor_.get(),
-          ioReaderOpts);
+          ioReaderOpts,
+          FileIoContext{.pool = &ioReaderOpts.memoryPool()});
     } else {
       input = std::make_unique<DirectBufferedInput>(
           readFile,
@@ -369,7 +426,8 @@ class E2EIndexTestBase : public ::testing::Test {
           dataIoStats_,
           nullptr,
           ioExecutor_.get(),
-          ioReaderOpts);
+          ioReaderOpts,
+          FileIoContext{.pool = &ioReaderOpts.memoryPool()});
     }
     auto factory = getReaderFactory(FileFormat::NIMBLE);
     return factory->createReader(std::move(input), readerOptions);
@@ -380,21 +438,19 @@ class E2EIndexTestBase : public ::testing::Test {
 
   // Reads all rows with the given filters and optionally disables index.
   std::vector<RowVectorPtr> readWithFilters(
-      Reader& reader,
       const RowTypePtr& requestedType,
       const std::unordered_map<std::string, std::unique_ptr<Filter>>& filters,
       bool indexEnabled,
-      int64_t& numIndexFilterConversions) {
+      int64_t& numIndexFilterConversions,
+      std::optional<SplitRowRange> splitRowRange = std::nullopt,
+      double sampleRate = 1.0,
+      uint32_t randomSeed = 0) {
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(requestedType, filters));
+    auto reader = createReader(readerOptions, sampleRate, randomSeed);
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setRequestedType(requestedType);
-
-    // Clone filters because createScanSpec modifies them.
-    std::unordered_map<std::string, std::unique_ptr<Filter>> filtersCopy;
-    for (const auto& [name, filter] : filters) {
-      filtersCopy[name] = filter->clone();
-    }
-    auto scanSpec = createScanSpec(requestedType, filtersCopy);
-    rowReaderOptions.setScanSpec(std::move(scanSpec));
+    rowReaderOptions.setSplitRowRange(splitRowRange);
 
     // Set index enabled option.
     rowReaderOptions.setIndexEnabled(indexEnabled);
@@ -403,7 +459,7 @@ class E2EIndexTestBase : public ::testing::Test {
     ConcurrentRuntimeStatWriter statWriter;
     RuntimeStatWriterScopeGuard guard(&statWriter);
 
-    auto rowReader = reader.createRowReader(rowReaderOptions);
+    auto rowReader = reader->createRowReader(rowReaderOptions);
 
     std::vector<RowVectorPtr> results;
     VectorPtr result = BaseVector::create(requestedType, 1, leafPool_.get());
@@ -426,6 +482,7 @@ class E2EIndexTestBase : public ::testing::Test {
   struct ChunkStatsReadResult {
     std::vector<RowVectorPtr> rows;
     RuntimeStats stats;
+    int64_t numStripeLoads{0};
   };
 
   void writeChunkStatsData(
@@ -435,7 +492,9 @@ class E2EIndexTestBase : public ::testing::Test {
           ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize,
       uint64_t minStreamChunkRawSize = 0,
       uint32_t batchesPerStripe = 0,
-      ChunkStatsVersion chunkStatsVersion = ChunkStatsVersion::kV2) {
+      ChunkStatsVersion chunkStatsVersion = ChunkStatsVersion::kV2,
+      const std::vector<std::string>& indexColumns = {},
+      bool enableStreamDeduplication = false) {
     sinkData_.clear();
     auto writeFile = std::make_unique<InMemoryWriteFile>(&sinkData_);
     auto batchesInStripe = std::make_shared<uint32_t>(0);
@@ -448,6 +507,16 @@ class E2EIndexTestBase : public ::testing::Test {
             .chunkStatsVersion = chunkStatsVersion,
             .chunkStatsMinAvgChunks = 0,
             .maxChunkStringStatSize = maxChunkStringStatSize,
+            .clusterIndexConfig = indexColumns.empty()
+                ? nullptr
+                : ClusterIndexConfigBuilder{}
+                      .withKeyColumns(indexColumns)
+                      .withSortOrders(
+                          std::vector<SortOrder>(
+                              indexColumns.size(),
+                              SortOrder{.ascending = true}))
+                      .withEnforceKeyOrder(true)
+                      .build(),
             .minStreamChunkRawSize = minStreamChunkRawSize,
             .flushPolicyFactory =
                 [batchesInStripe, batchesPerStripe]() {
@@ -464,7 +533,7 @@ class E2EIndexTestBase : public ::testing::Test {
                       [](const StripeProgress&) { return true; });
                 },
             .enableChunking = true,
-            .enableStreamDeduplication = false,
+            .enableStreamDeduplication = enableStreamDeduplication,
         });
     for (const auto& batch : batches) {
       writer.write(batch);
@@ -476,11 +545,24 @@ class E2EIndexTestBase : public ::testing::Test {
       const RowTypePtr& rowType,
       const std::unordered_map<std::string, std::unique_ptr<Filter>>& filters,
       double sampleRate = 1.0,
-      uint32_t randomSeed = 0) {
-    auto reader = createReader(sampleRate, randomSeed);
+      uint32_t randomSeed = 0,
+      bool lazyColumnIo = false,
+      bool indexEnabled = false,
+      std::optional<SplitRowRange> splitRowRange = std::nullopt,
+      std::optional<std::pair<uint64_t, uint64_t>> byteRange = std::nullopt) {
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(rowType, filters));
+    auto reader = createReader(readerOptions, sampleRate, randomSeed);
     RowReaderOptions rowReaderOptions;
+    if (byteRange.has_value()) {
+      rowReaderOptions.range(byteRange->first, byteRange->second);
+    }
     rowReaderOptions.setRequestedType(rowType);
-    rowReaderOptions.setScanSpec(createScanSpec(rowType, filters));
+    rowReaderOptions.setLazyColumnIo(lazyColumnIo);
+    rowReaderOptions.setIndexEnabled(indexEnabled);
+    rowReaderOptions.setSplitRowRange(splitRowRange);
+    ConcurrentRuntimeStatWriter statWriter;
+    RuntimeStatWriterScopeGuard guard(&statWriter);
     auto rowReader = reader->createRowReader(rowReaderOptions);
 
     ChunkStatsReadResult readResult;
@@ -490,7 +572,23 @@ class E2EIndexTestBase : public ::testing::Test {
       readResult.rows.push_back(std::dynamic_pointer_cast<RowVector>(result));
     }
     rowReader->updateRuntimeStats(readResult.stats);
+    const auto runtimeStats = statWriter.runtimeStats();
+    const auto it = runtimeStats.find(std::string(RowReader::kNumStripeLoads));
+    readResult.numStripeLoads = it != runtimeStats.end() ? it->second.sum : 0;
     return readResult;
+  }
+
+  static std::vector<int64_t> bigintValues(
+      const std::vector<RowVectorPtr>& batches,
+      const std::string& column) {
+    std::vector<int64_t> values;
+    for (const auto& batch : batches) {
+      auto* flat = batch->childAt(column)->asFlatVector<int64_t>();
+      for (vector_size_t i = 0; i < batch->size(); ++i) {
+        values.push_back(flat->valueAt(i));
+      }
+    }
+    return values;
   }
 
   static size_t countRows(const std::vector<RowVectorPtr>& batches) {
@@ -788,38 +886,7 @@ TEST_F(E2EIndexTestBase, v1ChunkStatsDoNotPrune) {
   EXPECT_EQ(result.stats.processedRows, 8);
 }
 
-TEST_F(E2EIndexTestBase, v2ChunkStatsDoNotPruneCompactedTopLevelNulls) {
-  const auto rowType = ROW("value", BIGINT());
-  std::vector<RowVectorPtr> batches{
-      vectorMaker_->rowVector(
-          {"value"}, {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3})}),
-      vectorMaker_->rowVector(
-          {"value"}, {vectorMaker_->flatVector<int64_t>({100, 101, 102, 103})}),
-      vectorMaker_->rowVector(
-          {"value"}, {vectorMaker_->flatVector<int64_t>({200, 201, 202, 203})}),
-  };
-  batches[0]->setNull(1, true);
-  writeChunkStatsData(batches);
-
-  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
-  filters["value"] = std::make_unique<BigintRange>(200, 203, false);
-  const auto result = readChunkStatsData(rowType, filters);
-
-  verifyResultsEqual(result.rows, {batches[2]});
-  EXPECT_EQ(result.stats.chunkSkippedRows, 0);
-  EXPECT_EQ(result.stats.processedRows, 12);
-
-  filters["value"] = std::make_unique<IsNull>();
-  const auto nullResult = readChunkStatsData(rowType, filters);
-  auto expectedNull = vectorMaker_->rowVector(
-      {"value"}, {vectorMaker_->flatVector<int64_t>({1})});
-  expectedNull->setNull(0, true);
-  verifyResultsEqual(nullResult.rows, {expectedNull});
-  EXPECT_EQ(nullResult.stats.chunkSkippedRows, 0);
-  EXPECT_EQ(nullResult.stats.processedRows, 12);
-}
-
-TEST_F(E2EIndexTestBase, v2ChunkStatsPruneOnlyAlignedStripes) {
+TEST_F(E2EIndexTestBase, v2ChunkStatsSkipPrunedStripeBeforeLoad) {
   const auto rowType = ROW("value", BIGINT());
   std::vector<RowVectorPtr> batches{
       vectorMaker_->rowVector(
@@ -831,8 +898,6 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsPruneOnlyAlignedStripes) {
       vectorMaker_->rowVector(
           {"value"}, {vectorMaker_->flatVector<int64_t>({300, 301, 302, 303})}),
   };
-  // Compact the child stream only in the first stripe.
-  batches[0]->setNull(1, true);
   writeChunkStatsData(
       batches,
       /*enableChunkStats=*/true,
@@ -840,12 +905,132 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsPruneOnlyAlignedStripes) {
       /*minStreamChunkRawSize=*/0,
       /*batchesPerStripe=*/2);
 
+  // Every chunk of the first stripe is below the filter range.
   std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
-  filters["value"] = std::make_unique<BigintRange>(300, 303, false);
+  filters["value"] = std::make_unique<BigintRange>(200, 303, false);
   const auto result = readChunkStatsData(rowType, filters);
 
-  verifyResultsEqual(result.rows, {batches[3]});
-  EXPECT_EQ(result.stats.chunkSkippedRows, 4);
+  verifyResultsEqual(result.rows, {batches[2], batches[3]});
+  EXPECT_EQ(result.numStripeLoads, 1);
+  EXPECT_EQ(result.stats.skippedStrides, 1);
+  EXPECT_EQ(result.stats.chunkSkippedRows, 8);
+  EXPECT_EQ(result.stats.processedRows, 16);
+}
+
+TEST_F(E2EIndexTestBase, v2ChunkStatsSkipMiddleAndLastStripesWithLazyColumnIo) {
+  const auto rowType = ROW({"value", "payload"}, BIGINT());
+  std::vector<RowVectorPtr> batches;
+  batches.reserve(4);
+  for (int64_t stripe = 0; stripe < 4; ++stripe) {
+    batches.push_back(vectorMaker_->rowVector(
+        {"value", "payload"},
+        {vectorMaker_->flatVector<int64_t>(
+             4, [stripe](auto row) { return stripe * 100 + row; }),
+         vectorMaker_->flatVector<int64_t>(
+             4, [stripe](auto row) { return stripe * 10 + row; })}));
+  }
+  writeChunkStatsData(
+      batches,
+      /*enableChunkStats=*/true,
+      ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize,
+      /*minStreamChunkRawSize=*/0,
+      /*batchesPerStripe=*/1);
+
+  // The second and last stripes match neither range. Each is skipped while the
+  // previous stripe's reader, which reads 'payload' lazily, is still alive.
+  std::vector<std::unique_ptr<BigintRange>> ranges;
+  ranges.push_back(std::make_unique<BigintRange>(0, 3, false));
+  ranges.push_back(std::make_unique<BigintRange>(200, 203, false));
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters["value"] =
+      std::make_unique<BigintMultiRange>(std::move(ranges), false);
+  const auto result = readChunkStatsData(
+      rowType,
+      filters,
+      /*sampleRate=*/1.0,
+      /*randomSeed=*/0,
+      /*lazyColumnIo=*/true);
+
+  verifyResultsEqual(result.rows, {batches[0], batches[2]});
+  EXPECT_EQ(result.numStripeLoads, 2);
+  EXPECT_EQ(result.stats.skippedStrides, 2);
+  EXPECT_EQ(result.stats.chunkSkippedRows, 8);
+  EXPECT_EQ(result.stats.processedRows, 16);
+}
+
+TEST_F(E2EIndexTestBase, v2ChunkStatsSkipLoadedStripeAfterDynamicFilter) {
+  const auto rowType = ROW("value", BIGINT());
+  writeChunkStatsData({vectorMaker_->rowVector(
+      {"value"}, {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3})})});
+
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  auto* valueSpec = scanSpec->addField("value", 0);
+  dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+  auto reader = createReader(readerOptions);
+  RowReaderOptions rowReaderOptions;
+  rowReaderOptions.setRequestedType(rowType);
+  ConcurrentRuntimeStatWriter statWriter;
+  RuntimeStatWriterScopeGuard guard(&statWriter);
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+
+  // The stripe is loaded before a filter that rules it out arrives.
+  EXPECT_EQ(rowReader->nextRowNumber(), 0);
+  valueSpec->setFilter(std::make_unique<BigintRange>(100, 103, false));
+  rowReader->resetFilterCaches();
+  EXPECT_EQ(rowReader->nextRowNumber(), RowReader::kAtEnd);
+
+  RuntimeStats stats;
+  rowReader->updateRuntimeStats(stats);
+  EXPECT_EQ(
+      statWriter.runtimeStats().at(std::string(RowReader::kNumStripeLoads)).sum,
+      1);
+  EXPECT_EQ(stats.skippedStrides, 1);
+  EXPECT_EQ(stats.chunkSkippedRows, 4);
+  EXPECT_EQ(stats.processedRows, 4);
+}
+
+TEST_F(E2EIndexTestBase, v2ChunkStatsSkipStripeInsideIndexBounds) {
+  const auto rowType = ROW({"key", "value"}, BIGINT());
+  // Three stripes of two 4-row chunks; each value below fills one chunk.
+  const std::vector<int64_t> chunkValues{0, 1'000, 0, 0, 1'000, 0};
+  std::vector<RowVectorPtr> batches;
+  batches.reserve(chunkValues.size());
+  for (size_t chunk = 0; chunk < chunkValues.size(); ++chunk) {
+    const auto firstKey = static_cast<int64_t>(chunk * 4);
+    const auto value = chunkValues[chunk];
+    batches.push_back(vectorMaker_->rowVector(
+        {"key", "value"},
+        {vectorMaker_->flatVector<int64_t>(
+             4, [firstKey](auto row) { return firstKey + row; }),
+         vectorMaker_->flatVector<int64_t>(
+             4, [value](auto /*row*/) { return value; })}));
+  }
+  writeChunkStatsData(
+      batches,
+      /*enableChunkStats=*/true,
+      ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize,
+      /*minStreamChunkRawSize=*/0,
+      /*batchesPerStripe=*/2,
+      ChunkStatsVersion::kV2,
+      /*indexColumns=*/{"key"});
+
+  // The index bounds keep rows 4-19. The middle stripe has no matching value,
+  // so it is skipped before it loads.
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters["key"] = std::make_unique<BigintRange>(4, 19, false);
+  filters["value"] = std::make_unique<BigintRange>(1'000, 1'000, false);
+  const auto result = readChunkStatsData(
+      rowType,
+      filters,
+      /*sampleRate=*/1.0,
+      /*randomSeed=*/0,
+      /*lazyColumnIo=*/false,
+      /*indexEnabled=*/true);
+
+  verifyResultsEqual(result.rows, {batches[1], batches[4]});
+  EXPECT_EQ(result.numStripeLoads, 2);
+  EXPECT_EQ(result.stats.skippedStrides, 1);
+  EXPECT_EQ(result.stats.chunkSkippedRows, 8);
   EXPECT_EQ(result.stats.processedRows, 16);
 }
 
@@ -927,6 +1112,49 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsMergeRangesAcrossColumns) {
   EXPECT_EQ(result.stats.processedRows, 12);
 }
 
+// The scan spec names only the last of the file's columns, as a query of a wide
+// table names few of its columns.
+TEST_F(E2EIndexTestBase, v2ChunkStatsPruneWithPartialScanSpec) {
+  const auto fileType = ROW({"first", "second", "value"}, BIGINT());
+  std::vector<RowVectorPtr> batches;
+  batches.reserve(3);
+  for (int64_t batch = 0; batch < 3; ++batch) {
+    batches.push_back(vectorMaker_->rowVector(
+        {"first", "second", "value"},
+        {vectorMaker_->flatVector<int64_t>(
+             4, [batch](auto row) { return batch * 10 + row; }),
+         vectorMaker_->flatVector<int64_t>(
+             4, [batch](auto row) { return batch * 20 + row; }),
+         vectorMaker_->flatVector<int64_t>(
+             4, [batch](auto row) { return batch * 100 + row; })}));
+  }
+  writeChunkStatsData(batches);
+
+  const auto scanType = ROW("value", BIGINT());
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters["value"] = std::make_unique<BigintRange>(100, 103, false);
+  dwio::common::ReaderOptions readerOptions(
+      leafPool_.get(), createScanSpec(scanType, filters));
+  auto reader = createReader(readerOptions);
+  RowReaderOptions rowReaderOptions;
+  rowReaderOptions.setRequestedType(fileType);
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+
+  std::vector<RowVectorPtr> rows;
+  VectorPtr result = BaseVector::create(scanType, 1, leafPool_.get());
+  while (rowReader->next(1'000, result) > 0) {
+    result->loadedVector();
+    rows.push_back(std::dynamic_pointer_cast<RowVector>(result));
+  }
+  RuntimeStats stats;
+  rowReader->updateRuntimeStats(stats);
+
+  verifyResultsEqual(
+      rows, {vectorMaker_->rowVector({"value"}, {batches[1]->childAt(2)})});
+  EXPECT_EQ(stats.chunkSkippedRows, 8);
+  EXPECT_EQ(stats.processedRows, 12);
+}
+
 TEST_F(E2EIndexTestBase, v2ChunkStatsUnalignedChunksAcrossStripes) {
   const auto rowType = ROW({{"narrow", TINYINT()}, {"wide", BIGINT()}});
   std::vector<RowVectorPtr> batches;
@@ -976,10 +1204,11 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsRefreshAfterDynamicFilter) {
 
   auto scanSpec = std::make_shared<ScanSpec>("root");
   auto* valueSpec = scanSpec->addField("value", 0);
-  auto reader = createReader();
+  dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+  auto reader = createReader(readerOptions);
   RowReaderOptions rowReaderOptions;
   rowReaderOptions.setRequestedType(rowType);
-  rowReaderOptions.setScanSpec(scanSpec);
+
   auto rowReader = reader->createRowReader(rowReaderOptions);
 
   std::vector<RowVectorPtr> rows;
@@ -1020,10 +1249,11 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsUpdateNextRowNumber) {
     auto scanSpec = std::make_shared<ScanSpec>("root");
     scanSpec->addField("value", 0)
         ->setFilter(std::make_unique<BigintRange>(100, 203, false));
-    auto reader = createReader();
+    dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+    auto reader = createReader(readerOptions);
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setRequestedType(rowType);
-    rowReaderOptions.setScanSpec(scanSpec);
+
     auto rowReader = reader->createRowReader(rowReaderOptions);
 
     EXPECT_EQ(rowReader->nextRowNumber(), 4);
@@ -1041,10 +1271,11 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsUpdateNextRowNumber) {
     scanSpec->addField("value", 0)
         ->setFilter(
             std::make_unique<BigintMultiRange>(std::move(ranges), false));
-    auto reader = createReader();
+    dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+    auto reader = createReader(readerOptions);
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setRequestedType(rowType);
-    rowReaderOptions.setScanSpec(scanSpec);
+
     auto rowReader = reader->createRowReader(rowReaderOptions);
 
     VectorPtr result = BaseVector::create(rowType, 1, leafPool_.get());
@@ -1055,10 +1286,11 @@ TEST_F(E2EIndexTestBase, v2ChunkStatsUpdateNextRowNumber) {
   {
     auto scanSpec = std::make_shared<ScanSpec>("root");
     auto* valueSpec = scanSpec->addField("value", 0);
-    auto reader = createReader();
+    dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+    auto reader = createReader(readerOptions);
     RowReaderOptions rowReaderOptions;
     rowReaderOptions.setRequestedType(rowType);
-    rowReaderOptions.setScanSpec(scanSpec);
+
     auto rowReader = reader->createRowReader(rowReaderOptions);
 
     EXPECT_EQ(rowReader->nextRowNumber(), 0);
@@ -1109,6 +1341,438 @@ TEST_F(E2EIndexTestBase, v2SingleChunkUsesNullCountsWithoutBounds) {
   EXPECT_EQ(countRows(result.rows), 0);
   EXPECT_EQ(result.stats.chunkSkippedRows, 4);
   EXPECT_EQ(result.stats.processedRows, 4);
+}
+
+// Two stripes of 8 rows: [0..3, 100..103] and [200..203, 300..303].
+class SplitRowRangeTest : public E2EIndexTestBase {
+ protected:
+  void SetUp() override {
+    E2EIndexTestBase::SetUp();
+    for (int64_t base : {0, 100, 200, 300}) {
+      batches_.push_back(vectorMaker_->rowVector(
+          {"value"},
+          {vectorMaker_->flatVector<int64_t>(
+              {base, base + 1, base + 2, base + 3})}));
+    }
+    writeChunkStatsData(
+        batches_,
+        /*enableChunkStats=*/true,
+        ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize,
+        /*minStreamChunkRawSize=*/0,
+        /*batchesPerStripe=*/2);
+  }
+
+  void TearDown() override {
+    batches_.clear();
+    E2EIndexTestBase::TearDown();
+  }
+
+  ChunkStatsReadResult read(
+      SplitRowRange splitRowRange,
+      std::unordered_map<std::string, std::unique_ptr<Filter>> filters = {},
+      std::optional<std::pair<uint64_t, uint64_t>> byteRange = std::nullopt) {
+    return readChunkStatsData(
+        rowType_,
+        filters,
+        /*sampleRate=*/1.0,
+        /*randomSeed=*/0,
+        /*lazyColumnIo=*/false,
+        /*indexEnabled=*/false,
+        splitRowRange,
+        byteRange);
+  }
+
+  const RowTypePtr rowType_ = ROW("value", BIGINT());
+  std::vector<RowVectorPtr> batches_;
+};
+
+TEST_F(SplitRowRangeTest, readsOnlyRowsInRange) {
+  struct TestCase {
+    SplitRowRange range;
+    std::vector<int64_t> expected;
+    int64_t expectedStripeLoads;
+  };
+  const std::vector<TestCase> testCases = {
+      {{3, 7}, {3, 100, 101, 102, 103, 200, 201}, 2},
+      {{9, 2}, {201, 202}, 1},
+      {{0, 8}, {0, 1, 2, 3, 100, 101, 102, 103}, 1},
+      {{14, 100}, {302, 303}, 1},
+      {{16, 4}, {}, 0},
+      {{5, 0}, {}, 0},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(
+        fmt::format(
+            "firstRow={}, numRows={}",
+            testCase.range.firstRow,
+            testCase.range.numRows));
+    const auto result = read(testCase.range);
+    EXPECT_EQ(bigintValues(result.rows, "value"), testCase.expected);
+    EXPECT_EQ(result.numStripeLoads, testCase.expectedStripeLoads);
+  }
+}
+
+TEST_F(SplitRowRangeTest, adjacentRangesReadEveryRowOnce) {
+  std::vector<int64_t> values;
+  for (uint64_t firstRow = 0; firstRow < 16; firstRow += 3) {
+    const auto result = read({firstRow, 3});
+    const auto rangeValues = bigintValues(result.rows, "value");
+    values.insert(values.end(), rangeValues.begin(), rangeValues.end());
+  }
+  EXPECT_EQ(
+      values,
+      std::vector<int64_t>(
+          {0,
+           1,
+           2,
+           3,
+           100,
+           101,
+           102,
+           103,
+           200,
+           201,
+           202,
+           203,
+           300,
+           301,
+           302,
+           303}));
+}
+
+TEST_F(SplitRowRangeTest, appliesFiltersInsideRange) {
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters["value"] = std::make_unique<BigintRange>(100, 300, false);
+  const auto result = read({2, 8}, std::move(filters));
+  EXPECT_EQ(
+      bigintValues(result.rows, "value"),
+      std::vector<int64_t>({100, 101, 102, 103, 200, 201}));
+}
+
+TEST_F(SplitRowRangeTest, batchReaderRejectsRange) {
+  auto readFile =
+      std::make_shared<InMemoryReadFile>(std::string_view(sinkData_));
+  dwio::common::ReaderOptions readerOptions(
+      leafPool_.get(), createScanSpec(rowType_, {}));
+  readerOptions.setFileFormat(FileFormat::NIMBLE);
+  auto reader = velox::nimble::detail::createBatchReader(
+      readerOptions, readFile, FileIoContext{});
+  RowReaderOptions rowReaderOptions;
+  rowReaderOptions.setRequestedType(rowType_);
+  rowReaderOptions.setSplitRowRange(SplitRowRange{0, 2});
+  VELOX_ASSERT_THROW(
+      reader->createRowReader(rowReaderOptions),
+      "Split row ranges require the selective Nimble reader");
+}
+
+TEST_F(SplitRowRangeTest, countsRowsFromSplitStart) {
+  // The first stripe starts at byte 0, so a split starting at byte 1 holds
+  // only the second stripe, and a split of byte 0 only the first.
+  const std::pair<uint64_t, uint64_t> secondStripe{
+      1, std::numeric_limits<uint64_t>::max()};
+  const std::pair<uint64_t, uint64_t> firstStripe{0, 1};
+  EXPECT_EQ(
+      bigintValues(read({}, {}, secondStripe).rows, "value"),
+      std::vector<int64_t>({200, 201, 202, 203, 300, 301, 302, 303}));
+
+  struct TestCase {
+    std::pair<uint64_t, uint64_t> byteRange;
+    SplitRowRange range;
+    std::vector<int64_t> expected;
+  };
+  const std::vector<TestCase> testCases = {
+      {secondStripe, {0, 2}, {200, 201}},
+      {secondStripe, {6, 100}, {302, 303}},
+      {secondStripe, {8, 1}, {}},
+      // Stops at the end of the split instead of reading the next stripe.
+      {firstStripe, {6, 100}, {102, 103}},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(
+        fmt::format(
+            "offset={}, firstRow={}, numRows={}",
+            testCase.byteRange.first,
+            testCase.range.firstRow,
+            testCase.range.numRows));
+    const auto result = read(testCase.range, {}, testCase.byteRange);
+    EXPECT_EQ(bigintValues(result.rows, "value"), testCase.expected);
+  }
+}
+
+// Sampling a split row range picks the rows that one trial per row of the
+// split, in order, picks inside the range. Reading the range twice with one
+// sampler also checks the trials for the rows after the range.
+TEST_F(SplitRowRangeTest, randomSampling) {
+  // Four stripes of 2'500 rows; 'value' is the file row number.
+  constexpr int64_t kNumRows = 10'000;
+  constexpr int64_t kStripeRows = 2'500;
+  std::vector<RowVectorPtr> batches;
+  for (int64_t firstRow = 0; firstRow < kNumRows; firstRow += 500) {
+    batches.push_back(vectorMaker_->rowVector(
+        {"value"},
+        {vectorMaker_->flatVector<int64_t>(
+            500, [firstRow](auto row) { return firstRow + row; })}));
+  }
+  writeChunkStatsData(
+      batches,
+      /*enableChunkStats=*/true,
+      ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize,
+      /*minStreamChunkRawSize=*/0,
+      /*batchesPerStripe=*/5);
+
+  constexpr auto kAll = std::numeric_limits<uint64_t>::max();
+  // The first stripe starts at byte 0, so a split starting at byte 1 holds
+  // the last three stripes.
+  const std::pair<uint64_t, uint64_t> wholeFile{0, kAll};
+  const std::pair<uint64_t, uint64_t> fromSecondStripe{1, kAll};
+  struct TestCase {
+    std::pair<uint64_t, uint64_t> byteRange;
+    int64_t splitStartRow;
+    SplitRowRange range;
+  };
+  const std::vector<TestCase> testCases = {
+      {wholeFile, 0, {0, kAll}},
+      {wholeFile, 0, {1, 2}},
+      {wholeFile, 0, {2'000, 1'000}},
+      {wholeFile, 0, {2'600, 2'000}},
+      {wholeFile, 0, {3'000, 5'000}},
+      {wholeFile, 0, {9'000, kAll}},
+      {fromSecondStripe, kStripeRows, {0, 2'500}},
+      {fromSecondStripe, kStripeRows, {100, 4'000}},
+      {fromSecondStripe, kStripeRows, {6'000, kAll}},
+  };
+  const std::unordered_map<std::string, std::unique_ptr<Filter>> noFilters;
+  for (const auto& testCase : testCases) {
+    const auto splitNumRows = kNumRows - testCase.splitStartRow;
+    for (const double sampleRate : {0.5, 0.1, 0.001, 0.0002}) {
+      for (uint32_t seed = 1; seed <= 20; ++seed) {
+        SCOPED_TRACE(
+            fmt::format(
+                "offset={}, firstRow={}, numRows={}, sampleRate={}, seed={}",
+                testCase.byteRange.first,
+                testCase.range.firstRow,
+                testCase.range.numRows,
+                sampleRate,
+                seed));
+        random::setSeed(seed);
+        auto randomSkip =
+            std::make_shared<random::RandomSkipTracker>(sampleRate);
+        dwio::common::ReaderOptions readerOptions(
+            leafPool_.get(), createScanSpec(rowType_, noFilters));
+        auto reader = createReader(readerOptions, randomSkip);
+        dwio::common::Mutation mutation;
+        mutation.randomSkip = randomSkip.get();
+        std::vector<int64_t> actual;
+        for (int pass = 0; pass < 2; ++pass) {
+          RowReaderOptions rowReaderOptions;
+          rowReaderOptions.range(
+              testCase.byteRange.first, testCase.byteRange.second);
+          rowReaderOptions.setRequestedType(rowType_);
+          rowReaderOptions.setSplitRowRange(testCase.range);
+          auto rowReader = reader->createRowReader(rowReaderOptions);
+          VectorPtr result = BaseVector::create(rowType_, 1, leafPool_.get());
+          while (rowReader->next(1'000, result, &mutation) > 0) {
+            // Sampled rows can come back wrapped in a dictionary.
+            const auto* values = result->as<RowVector>()
+                                     ->childAt(0)
+                                     ->loadedVector()
+                                     ->as<SimpleVector<int64_t>>();
+            for (vector_size_t i = 0; i < result->size(); ++i) {
+              actual.push_back(values->valueAt(i));
+            }
+          }
+        }
+
+        random::setSeed(seed);
+        random::RandomSkipTracker sampler(sampleRate);
+        const auto firstRow = static_cast<int64_t>(
+            std::min<uint64_t>(testCase.range.firstRow, splitNumRows));
+        const auto endRow = firstRow +
+            static_cast<int64_t>(std::min<uint64_t>(
+                testCase.range.numRows, splitNumRows - firstRow));
+        std::vector<int64_t> expected;
+        for (int pass = 0; pass < 2; ++pass) {
+          for (int64_t row = 0; row < splitNumRows; ++row) {
+            if (sampler.testOne() && row >= firstRow && row < endRow) {
+              expected.push_back(testCase.splitStartRow + row);
+            }
+          }
+        }
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+}
+
+// Index bounds on a split that doesn't start at the file's first stripe: the
+// split row range counts from the split's first row, the index from the
+// file's, and the reader reads their intersection within the split.
+TEST_F(E2EIndexTestBase, splitRowRangeWithIndexCountsFromSplitStart) {
+  // Three stripes of 8 rows; 'key' is the file row number.
+  const auto rowType = ROW("key", BIGINT());
+  std::vector<RowVectorPtr> batches;
+  for (int64_t firstKey = 0; firstKey < 24; firstKey += 4) {
+    batches.push_back(vectorMaker_->rowVector(
+        {"key"}, {vectorMaker_->flatVector<int64_t>(4, [firstKey](auto row) {
+          return firstKey + row;
+        })}));
+  }
+  writeChunkStatsData(
+      batches,
+      /*enableChunkStats=*/true,
+      ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize,
+      /*minStreamChunkRawSize=*/0,
+      /*batchesPerStripe=*/2,
+      ChunkStatsVersion::kV2,
+      /*indexColumns=*/{"key"});
+
+  // The first stripe starts at byte 0, so a split starting at byte 1 holds
+  // the second and third stripes, and a split of byte 0 only the first.
+  const std::pair<uint64_t, uint64_t> wholeFile{
+      0, std::numeric_limits<uint64_t>::max()};
+  const std::pair<uint64_t, uint64_t> fromSecondStripe{
+      1, std::numeric_limits<uint64_t>::max()};
+  const std::pair<uint64_t, uint64_t> firstStripe{0, 1};
+
+  struct TestCase {
+    std::pair<uint64_t, uint64_t> byteRange;
+    SplitRowRange range;
+    int64_t minKey;
+    int64_t maxKey;
+    std::vector<int64_t> expected;
+    int64_t expectedStripeLoads;
+  };
+  const std::vector<TestCase> testCases = {
+      {wholeFile, {4, 10}, 6, 20, {6, 7, 8, 9, 10, 11, 12, 13}, 2},
+      {fromSecondStripe, {2, 6}, 12, 30, {12, 13, 14, 15}, 1},
+      {fromSecondStripe, {0, 16}, 0, 9, {8, 9}, 1},
+      {fromSecondStripe,
+       {3, 10},
+       0,
+       100,
+       {11, 12, 13, 14, 15, 16, 17, 18, 19, 20},
+       2},
+      // The index range starts where the split row range ends.
+      {fromSecondStripe, {0, 4}, 12, 13, {}, 0},
+      // The index range is before the split.
+      {fromSecondStripe, {0, 16}, 0, 7, {}, 0},
+      // Stops at the end of the split although the index range goes on.
+      {firstStripe, {4, 100}, 6, 20, {6, 7}, 1},
+      // The index range is after the split.
+      {firstStripe, {0, 8}, 8, 10, {}, 0},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(
+        fmt::format(
+            "offset={}, firstRow={}, numRows={}, keys=[{}, {}]",
+            testCase.byteRange.first,
+            testCase.range.firstRow,
+            testCase.range.numRows,
+            testCase.minKey,
+            testCase.maxKey));
+    for (const bool indexEnabled : {true, false}) {
+      SCOPED_TRACE(fmt::format("indexEnabled={}", indexEnabled));
+      std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+      filters["key"] = std::make_unique<BigintRange>(
+          testCase.minKey, testCase.maxKey, false);
+      const auto result = readChunkStatsData(
+          rowType,
+          filters,
+          /*sampleRate=*/1.0,
+          /*randomSeed=*/0,
+          /*lazyColumnIo=*/false,
+          indexEnabled,
+          testCase.range,
+          testCase.byteRange);
+      EXPECT_EQ(bigintValues(result.rows, "key"), testCase.expected);
+      if (indexEnabled) {
+        EXPECT_EQ(result.numStripeLoads, testCase.expectedStripeLoads);
+      }
+    }
+  }
+}
+
+// An all-null struct's null stream and an all-false BOOLEAN column have the
+// same bytes, so stream deduplication stores them once. The null stream counts
+// each false as a null, while the BOOLEAN column has none. Each stream must
+// keep its own chunk null counts, or 'b = false' skips every row when the
+// struct comes first.
+TEST_F(E2EIndexTestBase, v2ChunkStatsDeduplicatedStreamsKeepOwnNullCounts) {
+  constexpr vector_size_t kNumRows{100};
+  for (const bool structFirst : {true, false}) {
+    SCOPED_TRACE(fmt::format("structFirst: {}", structFirst));
+    auto structs = vectorMaker_->rowVector(
+        {"x"}, {vectorMaker_->flatVector<int64_t>(kNumRows, [](auto row) {
+          return row;
+        })});
+    for (vector_size_t row = 0; row < kNumRows; ++row) {
+      structs->setNull(row, true);
+    }
+    auto booleans =
+        vectorMaker_->flatVector<bool>(kNumRows, [](auto) { return false; });
+    const auto batch = structFirst
+        ? vectorMaker_->rowVector({"s", "b"}, {structs, booleans})
+        : vectorMaker_->rowVector({"b", "s"}, {booleans, structs});
+    writeChunkStatsData(
+        {batch},
+        /*enableChunkStats=*/true,
+        ChunkStatsWriter::Options::kDefaultMaxChunkStringStatSize,
+        /*minStreamChunkRawSize=*/0,
+        /*batchesPerStripe=*/0,
+        ChunkStatsVersion::kV2,
+        /*indexColumns=*/{},
+        /*enableStreamDeduplication=*/true);
+
+    auto readFile = std::make_shared<InMemoryReadFile>(sinkData_);
+    auto tablet = TabletReader::create(
+        readFile,
+        leafPool_.get(),
+        test::makeTestTabletOptions(leafPool_.get()));
+    const auto section =
+        tablet->loadOptionalSection(std::string(kSchemaSection));
+    ASSERT_TRUE(section.has_value());
+    const auto schema =
+        SchemaDeserializer::deserialize(section->content().data());
+    const auto& root = schema->asRow();
+    const uint32_t structColumn = structFirst ? 0 : 1;
+    const auto structNulls =
+        root.childAt(structColumn)->asRow().nullsDescriptor().offset();
+    const auto booleanValues =
+        root.childAt(1 - structColumn)->asScalar().scalarDescriptor().offset();
+
+    // Both streams point at the same bytes.
+    ASSERT_EQ(tablet->stripeCount(), 1);
+    const auto stripe = tablet->stripeIdentifier(0);
+    EXPECT_EQ(
+        tablet->streamOffset(stripe, structNulls),
+        tablet->streamOffset(stripe, booleanValues));
+
+    // Each stream reports its own null counts.
+    ASSERT_NE(stripe.chunkStats(), nullptr);
+    const auto streamNullCount = [&](uint32_t streamId) {
+      const auto streamIndex = stripe.chunkStats()->createStreamIndex(
+          0, streamId, tablet->streamSize(stripe, streamId));
+      NIMBLE_CHECK_NOT_NULL(streamIndex);
+      uint32_t nullCount{0};
+      const auto [startChunk, endChunk] = streamIndex->chunkRange();
+      for (auto chunk = startChunk; chunk < endChunk; ++chunk) {
+        const auto chunkNullCount = streamIndex->chunkNullCount(chunk);
+        NIMBLE_CHECK(chunkNullCount.has_value());
+        nullCount += *chunkNullCount;
+      }
+      return nullCount;
+    };
+    EXPECT_EQ(streamNullCount(structNulls), kNumRows);
+    EXPECT_EQ(streamNullCount(booleanValues), 0);
+
+    // 'b = false' matches every row.
+    std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+    filters["b"] = std::make_unique<BoolValue>(false, /*nullAllowed=*/false);
+    const auto result = readChunkStatsData(asRowType(batch->type()), filters);
+    EXPECT_EQ(countRows(result.rows), kNumRows);
+    verifyResultsEqual(result.rows, {batch});
+    EXPECT_EQ(result.stats.chunkSkippedRows, 0);
+  }
 }
 
 // Test with single bigint key column covering various boundary conditions.
@@ -1196,11 +1860,8 @@ TEST_P(E2EIndexTest, singleBigintKey) {
     filters["key"] = std::make_unique<BigintRange>(
         testCase.filterLower, testCase.filterUpper, false);
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -1208,7 +1869,6 @@ TEST_P(E2EIndexTest, singleBigintKey) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -1318,11 +1978,8 @@ TEST_P(E2EIndexTest, singleDoubleKey) {
         false,
         false);
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -1330,7 +1987,6 @@ TEST_P(E2EIndexTest, singleDoubleKey) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -1438,11 +2094,8 @@ TEST_P(E2EIndexTest, singleFloatKey) {
         false,
         false);
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -1450,7 +2103,6 @@ TEST_P(E2EIndexTest, singleFloatKey) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -1563,11 +2215,8 @@ TEST_P(E2EIndexTest, singleTimestampKey) {
     filters["key"] = std::make_unique<TimestampRange>(
         testCase.filterLower, testCase.filterUpper, false);
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -1575,7 +2224,6 @@ TEST_P(E2EIndexTest, singleTimestampKey) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -1643,11 +2291,8 @@ TEST_P(E2EIndexTest, singleBoolKey) {
     std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
     filters["key"] = std::make_unique<BoolValue>(testCase.filterValue, false);
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -1655,7 +2300,6 @@ TEST_P(E2EIndexTest, singleBoolKey) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -1791,11 +2435,8 @@ TEST_P(E2EIndexTest, singleVarcharKey) {
           false);
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -1803,7 +2444,6 @@ TEST_P(E2EIndexTest, singleVarcharKey) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -1857,11 +2497,8 @@ TEST_P(E2EIndexTest, twoKeyColumnsPointAndRange) {
   filters["key2"] = std::make_unique<BytesRange>(
       "val_00002", false, false, "val_00008", false, false, false);
 
-  auto reader = createReader();
-
   int64_t numConversionsWithIndex = 0;
   auto resultsWithIndex = readWithFilters(
-      *reader,
       rowType,
       filters,
       /*indexEnabled=*/true,
@@ -1869,7 +2506,6 @@ TEST_P(E2EIndexTest, twoKeyColumnsPointAndRange) {
 
   int64_t numConversionsWithoutIndex = 0;
   auto resultsWithoutIndex = readWithFilters(
-      *reader,
       rowType,
       filters,
       /*indexEnabled=*/false,
@@ -1948,8 +2584,8 @@ TEST_P(E2EIndexTest, twoBigintKeysFilterCombinations) {
           "name={}, expectedConversions={}, key1Filter={}, key2Filter={}",
           name,
           expectedConversions,
-          key1Filter ? key1Filter->serialize() : "null",
-          key2Filter ? key2Filter->serialize() : "null");
+          key1Filter ? key1Filter->toString() : "null",
+          key2Filter ? key2Filter->toString() : "null");
     }
   };
 
@@ -2015,11 +2651,8 @@ TEST_P(E2EIndexTest, twoBigintKeysFilterCombinations) {
       filters["key2"] = testCase.key2Filter->clone();
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -2027,7 +2660,6 @@ TEST_P(E2EIndexTest, twoBigintKeysFilterCombinations) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -2172,11 +2804,8 @@ TEST_P(E2EIndexTest, threeBigintKeysFilterGap) {
       filters["key3"] = testCase.key3Filter->clone();
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -2184,7 +2813,6 @@ TEST_P(E2EIndexTest, threeBigintKeysFilterGap) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -2328,11 +2956,8 @@ TEST_P(E2EIndexTest, twoDoubleKeysFilterCombinations) {
       filters["key2"] = testCase.key2Filter->clone();
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -2340,7 +2965,6 @@ TEST_P(E2EIndexTest, twoDoubleKeysFilterCombinations) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -2484,11 +3108,8 @@ TEST_P(E2EIndexTest, twoFloatKeysFilterCombinations) {
       filters["key2"] = testCase.key2Filter->clone();
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -2496,7 +3117,6 @@ TEST_P(E2EIndexTest, twoFloatKeysFilterCombinations) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -2627,11 +3247,8 @@ TEST_P(E2EIndexTest, twoBoolKeysFilterCombinations) {
       filters["key2"] = testCase.key2Filter->clone();
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -2639,7 +3256,6 @@ TEST_P(E2EIndexTest, twoBoolKeysFilterCombinations) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -2713,8 +3329,8 @@ TEST_P(E2EIndexTest, twoVarcharKeysFilterCombinations) {
           "name={}, expectedConversions={}, key1Filter={}, key2Filter={}",
           name,
           expectedConversions,
-          key1Filter ? key1Filter->serialize() : "null",
-          key2Filter ? key2Filter->serialize() : "null");
+          key1Filter ? key1Filter->toString() : "null",
+          key2Filter ? key2Filter->toString() : "null");
     }
   };
 
@@ -2791,11 +3407,8 @@ TEST_P(E2EIndexTest, twoVarcharKeysFilterCombinations) {
       filters["key2"] = testCase.key2Filter->clone();
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -2803,7 +3416,6 @@ TEST_P(E2EIndexTest, twoVarcharKeysFilterCombinations) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -2949,11 +3561,8 @@ TEST_P(E2EIndexTest, twoTimestampKeysFilterCombinations) {
       filters["key2"] = testCase.key2Filter->clone();
     }
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -2961,7 +3570,6 @@ TEST_P(E2EIndexTest, twoTimestampKeysFilterCombinations) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -3576,11 +4184,8 @@ TEST_P(E2EIndexFuzzerTest, randomSchemaAndFilters) {
 
     // Test without random skip first.
     {
-      auto reader = createReader();
-
       int64_t numConversionsWithIndex = 0;
       auto resultsWithIndex = readWithFilters(
-          *reader,
           rowType,
           filters,
           /*indexEnabled=*/true,
@@ -3588,7 +4193,6 @@ TEST_P(E2EIndexFuzzerTest, randomSchemaAndFilters) {
 
       int64_t numConversionsWithoutIndex = 0;
       auto resultsWithoutIndex = readWithFilters(
-          *reader,
           rowType,
           filters,
           /*indexEnabled=*/false,
@@ -3611,23 +4215,25 @@ TEST_P(E2EIndexFuzzerTest, randomSchemaAndFilters) {
           fmt::format(
               "randomSkip: sampleRate={}, seed={}", kSampleRate, randomSeed));
 
-      auto readerWithIndex = createReader(kSampleRate, randomSeed);
       int64_t numConversionsWithIndex = 0;
       auto resultsWithIndex = readWithFilters(
-          *readerWithIndex,
           rowType,
           filters,
           /*indexEnabled=*/true,
-          numConversionsWithIndex);
+          numConversionsWithIndex,
+          /*splitRowRange=*/std::nullopt,
+          kSampleRate,
+          randomSeed);
 
-      auto readerWithoutIndex = createReader(kSampleRate, randomSeed);
       int64_t numConversionsWithoutIndex = 0;
       auto resultsWithoutIndex = readWithFilters(
-          *readerWithoutIndex,
           rowType,
           filters,
           /*indexEnabled=*/false,
-          numConversionsWithoutIndex);
+          numConversionsWithoutIndex,
+          /*splitRowRange=*/std::nullopt,
+          kSampleRate,
+          randomSeed);
 
       verifyResultsEqual(resultsWithIndex, resultsWithoutIndex);
 
@@ -3764,11 +4370,8 @@ TEST_P(E2EIndexTest, filtersNotEligibleForIndexConversion) {
       std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
       filters["key"] = testCase.filter->clone();
 
-      auto reader = createReader();
-
       int64_t numConversionsWithIndex = 0;
       auto resultsWithIndex = readWithFilters(
-          *reader,
           rowType,
           filters,
           /*indexEnabled=*/true,
@@ -3776,7 +4379,6 @@ TEST_P(E2EIndexTest, filtersNotEligibleForIndexConversion) {
 
       int64_t numConversionsWithoutIndex = 0;
       auto resultsWithoutIndex = readWithFilters(
-          *reader,
           rowType,
           filters,
           /*indexEnabled=*/false,
@@ -3823,11 +4425,8 @@ TEST_P(E2EIndexTest, filtersNotEligibleForIndexConversion) {
     std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
     filters["value"] = std::make_unique<BigintRange>(50, 60, false);
 
-    auto reader = createReader();
-
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/true,
@@ -3835,7 +4434,6 @@ TEST_P(E2EIndexTest, filtersNotEligibleForIndexConversion) {
 
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *reader,
         rowType,
         filters,
         /*indexEnabled=*/false,
@@ -3904,11 +4502,8 @@ TEST_P(E2EIndexTest, filtersNotEligibleForIndexConversion) {
       std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
       filters["key"] = testCase.filter->clone();
 
-      auto reader = createReader();
-
       int64_t numConversionsWithIndex = 0;
       auto resultsWithIndex = readWithFilters(
-          *reader,
           rowType,
           filters,
           /*indexEnabled=*/true,
@@ -3916,7 +4511,6 @@ TEST_P(E2EIndexTest, filtersNotEligibleForIndexConversion) {
 
       int64_t numConversionsWithoutIndex = 0;
       auto resultsWithoutIndex = readWithFilters(
-          *reader,
           rowType,
           filters,
           /*indexEnabled=*/false,
@@ -4007,27 +4601,27 @@ TEST_P(E2EIndexTest, randomSkipWithIndex) {
     // Read with index enabled and random skip.
     // Create a new reader for each read since random skip is configured in
     // ReaderOptions.
-    auto readerWithIndex =
-        createReader(testCase.sampleRate, testCase.randomSeed);
     int64_t numConversionsWithIndex = 0;
     auto resultsWithIndex = readWithFilters(
-        *readerWithIndex,
         rowType,
         filters,
         /*indexEnabled=*/true,
-        numConversionsWithIndex);
+        numConversionsWithIndex,
+        /*splitRowRange=*/std::nullopt,
+        testCase.sampleRate,
+        testCase.randomSeed);
 
     // Read without index but with same random skip configuration.
     // Using the same seed ensures deterministic comparison.
-    auto readerWithoutIndex =
-        createReader(testCase.sampleRate, testCase.randomSeed);
     int64_t numConversionsWithoutIndex = 0;
     auto resultsWithoutIndex = readWithFilters(
-        *readerWithoutIndex,
         rowType,
         filters,
         /*indexEnabled=*/false,
-        numConversionsWithoutIndex);
+        numConversionsWithoutIndex,
+        /*splitRowRange=*/std::nullopt,
+        testCase.sampleRate,
+        testCase.randomSeed);
 
     // Results should be identical regardless of index usage.
     verifyResultsEqual(resultsWithIndex, resultsWithoutIndex);
@@ -4035,6 +4629,258 @@ TEST_P(E2EIndexTest, randomSkipWithIndex) {
     // Index should be used when enabled.
     EXPECT_EQ(numConversionsWithIndex, 1);
     EXPECT_EQ(numConversionsWithoutIndex, 0);
+  }
+}
+
+// A split row range and index bounds both narrow the rows; the reader reads
+// their intersection.
+TEST_P(E2EIndexTest, splitRowRangeWithIndex) {
+  auto rowType =
+      ROW({"key", "data", "nested"},
+          {BIGINT(),
+           ARRAY(INTEGER()),
+           ROW({{"nested", MAP(INTEGER(), VARCHAR())}})});
+  auto batches = generateKeyData(BIGINT(), 10'000, 1'000, /*startValue=*/1'000);
+  writeDataWithParam(batches, {"key"});
+
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters["key"] = std::make_unique<BigintRange>(3'000, 7'000, false);
+  const SplitRowRange range{2'500, 3'000};
+
+  int64_t numConversionsWithIndex = 0;
+  auto withIndex = readWithFilters(
+      rowType,
+      filters,
+      /*indexEnabled=*/true,
+      numConversionsWithIndex,
+      range);
+  int64_t numConversionsWithoutIndex = 0;
+  auto withoutIndex = readWithFilters(
+      rowType,
+      filters,
+      /*indexEnabled=*/false,
+      numConversionsWithoutIndex,
+      range);
+  int64_t numConversionsNoRange = 0;
+  auto noRange = readWithFilters(
+      rowType,
+      filters,
+      /*indexEnabled=*/true,
+      numConversionsNoRange);
+
+  EXPECT_EQ(numConversionsWithIndex, 1);
+  EXPECT_EQ(numConversionsWithoutIndex, 0);
+  verifyResultsEqual(withIndex, withoutIndex);
+  EXPECT_GT(countRows(withIndex), 0);
+  EXPECT_LT(countRows(withIndex), countRows(noRange));
+}
+
+// Checks the rows read for split row ranges and index bounds that overlap in
+// different ways. The index bounds are given as file row positions and turned
+// into key bounds, so the cases hold for both sort orders.
+TEST_P(E2EIndexTest, splitRowRangeIntersectsIndexBounds) {
+  constexpr size_t kNumRows = 10'000;
+  auto rowType =
+      ROW({"key", "data", "nested"},
+          {BIGINT(),
+           ARRAY(INTEGER()),
+           ROW({{"nested", MAP(INTEGER(), VARCHAR())}})});
+  auto batches =
+      generateKeyData(BIGINT(), kNumRows, 1'000, /*startValue=*/1'000);
+  writeDataWithParam(batches, {"key"});
+  const auto fileKeys = bigintValues(batches, "key");
+  constexpr auto kUnbounded = std::numeric_limits<uint64_t>::max();
+
+  struct TestCase {
+    std::string name;
+    SplitRowRange range;
+    // File rows [firstIndexRow, lastIndexRow] whose keys the index bounds
+    // select.
+    size_t firstIndexRow;
+    size_t lastIndexRow;
+  };
+  const std::vector<TestCase> testCases = {
+      {"indexInsideRange", {2'000, 5'000}, 3'000, 4'000},
+      {"rangeInsideIndex", {4'000, 500}, 1'000, 8'000},
+      {"indexOverlapsRangeStart", {3'000, 3'000}, 1'000, 4'000},
+      {"indexOverlapsRangeEnd", {3'000, 3'000}, 5'000, 9'000},
+      {"sameRows", {2'500, 1'000}, 2'500, 3'499},
+      {"indexBeforeRange", {5'000, 1'000}, 1'000, 2'000},
+      {"indexAfterRange", {0, 1'000}, 5'000, 6'000},
+      {"indexStartsAtRangeEnd", {0, 1'000}, 1'000, 2'000},
+      {"indexEndsBeforeRangeStart", {1'000, 1'000}, 0, 999},
+      {"singleRow", {4'321, 1}, 4'000, 5'000},
+      {"singleIndexRow", {4'000, 1'000}, 4'321, 4'321},
+      {"unboundedRange", {9'000, kUnbounded}, 8'500, kNumRows - 1},
+      {"emptyRange", {4'000, 0}, 0, kNumRows - 1},
+      {"rangePastEnd", {20'000, 10}, 0, kNumRows - 1},
+  };
+
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(testCase.name);
+    const auto lowerKey = std::min(
+        fileKeys[testCase.firstIndexRow], fileKeys[testCase.lastIndexRow]);
+    const auto upperKey = std::max(
+        fileKeys[testCase.firstIndexRow], fileKeys[testCase.lastIndexRow]);
+    std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+    filters["key"] = std::make_unique<BigintRange>(lowerKey, upperKey, false);
+
+    std::vector<int64_t> expected;
+    const auto firstRow = std::min<uint64_t>(testCase.range.firstRow, kNumRows);
+    const auto endRow = firstRow +
+        std::min<uint64_t>(testCase.range.numRows, kNumRows - firstRow);
+    for (auto row = firstRow; row < endRow; ++row) {
+      if (fileKeys[row] >= lowerKey && fileKeys[row] <= upperKey) {
+        expected.push_back(fileKeys[row]);
+      }
+    }
+
+    for (const bool indexEnabled : {true, false}) {
+      SCOPED_TRACE(fmt::format("indexEnabled={}", indexEnabled));
+      int64_t numConversions = 0;
+      const auto rows = readWithFilters(
+          rowType, filters, indexEnabled, numConversions, testCase.range);
+      EXPECT_EQ(bigintValues(rows, "key"), expected);
+      // An empty split row range ends the read before the index lookup.
+      EXPECT_EQ(numConversions, indexEnabled && endRow > firstRow ? 1 : 0);
+    }
+  }
+}
+
+// A key the index can't find, so the index lookup itself returns no rows.
+TEST_P(E2EIndexTest, splitRowRangeWithEmptyIndexLookup) {
+  auto rowType =
+      ROW({"key", "data", "nested"},
+          {BIGINT(),
+           ARRAY(INTEGER()),
+           ROW({{"nested", MAP(INTEGER(), VARCHAR())}})});
+  auto batches = generateKeyData(BIGINT(), 10'000, 1'000, /*startValue=*/1'000);
+  writeDataWithParam(batches, {"key"});
+
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters["key"] = std::make_unique<BigintRange>(50'000, 60'000, false);
+  int64_t numConversions = 0;
+  const auto rows = readWithFilters(
+      rowType,
+      filters,
+      /*indexEnabled=*/true,
+      numConversions,
+      SplitRowRange{2'000, 3'000});
+  EXPECT_EQ(countRows(rows), 0);
+  EXPECT_EQ(numConversions, 1);
+}
+
+// Sampling with both a split row range and index bounds keeps the same rows as
+// sampling with the range alone: rows skipped by either narrowing must advance
+// the random skip tracker exactly once.
+TEST_P(E2EIndexTest, randomSkipWithSplitRowRangeAndIndex) {
+  auto rowType =
+      ROW({"key", "data", "nested"},
+          {BIGINT(),
+           ARRAY(INTEGER()),
+           ROW({{"nested", MAP(INTEGER(), VARCHAR())}})});
+  auto batches = generateKeyData(BIGINT(), 10'000, 1'000, /*startValue=*/1'000);
+  writeDataWithParam(batches, {"key"});
+
+  struct TestCase {
+    SplitRowRange range;
+    int64_t lowerKey;
+    int64_t upperKey;
+    double sampleRate;
+    uint32_t randomSeed;
+  };
+  const std::vector<TestCase> testCases = {
+      {{2'000, 5'000}, 3'000, 7'000, 0.5, 42},
+      {{2'000, 5'000}, 3'000, 7'000, 0.1, 123},
+      {{4'000, 500}, 1'000, 10'999, 0.5, 42},
+      {{0, 3'000}, 2'500, 9'000, 0.25, 456},
+      {{6'000, 4'000}, 1'000, 7'500, 0.75, 789},
+      {{0, 1'000}, 6'000, 7'000, 0.5, 42},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(
+        fmt::format(
+            "firstRow={}, numRows={}, keys=[{}, {}], sampleRate={}, seed={}",
+            testCase.range.firstRow,
+            testCase.range.numRows,
+            testCase.lowerKey,
+            testCase.upperKey,
+            testCase.sampleRate,
+            testCase.randomSeed));
+    std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+    filters["key"] = std::make_unique<BigintRange>(
+        testCase.lowerKey, testCase.upperKey, false);
+
+    int64_t numConversionsWithIndex = 0;
+    const auto withIndex = readWithFilters(
+        rowType,
+        filters,
+        /*indexEnabled=*/true,
+        numConversionsWithIndex,
+        testCase.range,
+        testCase.sampleRate,
+        testCase.randomSeed);
+    int64_t numConversionsWithoutIndex = 0;
+    const auto withoutIndex = readWithFilters(
+        rowType,
+        filters,
+        /*indexEnabled=*/false,
+        numConversionsWithoutIndex,
+        testCase.range,
+        testCase.sampleRate,
+        testCase.randomSeed);
+    verifyResultsEqual(withIndex, withoutIndex);
+    EXPECT_EQ(numConversionsWithIndex, 1);
+    EXPECT_EQ(numConversionsWithoutIndex, 0);
+  }
+}
+
+// The filter converted to index bounds is restored on the shared scan spec
+// after the read, also when the split row range leaves no rows to read.
+TEST_P(E2EIndexTest, filterRestorationWithSplitRowRange) {
+  auto rowType =
+      ROW({"key", "data", "nested"},
+          {BIGINT(),
+           ARRAY(INTEGER()),
+           ROW({{"nested", MAP(INTEGER(), VARCHAR())}})});
+  auto batches = generateKeyData(BIGINT(), 10'000, 1'000, /*startValue=*/1'000);
+  writeDataWithParam(batches, {"key"});
+  const auto fileKeys = bigintValues(batches, "key");
+  // Index bounds selecting file rows 3'000 to 7'000 in either sort order.
+  const auto lowerKey = std::min(fileKeys[3'000], fileKeys[7'000]);
+  const auto upperKey = std::max(fileKeys[3'000], fileKeys[7'000]);
+
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  for (size_t i = 0; i < rowType->size(); ++i) {
+    auto* childSpec =
+        scanSpec->addField(rowType->nameOf(i), static_cast<column_index_t>(i));
+    addChildSpecs(childSpec, rowType->childAt(i));
+  }
+  auto* keySpec = scanSpec->childByName("key");
+  keySpec->setFilter(std::make_unique<BigintRange>(lowerKey, upperKey, false));
+
+  // Overlapping, disjoint, empty, and past the end of the file.
+  for (const auto& range : std::vector<SplitRowRange>{
+           {2'000, 5'000}, {0, 1'000}, {5'000, 0}, {20'000, 10}}) {
+    SCOPED_TRACE(
+        fmt::format("firstRow={}, numRows={}", range.firstRow, range.numRows));
+    RowReaderOptions rowReaderOptions;
+    rowReaderOptions.setRequestedType(rowType);
+    rowReaderOptions.setIndexEnabled(true);
+    rowReaderOptions.setSplitRowRange(range);
+    dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+    auto reader = createReader(readerOptions);
+    auto rowReader = reader->createRowReader(rowReaderOptions);
+
+    VectorPtr result = BaseVector::create(rowType, 1, leafPool_.get());
+    while (rowReader->next(1'000, result) > 0) {
+    }
+
+    ASSERT_NE(keySpec->filter(), nullptr);
+    ASSERT_EQ(keySpec->filter()->kind(), FilterKind::kBigintRange);
+    const auto* filter = static_cast<const BigintRange*>(keySpec->filter());
+    EXPECT_EQ(filter->lower(), lowerKey);
+    EXPECT_EQ(filter->upper(), upperKey);
   }
 }
 
@@ -4068,11 +4914,12 @@ TEST_P(E2EIndexTest, filterRestorationAcrossMultipleSplits) {
       std::make_unique<BigintRange>(3'000, 7'000, false));
 
   auto* keySpec = scanSpec->childByName("key");
-  auto reader = createReader();
 
+  dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
+  auto reader = createReader(readerOptions);
   RowReaderOptions rowReaderOptions;
   rowReaderOptions.setRequestedType(rowType);
-  rowReaderOptions.setScanSpec(scanSpec);
+
   rowReaderOptions.setIndexEnabled(true);
 
   auto rowReader = reader->createRowReader(rowReaderOptions);
@@ -4112,11 +4959,11 @@ TEST_F(E2EIndexTestBase, createIndexReaderWithoutClusterIndex) {
     }
     writer.close();
 
-    auto reader = createReader();
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(rowType, {}));
+    auto reader = createReader(readerOptions);
     RowReaderOptions rowReaderOpts;
     rowReaderOpts.setRequestedType(rowType);
-    auto scanSpec = createScanSpec(rowType, {});
-    rowReaderOpts.setScanSpec(std::move(scanSpec));
 
     // Files without cluster index return nullptr instead of throwing.
     EXPECT_EQ(reader->createIndexReader(rowReaderOpts), nullptr);
@@ -4148,10 +4995,12 @@ TEST_F(E2EIndexTestBase, createIndexReaderRejectsHiddenKeyReadAccess) {
 
   // Hidden key columns are still usable for cluster index bounds.
   {
-    auto reader = createReader();
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(storedType, {}));
+    auto reader = createReader(readerOptions);
     RowReaderOptions rowReaderOpts;
     rowReaderOpts.setRequestedType(storedType);
-    rowReaderOpts.setScanSpec(createScanSpec(storedType, {}));
+
     auto indexReader = reader->createIndexReader(rowReaderOpts);
     ASSERT_NE(indexReader, nullptr);
 
@@ -4201,17 +5050,1861 @@ TEST_F(E2EIndexTestBase, createIndexReaderRejectsHiddenKeyReadAccess) {
 
   for (const auto& scenario : scenarios) {
     SCOPED_TRACE(fmt::format("scenario={}", scenario.name));
-    auto reader = createReader();
-    RowReaderOptions rowReaderOpts;
-    rowReaderOpts.setRequestedType(scenario.requestedType);
     std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
     if (scenario.remainingFilter) {
       filters["key"] = std::make_unique<BigintRange>(1, 3, false);
     }
-    rowReaderOpts.setScanSpec(createScanSpec(rowType, filters));
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(rowType, filters));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(scenario.requestedType);
 
     NIMBLE_ASSERT_THROW(
         reader->createIndexReader(rowReaderOpts), scenario.expectedMessage);
+  }
+}
+
+// A lookup with a filter on a column that it does not return, as an index join
+// pushes down a filter on a column that the query does not select: the scan
+// spec reads the column for its filter only, and the requested type leaves it
+// out.
+TEST_F(E2EIndexTestBase, indexLookupFiltersOnUnreturnedColumn) {
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"value", BIGINT()},
+      {"name", VARCHAR()},
+  });
+  auto batch = vectorMaker_->rowVector(
+      rowType->names(),
+      {vectorMaker_->flatVector<int64_t>({1, 2, 3, 4, 5}),
+       vectorMaker_->flatVector<int64_t>({10, 20, 30, 40, 50}),
+       vectorMaker_->flatVector<std::string>({"a", "b", "c", "d", "e"})});
+  {
+    WriterOptions options;
+    options.clusterIndexConfig =
+        ClusterIndexConfigBuilder{}
+            .withKeyColumns({"key"})
+            .withSortOrders({SortOrder{.ascending = true}})
+            .withEnforceKeyOrder(true)
+            .build();
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    writer.write(batch);
+    writer.close();
+  }
+
+  auto outputType = ROW({{"key", BIGINT()}, {"name", VARCHAR()}});
+  auto scanSpec = createScanSpec(outputType, {});
+  scanSpec->getOrCreateChild("value")->setFilter(
+      std::make_shared<BigintRange>(20, 40, /*nullAllowed=*/false));
+  dwio::common::ReaderOptions readerOptions(
+      leafPool_.get(), std::move(scanSpec));
+  auto reader = createReader(readerOptions);
+  RowReaderOptions rowReaderOpts;
+  rowReaderOpts.setRequestedType(outputType);
+  auto indexReader = reader->createIndexReader(rowReaderOpts);
+  ASSERT_NE(indexReader, nullptr);
+
+  // Keys 1 to 5; the values of keys 2, 3 and 4 pass the filter.
+  auto lower = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({1})});
+  auto upper = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({5})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{lower, /*inclusive=*/true},
+      serializer::IndexBound{upper, /*inclusive=*/true});
+  indexReader->startLookup(bounds, {});
+  ASSERT_TRUE(indexReader->hasNext());
+  auto result = indexReader->next(10);
+  ASSERT_NE(result, nullptr);
+  auto expected = vectorMaker_->rowVector(
+      outputType->names(),
+      {vectorMaker_->flatVector<int64_t>({2, 3, 4}),
+       vectorMaker_->flatVector<std::string>({"b", "c", "d"})});
+  ASSERT_EQ(result->output->size(), expected->size());
+  for (vector_size_t row = 0; row < expected->size(); ++row) {
+    EXPECT_TRUE(result->output->equalValueAt(expected.get(), row, row))
+        << "row " << row << ": " << result->output->toString(row);
+  }
+  EXPECT_FALSE(indexReader->hasNext());
+}
+
+TEST_F(E2EIndexTestBase, indexReadersShareCachedTablet) {
+  auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  auto batch = vectorMaker_->rowVector(
+      {"key", "value"},
+      {vectorMaker_->flatVector<int64_t>({1, 2, 3}),
+       vectorMaker_->flatVector<int32_t>({10, 20, 30})});
+
+  sinkData_.clear();
+  WriterOptions options;
+  options.clusterIndexConfig =
+      ClusterIndexConfigBuilder{}
+          .withKeyColumns({"key"})
+          .withSortOrders({SortOrder{.ascending = true}})
+          .withEnforceKeyOrder(true)
+          .build();
+  Writer writer(
+      rowType,
+      std::make_unique<InMemoryWriteFile>(&sinkData_),
+      *rootPool_,
+      std::move(options));
+  writer.write(batch);
+  writer.close();
+
+  // getBlockCache() keeps one BlockCache per data cache, which must not outlive
+  // the data cache.
+  setUpCache();
+  testingResetBlockCache();
+  SCOPE_EXIT {
+    testingResetBlockCache();
+  };
+
+  // The options of the first reader decide how the shared tablet keeps the
+  // file metadata and the cluster index between lookups.
+  struct TestParam {
+    // ReaderOptions::pinMetadata().
+    bool pinMetadata;
+    // ReaderOptions::pinIndex().
+    bool pinIndex;
+    // ReaderOptions::cacheMetadata(), with a data cache and a file handle.
+    bool cacheMetadata;
+    // ReaderOptions::cacheIndex(), with a data cache and a file handle.
+    bool cacheIndex;
+
+    bool cache() const {
+      return cacheMetadata || cacheIndex;
+    }
+
+    std::string debugString() const {
+      return fmt::format(
+          "pinMetadata {}, pinIndex {}, cacheMetadata {}, cacheIndex {}",
+          pinMetadata,
+          pinIndex,
+          cacheMetadata,
+          cacheIndex);
+    }
+  };
+  std::vector<TestParam> testSettings;
+  for (const bool pinMetadata : {false, true}) {
+    for (const bool pinIndex : {false, true}) {
+      for (const bool cacheMetadata : {false, true}) {
+        for (const bool cacheIndex : {false, true}) {
+          testSettings.emplace_back(
+              pinMetadata, pinIndex, cacheMetadata, cacheIndex);
+        }
+      }
+    }
+  }
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const CachedTabletReader* tablet{nullptr};
+    int32_t numTablets{0};
+    TabletReaderCache::Options cacheOptions;
+    cacheOptions.numShards = 1;
+    cacheOptions.maxEntries = 1;
+    cacheOptions.executor = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    cacheOptions.onCreate = [&](const CachedTabletReader& created) {
+      tablet = &created;
+      ++numTablets;
+    };
+    cacheOptions.onRelease = [](const CachedTabletReader& /*released*/) {};
+    TabletReaderCache tabletReaderCache(cacheOptions);
+    unregisterSelectiveNimbleReaderFactory();
+    registerSelectiveNimbleReaderFactory(&tabletReaderCache);
+    SCOPE_EXIT {
+      unregisterSelectiveNimbleReaderFactory();
+      registerSelectiveNimbleReaderFactory();
+    };
+
+    // The data cache outlives each case, so each case reads the file under its
+    // own name, which keeps it from hitting the entries of an earlier case.
+    const auto fileName =
+        fmt::format("sharedTabletFile {}", testData.debugString());
+
+    // Looks up 'key' through a new reader. The reader's file handle goes away
+    // with the reader, while the shared tablet stays.
+    const auto expectLookup = [&](int64_t key, int32_t expectedValue) {
+      SCOPED_TRACE(fmt::format("key {}", key));
+      auto readFile =
+          std::make_shared<InMemoryReadFile>(std::string_view(sinkData_));
+      const FileHandle fileHandle{
+          readFile,
+          StringIdLease(fileIds(), fileName),
+          StringIdLease(fileIds(), "sharedTabletGroup")};
+      dwio::common::ReaderOptions readerOptions(
+          leafPool_.get(), createScanSpec(rowType, {}));
+      readerOptions.setFileFormat(FileFormat::NIMBLE);
+      readerOptions.setLoadClusterIndex(true);
+      // Reads only the footer at open. A larger read would also hold the only
+      // stripe group, which the tablet then pins whatever the options say.
+      readerOptions.setFooterSpeculativeIoSize(0);
+      readerOptions.setPinMetadata(testData.pinMetadata);
+      readerOptions.setPinIndex(testData.pinIndex);
+      readerOptions.setCacheMetadata(testData.cacheMetadata);
+      readerOptions.setCacheIndex(testData.cacheIndex);
+      if (testData.cache()) {
+        readerOptions.setFileHandle(&fileHandle);
+        readerOptions.setCache(cache_.get());
+      }
+      auto reader =
+          getReaderFactory(FileFormat::NIMBLE)
+              ->createReader(
+                  std::make_unique<BufferedInput>(
+                      readFile, velox::FileIoContext{.pool = leafPool_.get()}),
+                  readerOptions);
+      RowReaderOptions rowReaderOpts;
+      rowReaderOpts.setRequestedType(rowType);
+      auto indexReader = reader->createIndexReader(rowReaderOpts);
+      ASSERT_NE(indexReader, nullptr);
+
+      auto bound = vectorMaker_->rowVector(
+          {"key"}, {vectorMaker_->flatVector<int64_t>({key})});
+      serializer::IndexBounds bounds;
+      bounds.indexColumns = {"key"};
+      bounds.set(
+          serializer::IndexBound{bound, /*inclusive=*/true},
+          serializer::IndexBound{bound, /*inclusive=*/true});
+      indexReader->startLookup(bounds, {});
+      ASSERT_TRUE(indexReader->hasNext());
+      auto result = indexReader->next(10);
+      ASSERT_NE(result, nullptr);
+      ASSERT_EQ(result->output->size(), 1);
+      EXPECT_EQ(
+          result->output->childAt(1)->asFlatVector<int32_t>()->valueAt(0),
+          expectedValue);
+      EXPECT_FALSE(indexReader->hasNext());
+    };
+
+    const auto numNewEntries = cache_->refreshStats().numNew;
+    expectLookup(/*key=*/2, /*expectedValue=*/20);
+    ASSERT_EQ(numTablets, 1);
+    const auto metadataBytes = tablet->metadataIoStats().rawBytesRead();
+    const auto indexBytes = tablet->indexIoStats().rawBytesRead();
+    EXPECT_GT(metadataBytes, 0);
+    const auto cacheStats = cache_->refreshStats();
+    // Only a tablet that caches metadata or the index adds entries to the data
+    // cache: the stripe group that the lookup loads, or the index partition and
+    // the key chunk that it reads.
+    EXPECT_EQ(cacheStats.numNew > numNewEntries, testData.cache());
+
+    // A second reader shares the tablet. Its cluster index keeps the loaded
+    // partition, and the last decoded key chunk of the partition even when it
+    // does not pin the index. The second lookup needs the same chunk of this
+    // one-chunk file, so it reads no index data. Unless the tablet pins
+    // metadata, the lookup loads the stripe group again, from the data cache
+    // when the tablet caches metadata. A load from the data cache counts as
+    // read bytes too.
+    expectLookup(/*key=*/3, /*expectedValue=*/30);
+    EXPECT_EQ(numTablets, 1);
+    EXPECT_EQ(tablet->indexIoStats().rawBytesRead(), indexBytes);
+    if (testData.pinMetadata) {
+      EXPECT_EQ(tablet->metadataIoStats().rawBytesRead(), metadataBytes);
+    } else {
+      EXPECT_GT(tablet->metadataIoStats().rawBytesRead(), metadataBytes);
+    }
+    EXPECT_EQ(
+        cache_->refreshStats().numHit > cacheStats.numHit,
+        testData.cacheMetadata && !testData.pinMetadata);
+
+    // A reader that does not load the cluster index builds its own tablet.
+    const auto numLookups = tabletReaderCache.stats().numLookups;
+    dwio::common::ReaderOptions readerOptions(leafPool_.get(), nullptr);
+    readerOptions.setFileFormat(FileFormat::NIMBLE);
+    auto reader = getReaderFactory(FileFormat::NIMBLE)
+                      ->createReader(
+                          std::make_unique<BufferedInput>(
+                              std::make_shared<InMemoryReadFile>(
+                                  std::string_view(sinkData_)),
+                              velox::FileIoContext{.pool = leafPool_.get()}),
+                          readerOptions);
+    EXPECT_EQ(reader->numberOfRows().value(), 3);
+    EXPECT_EQ(tabletReaderCache.stats().numLookups, numLookups);
+  }
+}
+
+namespace {
+
+// Reads through 'stream', and counts itself in 'numLiveStreams[load]' while it
+// is alive.
+class LiveCountedStream : public SeekableInputStream {
+ public:
+  LiveCountedStream(
+      std::unique_ptr<SeekableInputStream> stream,
+      std::shared_ptr<std::vector<int64_t>> numLiveStreams,
+      size_t load)
+      : stream_{std::move(stream)},
+        numLiveStreams_{std::move(numLiveStreams)},
+        load_{load} {
+    ++(*numLiveStreams_)[load_];
+  }
+
+  ~LiveCountedStream() override {
+    --(*numLiveStreams_)[load_];
+  }
+
+  bool Next(const void** data, int32_t* size) override {
+    return stream_->Next(data, size);
+  }
+
+  void BackUp(int32_t count) override {
+    stream_->BackUp(count);
+  }
+
+  bool SkipInt64(int64_t count) override {
+    return stream_->SkipInt64(count);
+  }
+
+  int64_t ByteCount() const override {
+    return stream_->ByteCount();
+  }
+
+  void seekToPosition(PositionProvider& position) override {
+    stream_->seekToPosition(position);
+  }
+
+  std::string getName() const override {
+    return stream_->getName();
+  }
+
+  size_t positionSize() const override {
+    return stream_->positionSize();
+  }
+
+ private:
+  const std::unique_ptr<SeekableInputStream> stream_;
+  const std::shared_ptr<std::vector<int64_t>> numLiveStreams_;
+  // The number of loads before 'stream_' was enqueued.
+  const size_t load_;
+};
+
+// Counts the streams that a reader tree enqueues in vain or keeps too long:
+//
+// - A stream enqueued again before the load that reads it. A reader tree
+//   enqueues each stream it reads once per stripe, so a stream enqueued again
+//   was enqueued for a reader that was then discarded.
+// - A stream of an earlier stripe that is still alive when the next stripe
+//   loads. A reader kept for a later stripe must not keep the data it read.
+class StreamCountingInput : public DirectBufferedInput {
+ public:
+  using DirectBufferedInput::DirectBufferedInput;
+
+  std::unique_ptr<SeekableInputStream> enqueue(
+      velox::common::Region region,
+      const StreamIdentifier* sid) override {
+    if (sid != nullptr && !enqueuedStreams_.insert(sid->getId()).second) {
+      ++numRepeatedEnqueues_;
+    }
+    auto stream = DirectBufferedInput::enqueue(region, sid);
+    if (sid == nullptr || stream == nullptr) {
+      return stream;
+    }
+    return std::make_unique<LiveCountedStream>(
+        std::move(stream), numLiveStreams_, numLiveStreams_->size() - 1);
+  }
+
+  void load(const LogType logType) override {
+    // The streams enqueued before the last load belong to earlier stripes.
+    int64_t numStaleStreams{0};
+    for (size_t load = 0; load + 1 < numLiveStreams_->size(); ++load) {
+      numStaleStreams += (*numLiveStreams_)[load];
+    }
+    maxStaleStreams_ = std::max(maxStaleStreams_, numStaleStreams);
+    numLiveStreams_->emplace_back(0);
+    enqueuedStreams_.clear();
+    DirectBufferedInput::load(logType);
+  }
+
+  int64_t numRepeatedEnqueues() const {
+    return numRepeatedEnqueues_;
+  }
+
+  // Returns the most streams of earlier stripes that were alive at a load.
+  int64_t maxStaleStreams() const {
+    return maxStaleStreams_;
+  }
+
+ private:
+  // The live streams, by the number of loads before they were enqueued. The
+  // last entry counts the streams enqueued since the last load.
+  const std::shared_ptr<std::vector<int64_t>> numLiveStreams_{
+      std::make_shared<std::vector<int64_t>>(1, 0)};
+  // The streams enqueued since the last load.
+  std::set<int32_t> enqueuedStreams_;
+  int64_t numRepeatedEnqueues_{0};
+  int64_t maxStaleStreams_{0};
+};
+
+} // namespace
+
+TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReaders) {
+  constexpr int32_t kNumStripes{5};
+  constexpr int32_t kRowsPerStripe{4};
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"features", MAP(INTEGER(), ARRAY(BIGINT()))},
+      {"scores", MAP(INTEGER(), REAL())},
+      {"labels", MAP(INTEGER(), ARRAY(VARCHAR()))},
+  });
+
+  // Reads each map as a struct with one field per key.
+  auto structType = ROW({
+      {"key", BIGINT()},
+      {"features", ROW({"1", "2", "3"}, ARRAY(BIGINT()))},
+      {"scores", ROW({"1", "2"}, REAL())},
+      {"labels", ROW({"1", "2"}, ARRAY(VARCHAR()))},
+  });
+
+  // A map column of 'rowType'.
+  struct Column {
+    // The rows of each stripe that have each key, one string per key and one
+    // character per stripe: 'a' for every row, 'h' for rows 0 and 1, and '-'
+    // for none.
+    std::vector<std::string> presence;
+
+    // Returns the values of key 'key' in the rows of 'stripe' as if every row
+    // had the key.
+    std::function<VectorPtr(int32_t stripe, int32_t key)> makeValues;
+  };
+  const auto hasKey =
+      [](const std::string& presence, int32_t stripe, int32_t row) {
+        return presence[stripe] == 'a' || (presence[stripe] == 'h' && row < 2);
+      };
+
+  // A writer that skips constant in-map streams writes the in-map stream of a
+  // key only in its 'h' stripes, so the reader of a key that moves between 'a'
+  // and 'h' stripes is reused, and binds an in-map decoder only in the 'h'
+  // stripes.
+  const std::vector<Column> columns{
+      {{"a-aah", "aah-h", "-haha"},
+       [&](int32_t stripe, int32_t key) {
+         std::vector<std::optional<std::vector<std::optional<int64_t>>>> values;
+         for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+           // Key 3 has only empty arrays in stripe 3. That stripe has no
+           // elements stream for the key, so its reader is built anew there,
+           // with a NullColumnReader for the elements, which stripe 4 cannot
+           // rebind either.
+           if (key == 3 && (stripe == 3 || (stripe == 2 && row == 0))) {
+             values.emplace_back(std::vector<std::optional<int64_t>>{});
+           } else if (stripe == 1 && row == 2) {
+             values.emplace_back(
+                 std::vector<std::optional<int64_t>>{std::nullopt, key});
+           } else {
+             values.emplace_back(
+                 std::vector<std::optional<int64_t>>{
+                     stripe * 100 + row * 10 + key, key});
+           }
+         }
+         return vectorMaker_->arrayVectorNullable<int64_t>(values);
+       }},
+      {{"aa-aa", "-hhah"},
+       [&](int32_t stripe, int32_t key) {
+         std::vector<std::optional<float>> values;
+         for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+           if (stripe == 3 && row == 2 && key == 1) {
+             values.emplace_back(std::nullopt);
+           } else {
+             values.emplace_back(
+                 static_cast<float>(stripe * 100 + row * 10 + key) / 10.0f);
+           }
+         }
+         return vectorMaker_->flatVectorNullable<float>(values);
+       }},
+
+      // No reader of strings can be rebound, so the reader of every key is
+      // built anew in every stripe.
+      {{"aahaa", "h-ah-"},
+       [&](int32_t stripe, int32_t key) {
+         std::vector<std::optional<std::vector<std::optional<StringView>>>>
+             values;
+         for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+           // Short enough for StringView to inline.
+           const auto label = fmt::format("{}.{}.{}", stripe, row, key);
+           values.emplace_back(
+               std::vector<std::optional<StringView>>{StringView(label)});
+         }
+         return vectorMaker_->arrayVectorNullable<StringView>(
+             values, ARRAY(VARCHAR()));
+       }},
+  };
+
+  // The rows of each stripe as written, and as read with the maps as structs.
+  std::vector<RowVectorPtr> mapBatches;
+  std::vector<RowVectorPtr> structBatches;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> keys;
+    keys.reserve(kRowsPerStripe);
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      keys.push_back(stripe * 10 + row);
+    }
+    std::vector<VectorPtr> maps{vectorMaker_->flatVector<int64_t>(keys)};
+    std::vector<VectorPtr> structs{maps[0]};
+    for (const auto& column : columns) {
+      const auto numKeys = static_cast<int32_t>(column.presence.size());
+
+      // A struct read returns null in the rows that lack the key.
+      std::vector<VectorPtr> fields;
+      for (int32_t key = 1; key <= numKeys; ++key) {
+        auto field = column.makeValues(stripe, key);
+        for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+          if (!hasKey(column.presence[key - 1], stripe, row)) {
+            field->setNull(row, /*isNull=*/true);
+          }
+        }
+        fields.push_back(std::move(field));
+      }
+      std::vector<vector_size_t> offsets;
+      std::vector<int32_t> mapKeys;
+      auto mapValues =
+          BaseVector::create(fields[0]->type(), /*size=*/0, leafPool_.get());
+      for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+        offsets.push_back(static_cast<vector_size_t>(mapKeys.size()));
+        for (int32_t key = 1; key <= numKeys; ++key) {
+          if (hasKey(column.presence[key - 1], stripe, row)) {
+            const auto entry = static_cast<vector_size_t>(mapKeys.size());
+            mapValues->resize(entry + 1);
+            mapValues->copy(fields[key - 1].get(), entry, row, /*count=*/1);
+            mapKeys.push_back(key);
+          }
+        }
+      }
+      maps.push_back(vectorMaker_->mapVector(
+          offsets, vectorMaker_->flatVector<int32_t>(mapKeys), mapValues));
+      const auto& fieldNames =
+          structType->childAt(static_cast<uint32_t>(structs.size()))
+              ->asRow()
+              .names();
+      structs.push_back(vectorMaker_->rowVector(fieldNames, fields));
+    }
+    mapBatches.push_back(vectorMaker_->rowVector(rowType->names(), maps));
+    structBatches.push_back(
+        vectorMaker_->rowVector(structType->names(), structs));
+  }
+
+  // Looks up rows 0 and 2 of every stripe in one batch, so one reader reads
+  // all the stripes and leaves rows of each stripe unread when it moves on.
+  const std::vector<int32_t> lookupRows{0, 2};
+  std::vector<int64_t> lookupKeys;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    for (const auto row : lookupRows) {
+      lookupKeys.push_back(stripe * 10 + row);
+    }
+  }
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>(lookupKeys)});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+
+  struct TestParam {
+    bool skipConstantInMapStreams;
+    bool flatMapAsStruct;
+
+    // Key readers reused by a later stripe instead of built anew.
+    int64_t numReusedKeyNodes;
+
+    std::string debugString() const {
+      return fmt::format(
+          "skipConstantInMapStreams {}, flatMapAsStruct {}, numReusedKeyNodes {}",
+          skipConstantInMapStreams,
+          flatMapAsStruct,
+          numReusedKeyNodes);
+    }
+  };
+
+  // The feature readers are reused 7 times and the score readers 6 times,
+  // whether or not the writer skips constant in-map streams.
+  const std::vector<TestParam> testSettings{
+      {false, false, 13},
+      {false, true, 13},
+      {true, false, 13},
+      {true, true, 13},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    writeOneStripePerBatch(
+        mapBatches,
+        {"features", "scores", "labels"},
+        testData.skipConstantInMapStreams);
+    const auto& outputType = testData.flatMapAsStruct ? structType : rowType;
+    const auto& expectedBatches =
+        testData.flatMapAsStruct ? structBatches : mapBatches;
+    auto scanSpec = createScanSpec(outputType, {});
+    if (testData.flatMapAsStruct) {
+      for (const auto* name : {"features", "scores", "labels"}) {
+        scanSpec->childByName(name)->setFlatMapAsStruct(true);
+      }
+    }
+
+    // Reads like createReader(), through an input that counts the streams
+    // enqueued again and the streams of earlier stripes still alive. The
+    // reader would read a file this small in one piece through another input
+    // instead.
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), std::move(scanSpec));
+    readerOptions.setDataIoStats(dataIoStats_);
+    readerOptions.setMetadataIoStats(metadataIoStats_);
+    readerOptions.setIndexIoStats(indexIoStats_);
+    readerOptions.setFileFormat(FileFormat::NIMBLE);
+    readerOptions.setLoadClusterIndex(true);
+    readerOptions.setFilePreloadThreshold(0);
+    io::ReaderOptions ioReaderOptions(leafPool_.get());
+    ioReaderOptions.setDataIoStats(dataIoStats_);
+    ioReaderOptions.setMetadataIoStats(metadataIoStats_);
+    const auto readerId = readerIdCounter_++;
+    auto input = std::make_unique<StreamCountingInput>(
+        std::make_shared<InMemoryReadFile>(std::string_view(sinkData_)),
+        MetricsLog::voidLog(),
+        StringIdLease(fileIds(), fmt::format("testFile_{}", readerId)),
+        scanTracker_,
+        StringIdLease(fileIds(), fmt::format("testGroup_{}", readerId)),
+        dataIoStats_,
+        /*ioStats=*/nullptr,
+        ioExecutor_.get(),
+        ioReaderOptions,
+        FileIoContext{.pool = &ioReaderOptions.memoryPool()});
+    const auto* countingInput = input.get();
+    auto reader = getReaderFactory(FileFormat::NIMBLE)
+                      ->createReader(std::move(input), readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(outputType);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+    indexReader->startLookup(bounds, {});
+
+    vector_size_t numRows{0};
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      ASSERT_NE(result, nullptr);
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        const auto lookup = numRows + row;
+        const auto& expected = expectedBatches[lookup / lookupRows.size()];
+        const auto expectedRow = lookupRows[lookup % lookupRows.size()];
+        ASSERT_TRUE(
+            result->output->equalValueAt(expected.get(), row, expectedRow))
+            << "lookup " << lookup << ": " << result->output->toString(row)
+            << " vs " << expected->toString(expectedRow);
+      }
+      numRows += result->output->size();
+    }
+    EXPECT_EQ(numRows, lookupKeys.size());
+
+    const auto stats = indexReader->stats();
+    const auto it = stats.find(
+        std::string(SelectiveNimbleIndexReader::kNumReusedFlatMapKeyNodes));
+    ASSERT_NE(it, stats.end());
+    EXPECT_EQ(it->second.sum, testData.numReusedKeyNodes);
+
+    // A rebind that fails enqueues no stream, so the reader built instead
+    // enqueues each stream once.
+    EXPECT_EQ(countingInput->numRepeatedEnqueues(), 0);
+
+    // A key reader kept for a later stripe drops the streams of the stripe it
+    // read, for example the reader of features key 1 while stripe 1, which
+    // lacks the key, loads.
+    EXPECT_EQ(countingInput->maxStaleStreams(), 0);
+  }
+}
+
+// Looks up rows across two stripes with an IS NULL filter on key 1 of a FlatMap
+// read as a struct. With scanFastPath, key 1 reads only its nulls.
+//
+// Every row of stripe 0 has key 1. Only rows 0 and 1 of stripe 1 have it. So
+// when the writer skips constant in-map streams, key 1 has an in-map stream
+// only in stripe 1. The reader built in stripe 0 is reused in stripe 1, and
+// must take the rows without the key from the in-map stream there.
+TEST_F(E2EIndexTestBase, indexLookupRebindsKeyReaderToInMapStream) {
+  constexpr int32_t kRowsPerStripe{4};
+  auto rowType = ROW({{"key", BIGINT()}, {"scores", MAP(INTEGER(), REAL())}});
+  auto structType =
+      ROW({{"key", BIGINT()}, {"scores", ROW({"1", "2"}, REAL())}});
+  std::vector<RowVectorPtr> batches;
+  for (int32_t stripe = 0; stripe < 2; ++stripe) {
+    std::vector<int64_t> keys;
+    std::vector<vector_size_t> offsets;
+    std::vector<int32_t> mapKeys;
+    std::vector<float> mapValues;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      keys.push_back(stripe * 10 + row);
+      offsets.push_back(static_cast<vector_size_t>(mapKeys.size()));
+      if (stripe == 0 || row < 2) {
+        mapKeys.push_back(1);
+        mapValues.push_back(static_cast<float>(stripe * 10 + row));
+      }
+      mapKeys.push_back(2);
+      mapValues.push_back(static_cast<float>(stripe * 10 + row) + 0.5f);
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->mapVector(
+             offsets,
+             vectorMaker_->flatVector<int32_t>(mapKeys),
+             vectorMaker_->flatVector<float>(mapValues))}));
+  }
+
+  for (const bool skipConstantInMapStreams : {false, true}) {
+    SCOPED_TRACE(
+        fmt::format("skipConstantInMapStreams {}", skipConstantInMapStreams));
+    writeOneStripePerBatch(batches, {"scores"}, skipConstantInMapStreams);
+
+    auto scanSpec = createScanSpec(structType, {});
+    scanSpec->childByName("scores")->setFlatMapAsStruct(true);
+    scanSpec->childByName("scores")->childByName("1")->setFilter(
+        std::make_unique<velox::common::IsNull>());
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), std::move(scanSpec));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(structType);
+    rowReaderOpts.setNimbleScanFastPath(true);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+
+    // Keys 0 to 13 cover both stripes.
+    serializer::IndexBounds bounds;
+    bounds.indexColumns = {"key"};
+    bounds.set(
+        serializer::IndexBound{
+            vectorMaker_->rowVector(
+                {"key"}, {vectorMaker_->flatVector<int64_t>({0})}),
+            /*inclusive=*/true},
+        serializer::IndexBound{
+            vectorMaker_->rowVector(
+                {"key"}, {vectorMaker_->flatVector<int64_t>({13})}),
+            /*inclusive=*/true});
+    indexReader->startLookup(bounds, {});
+    std::vector<int64_t> keys;
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      ASSERT_NE(result, nullptr);
+      const auto* outputKeys =
+          result->output->childAt(0)->as<SimpleVector<int64_t>>();
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        keys.push_back(outputKeys->valueAt(row));
+      }
+    }
+    EXPECT_THAT(keys, testing::ElementsAre(12, 13));
+
+    // Stripe 1 rebinds the readers of both keys that stripe 0 built.
+    EXPECT_EQ(
+        indexReader->stats()
+            .at(std::string(
+                SelectiveNimbleIndexReader::kNumReusedFlatMapKeyNodes))
+            .sum,
+        2);
+  }
+}
+
+namespace {
+
+// The rows that one index lookup returns, with the request of each row and the
+// stats of the reader after the lookup.
+struct LookupRows {
+  std::vector<RowVectorPtr> outputs;
+  std::vector<vector_size_t> requests;
+  folly::F14FastMap<std::string, RuntimeMetric> stats;
+
+  // Returns the sum of the stat 'name', or 0 when the reader reports none.
+  int64_t statSum(std::string_view name) const {
+    const auto it = stats.find(std::string(name));
+    return it == stats.end() ? 0 : it->second.sum;
+  }
+};
+
+// Runs the lookup of 'bounds' with 'options' through 'indexReader' in batches
+// of up to 'maxOutputRows' rows.
+LookupRows readLookup(
+    const serializer::IndexBounds& bounds,
+    const velox::dwio::common::IndexReader::Options& options,
+    vector_size_t maxOutputRows,
+    velox::dwio::common::IndexReader& indexReader) {
+  indexReader.startLookup(bounds, options);
+  LookupRows rows;
+  while (indexReader.hasNext()) {
+    auto result = indexReader.next(maxOutputRows);
+    if (result == nullptr) {
+      break;
+    }
+    const auto* inputHits = result->inputHits->as<vector_size_t>();
+    for (vector_size_t row = 0; row < result->output->size(); ++row) {
+      rows.requests.push_back(inputHits[row]);
+    }
+    rows.outputs.push_back(result->output);
+  }
+  rows.stats = indexReader.stats();
+  return rows;
+}
+
+// Expects 'actual' to return the rows of 'expected', for the same requests.
+void expectSameLookupRows(
+    const LookupRows& expected,
+    const LookupRows& actual) {
+  ASSERT_EQ(actual.requests, expected.requests);
+  size_t expectedBatch{0};
+  size_t actualBatch{0};
+  vector_size_t expectedRow{0};
+  vector_size_t actualRow{0};
+  for (size_t i = 0; i < expected.requests.size(); ++i) {
+    while (expectedRow == expected.outputs[expectedBatch]->size()) {
+      ++expectedBatch;
+      expectedRow = 0;
+    }
+    while (actualRow == actual.outputs[actualBatch]->size()) {
+      ++actualBatch;
+      actualRow = 0;
+    }
+    const auto& actualOutput = actual.outputs[actualBatch];
+    const auto& expectedOutput = expected.outputs[expectedBatch];
+    ASSERT_TRUE(actualOutput->equalValueAt(
+        expectedOutput.get(), actualRow, expectedRow))
+        << "row " << i << ": " << actualOutput->toString(actualRow) << " vs "
+        << expectedOutput->toString(expectedRow);
+    ++expectedRow;
+    ++actualRow;
+  }
+}
+
+// Returns writer options that write each batch as one stripe, with a cluster
+// index on column 'key'.
+WriterOptions indexedStripePerBatchOptions() {
+  WriterOptions options;
+  options.clusterIndexConfig =
+      ClusterIndexConfigBuilder{}
+          .withKeyColumns({"key"})
+          .withSortOrders({SortOrder{.ascending = true}})
+          .withEnforceKeyOrder(true)
+          .build();
+  options.flushPolicyFactory = []() {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress&) { return true; },
+        [](const StripeProgress&) { return true; });
+  };
+  return options;
+}
+
+// Returns a scan spec that reads every field of 'rowType'. Unlike
+// createScanSpec(), it marks map keys, map values and array elements as such,
+// so that a filter on map keys, the subfield pruning of a map, is not a row
+// filter to ScanSpec::hasFilter().
+std::shared_ptr<ScanSpec> makeScanSpec(const RowTypePtr& rowType) {
+  auto scanSpec = std::make_shared<ScanSpec>("root");
+  scanSpec->addAllChildFields(*rowType);
+  return scanSpec;
+}
+
+} // namespace
+
+// Lookups through encoding views return the rows that column readers return:
+// for maps with integer and string keys, for maps cut to some keys by subfield
+// pruning, for maps read as structs of every key or of some keys in another
+// order, with a key that the file lacks, a field that spells its key another
+// way, a field with a constant value, next to a map read as a map, a constant
+// column, duplicate and missing lookup keys, and batches of a few rows.
+TEST_F(E2EIndexTestBase, encodingViewLookupsMatchColumnReaders) {
+  constexpr int32_t kNumStripes{4};
+  constexpr int32_t kRowsPerStripe{5};
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"name", VARCHAR()},
+      {"day", INTEGER()},
+      {"features", MAP(INTEGER(), BIGINT())},
+      {"scores", MAP(INTEGER(), REAL())},
+      {"labels", MAP(VARCHAR(), BIGINT())},
+  });
+
+  // Each key of each map is in some rows only.
+  std::vector<RowVectorPtr> batches;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> keys;
+    std::vector<std::optional<std::string>> names;
+    std::vector<int32_t> days;
+    std::vector<vector_size_t> featureOffsets;
+    std::vector<int32_t> featureKeys;
+    std::vector<int64_t> featureValues;
+    std::vector<vector_size_t> scoreOffsets;
+    std::vector<int32_t> scoreKeys;
+    std::vector<float> scoreValues;
+    std::vector<vector_size_t> labelOffsets;
+    std::vector<std::string> labelKeys;
+    std::vector<int64_t> labelValues;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      keys.push_back(stripe * 10 + row);
+      names.push_back(
+          row % 4 == 3
+              ? std::nullopt
+              : std::optional<std::string>(fmt::format("n{}.{}", stripe, row)));
+      days.push_back(stripe * 100 + row);
+      featureOffsets.push_back(static_cast<vector_size_t>(featureKeys.size()));
+      for (int32_t key = 1; key <= 3; ++key) {
+        if ((stripe + row + key) % 3 != 0) {
+          featureKeys.push_back(key);
+          featureValues.push_back(stripe * 1'000 + row * 10 + key);
+        }
+      }
+      scoreOffsets.push_back(static_cast<vector_size_t>(scoreKeys.size()));
+      for (int32_t key = 1; key <= 2; ++key) {
+        if ((row + key) % 2 == 0 || stripe == 3) {
+          scoreKeys.push_back(key);
+          scoreValues.push_back(
+              static_cast<float>(stripe * 100 + row * 10 + key) / 10.0f);
+        }
+      }
+      labelOffsets.push_back(static_cast<vector_size_t>(labelKeys.size()));
+      for (int32_t key = 0; key < 3; ++key) {
+        if ((stripe * 2 + row + key) % 3 != 1) {
+          labelKeys.emplace_back(1, static_cast<char>('a' + key));
+          labelValues.push_back(stripe * 1'000 + row * 10 + key);
+        }
+      }
+    }
+    auto features = vectorMaker_->mapVector(
+        featureOffsets,
+        vectorMaker_->flatVector<int32_t>(featureKeys),
+        vectorMaker_->flatVector<int64_t>(featureValues));
+    if (stripe == 1) {
+      features->setNull(2, /*isNull=*/true);
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVectorNullable<std::string>(names),
+         vectorMaker_->flatVector<int32_t>(days),
+         features,
+         vectorMaker_->mapVector(
+             scoreOffsets,
+             vectorMaker_->flatVector<int32_t>(scoreKeys),
+             vectorMaker_->flatVector<float>(scoreValues)),
+         vectorMaker_->mapVector(
+             labelOffsets,
+             vectorMaker_->flatVector<std::string>(labelKeys),
+             vectorMaker_->flatVector<int64_t>(labelValues))}));
+  }
+  {
+    auto options = indexedStripePerBatchOptions();
+    for (const auto* name : {"features", "scores", "labels"}) {
+      options.flatMapColumns.emplace(name, std::set<std::string>{});
+    }
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
+  // Keys of several stripes out of order, with a duplicate and a key that no
+  // row has.
+  const std::vector<int64_t> lookupKeys{0, 12, 12, 31, 99, 3, 20, 34, 1};
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>(lookupKeys)});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+
+  auto structType = ROW({
+      {"key", BIGINT()},
+      {"name", VARCHAR()},
+      {"day", INTEGER()},
+      {"features", ROW({"1", "2", "3"}, BIGINT())},
+      {"scores", ROW({"1", "2"}, REAL())},
+      {"labels", MAP(VARCHAR(), BIGINT())},
+  });
+  // Some keys in another order, a key that the file lacks, and a constant
+  // column that the file lacks.
+  auto subsetType = ROW({
+      {"key", BIGINT()},
+      {"name", VARCHAR()},
+      {"day", INTEGER()},
+      {"features", ROW({"3", "1", "9"}, BIGINT())},
+      {"scores", ROW({"2"}, REAL())},
+      {"labels", MAP(VARCHAR(), BIGINT())},
+      {"part", VARCHAR()},
+  });
+  const auto asStruct = [](ScanSpec& spec) {
+    for (const auto* name : {"features", "scores"}) {
+      spec.childByName(name)->setFlatMapAsStruct(true);
+    }
+  };
+  const auto asStructWithConstant = [&](ScanSpec& spec) {
+    asStruct(spec);
+    spec.childByName("part")->setConstantValue(
+        BaseVector::createConstant(
+            VARCHAR(), velox::Variant("p1"), 1, leafPool_.get()));
+  };
+  // Field "01" of features reads key 1, since column readers parse the names
+  // of the fields as keys, and field "2" of scores has a constant value.
+  auto respelledType = ROW({
+      {"key", BIGINT()},
+      {"features", ROW({"01", "2"}, BIGINT())},
+      {"scores", ROW({"1", "2"}, REAL())},
+  });
+  const auto asStructWithConstantField = [&](ScanSpec& spec) {
+    asStruct(spec);
+    spec.childByName("scores")->childByName("2")->setConstantValue(
+        BaseVector::createConstant(
+            REAL(), velox::Variant(0.5f), 1, leafPool_.get()));
+  };
+  // Keys 1 and 3 of features, key 2 of scores, and keys "b" and "c" of labels.
+  const auto someKeys = [](ScanSpec& spec) {
+    spec.childByName("features")
+        ->childByName(ScanSpec::kMapKeysFieldName)
+        ->setFilter(createBigintValues({1, 3}, /*nullAllowed=*/false));
+    spec.childByName("scores")
+        ->childByName(ScanSpec::kMapKeysFieldName)
+        ->setFilter(std::make_unique<BigintRange>(2, 2, /*nullAllowed=*/false));
+    spec.childByName("labels")
+        ->childByName(ScanSpec::kMapKeysFieldName)
+        ->setFilter(
+            std::make_unique<BytesValues>(
+                std::vector<std::string>{"b", "c"}, /*nullAllowed=*/false));
+  };
+
+  struct TestParam {
+    std::string name;
+    RowTypePtr outputType;
+    std::function<void(ScanSpec&)> configureSpec;
+    vector_size_t maxOutputRows;
+
+    std::string debugString() const {
+      return fmt::format("{}, maxOutputRows {}", name, maxOutputRows);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"map", rowType, nullptr, 1'000},
+      {"map", rowType, nullptr, 2},
+      {"map of some keys", rowType, someKeys, 1'000},
+      {"map of some keys", rowType, someKeys, 2},
+      {"struct", structType, asStruct, 1'000},
+      {"struct", structType, asStruct, 2},
+      {"struct subset", subsetType, asStructWithConstant, 1'000},
+      {"struct subset", subsetType, asStructWithConstant, 3},
+      {"struct respelled", respelledType, asStructWithConstantField, 1'000},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto lookUp = [&](bool encodingView) {
+      auto scanSpec = makeScanSpec(testData.outputType);
+      if (testData.configureSpec != nullptr) {
+        testData.configureSpec(*scanSpec);
+      }
+      dwio::common::ReaderOptions readerOptions(
+          leafPool_.get(), std::move(scanSpec));
+      auto reader = createReader(readerOptions);
+      RowReaderOptions rowReaderOpts;
+      rowReaderOpts.setRequestedType(testData.outputType);
+      rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+      auto indexReader = reader->createIndexReader(rowReaderOpts);
+      NIMBLE_CHECK_NOT_NULL(indexReader);
+      return readLookup(bounds, {}, testData.maxOutputRows, *indexReader);
+    };
+    const auto expected = lookUp(/*encodingView=*/false);
+    const auto actual = lookUp(/*encodingView=*/true);
+
+    // Every lookup key but 99 has one row.
+    EXPECT_EQ(expected.requests.size(), lookupKeys.size() - 1);
+    expectSameLookupRows(expected, actual);
+    EXPECT_GT(
+        actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 0);
+    EXPECT_EQ(
+        actual.statSum(
+            SelectiveNimbleIndexReader::kNumEncodingViewIneligibleReaders),
+        0);
+    EXPECT_EQ(
+        expected.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes),
+        0);
+  }
+}
+
+// A lookup through encoding views that reaches an encoding without a view, here
+// Prefix, fails.
+TEST_F(E2EIndexTestBase, encodingViewLookupsFailOnEncodingWithoutView) {
+  constexpr int32_t kNumStripes{3};
+  constexpr int32_t kRowsPerStripe{4};
+  auto rowType = ROW({
+      {"name", VARCHAR()},
+      {"key", BIGINT()},
+      {"value", BIGINT()},
+  });
+  std::vector<RowVectorPtr> batches;
+  std::vector<int64_t> lookupKeys;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    std::vector<std::string> names;
+    std::vector<int64_t> keys;
+    std::vector<int64_t> values;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      names.emplace_back(fmt::format("n{}.{}", stripe, row));
+      keys.push_back(stripe * 10 + row);
+      values.push_back(stripe * 100 + row);
+      lookupKeys.push_back(stripe * 10 + row);
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<std::string>(names),
+         vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVector<int64_t>(values)}));
+  }
+  {
+    // Encodes the names, the first column, with Prefix.
+    auto options = indexedStripePerBatchOptions();
+    using StreamLayouts = std::
+        unordered_map<EncodingLayoutTree::StreamIdentifier, EncodingLayout>;
+    options.encodingLayoutTree.emplace(
+        Kind::Row,
+        StreamLayouts{},
+        "",
+        std::vector<EncodingLayoutTree>{EncodingLayoutTree{
+            Kind::Scalar,
+            StreamLayouts{
+                {EncodingLayoutTree::StreamIdentifiers::Scalar::ScalarStream,
+                 EncodingLayout{
+                     EncodingType::Prefix, {}, CompressionType::Uncompressed}}},
+            "name"}});
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>(lookupKeys)});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+  dwio::common::ReaderOptions readerOptions(
+      leafPool_.get(), createScanSpec(rowType, {}));
+  auto reader = createReader(readerOptions);
+  RowReaderOptions rowReaderOpts;
+  rowReaderOpts.setRequestedType(rowType);
+  rowReaderOpts.setNimbleIndexLookupEncodingView(true);
+  auto indexReader = reader->createIndexReader(rowReaderOpts);
+  NIMBLE_CHECK_NOT_NULL(indexReader);
+  NIMBLE_ASSERT_USER_THROW(
+      readLookup(bounds, {}, /*maxOutputRows=*/1'000, *indexReader),
+      "does not support EncodingView");
+}
+
+// Lookups through encoding views of key ranges, within a stripe, across
+// stripes, over the whole file, overlapping and missing, return the rows that
+// column readers return, with and without a cap on the rows of a request, in
+// batches of every row and of a few.
+TEST_F(E2EIndexTestBase, encodingViewLookupsOfRangesMatchColumnReaders) {
+  constexpr int32_t kNumStripes{4};
+  constexpr int32_t kRowsPerStripe{5};
+  auto rowType = ROW({{"key", BIGINT()}, {"value", BIGINT()}});
+  std::vector<RowVectorPtr> batches;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> keys;
+    std::vector<int64_t> values;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      keys.push_back(stripe * 10 + row);
+      values.push_back(stripe * 100 + row);
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVector<int64_t>(values)}));
+  }
+  {
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        indexedStripePerBatchOptions());
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
+  const std::vector<int64_t> lowerKeys{2, 11, 0, 3, 15};
+  const std::vector<int64_t> upperKeys{4, 31, 99, 22, 16};
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{
+          vectorMaker_->rowVector(
+              {"key"}, {vectorMaker_->flatVector<int64_t>(lowerKeys)}),
+          /*inclusive=*/true},
+      serializer::IndexBound{
+          vectorMaker_->rowVector(
+              {"key"}, {vectorMaker_->flatVector<int64_t>(upperKeys)}),
+          /*inclusive=*/true});
+
+  struct TestParam {
+    vector_size_t maxRowsPerRequest;
+    vector_size_t maxOutputRows;
+
+    std::string debugString() const {
+      return fmt::format(
+          "maxRowsPerRequest {}, maxOutputRows {}",
+          maxRowsPerRequest,
+          maxOutputRows);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {0, 1'000},
+      {0, 4},
+      {3, 1'000},
+      {3, 2},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto lookUp = [&](bool encodingView) {
+      dwio::common::ReaderOptions readerOptions(
+          leafPool_.get(), makeScanSpec(rowType));
+      auto reader = createReader(readerOptions);
+      RowReaderOptions rowReaderOpts;
+      rowReaderOpts.setRequestedType(rowType);
+      rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+      auto indexReader = reader->createIndexReader(rowReaderOpts);
+      NIMBLE_CHECK_NOT_NULL(indexReader);
+      return readLookup(
+          bounds,
+          {.maxRowsPerRequest = testData.maxRowsPerRequest},
+          testData.maxOutputRows,
+          *indexReader);
+    };
+    const auto expected = lookUp(/*encodingView=*/false);
+    const auto actual = lookUp(/*encodingView=*/true);
+    expectSameLookupRows(expected, actual);
+    EXPECT_GT(
+        actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 0);
+  }
+}
+
+// A lookup that reads no column of the file, as its output columns are all
+// constants or it has none, reads through column readers even when the options
+// enable encoding views: the projector has nothing to project.
+TEST_F(
+    E2EIndexTestBase,
+    encodingViewLookupsWithoutFileColumnsUseColumnReaders) {
+  auto fileType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  {
+    Writer writer(
+        fileType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        indexedStripePerBatchOptions());
+    writer.write(vectorMaker_->rowVector(
+        fileType->names(),
+        {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3}),
+         vectorMaker_->flatVector<int32_t>({10, 11, 12, 13})}));
+    writer.close();
+  }
+
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({1, 3})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+  for (const auto& outputType : {ROW({{"part", VARCHAR()}}), ROW({}, {})}) {
+    SCOPED_TRACE(outputType->toString());
+    const auto lookUp = [&](bool encodingView) {
+      auto scanSpec = makeScanSpec(outputType);
+
+      // Gives each output column a constant value, as for a partition key.
+      for (const auto& columnSpec : scanSpec->children()) {
+        columnSpec->setConstantValue(
+            BaseVector::createConstant(
+                VARCHAR(), velox::Variant("p1"), 1, leafPool_.get()));
+      }
+      dwio::common::ReaderOptions readerOptions(
+          leafPool_.get(), std::move(scanSpec));
+      auto reader = createReader(readerOptions);
+      RowReaderOptions rowReaderOpts;
+      rowReaderOpts.setRequestedType(outputType);
+      rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+      auto indexReader = reader->createIndexReader(rowReaderOpts);
+      NIMBLE_CHECK_NOT_NULL(indexReader);
+      return readLookup(bounds, {}, /*maxOutputRows=*/1'000, *indexReader);
+    };
+    const auto expected = lookUp(/*encodingView=*/false);
+    ASSERT_EQ(expected.requests.size(), 2);
+    const auto actual = lookUp(/*encodingView=*/true);
+    expectSameLookupRows(expected, actual);
+    EXPECT_EQ(
+        actual.statSum(
+            SelectiveNimbleIndexReader::kNumEncodingViewIneligibleReaders),
+        1);
+    EXPECT_EQ(
+        actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 0);
+  }
+}
+
+// A lookup that reads a column as another type than the file holds reads
+// through column readers even when the options enable encoding views, since
+// the projector returns the types of the file: an INTEGER read as BIGINT, and a
+// DATE, which the file holds as an INTEGER.
+TEST_F(E2EIndexTestBase, encodingViewLookupsOfOtherTypesUseColumnReaders) {
+  auto fileType =
+      ROW({{"key", BIGINT()}, {"value", INTEGER()}, {"day", DATE()}});
+  {
+    Writer writer(
+        fileType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        indexedStripePerBatchOptions());
+    writer.write(vectorMaker_->rowVector(
+        fileType->names(),
+        {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3}),
+         vectorMaker_->flatVector<int32_t>({10, 11, 12, 13}),
+         vectorMaker_->flatVector<int32_t>({100, 101, 102, 103}, DATE())}));
+    writer.close();
+  }
+
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({1, 3})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+  for (const auto& outputType :
+       {ROW({{"key", BIGINT()}, {"value", BIGINT()}}),
+        ROW({{"key", BIGINT()}, {"day", DATE()}})}) {
+    SCOPED_TRACE(outputType->toString());
+    const auto lookUp = [&](bool encodingView) {
+      dwio::common::ReaderOptions readerOptions(
+          leafPool_.get(), makeScanSpec(outputType));
+      auto reader = createReader(readerOptions);
+      RowReaderOptions rowReaderOpts;
+      rowReaderOpts.setRequestedType(outputType);
+      rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+      auto indexReader = reader->createIndexReader(rowReaderOpts);
+      NIMBLE_CHECK_NOT_NULL(indexReader);
+      return readLookup(bounds, {}, /*maxOutputRows=*/1'000, *indexReader);
+    };
+    const auto expected = lookUp(/*encodingView=*/false);
+    ASSERT_EQ(expected.requests.size(), 2);
+    const auto actual = lookUp(/*encodingView=*/true);
+    expectSameLookupRows(expected, actual);
+    EXPECT_EQ(
+        actual.statSum(
+            SelectiveNimbleIndexReader::kNumEncodingViewIneligibleReaders),
+        1);
+    EXPECT_EQ(
+        actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 0);
+  }
+}
+
+// A lookup of a column that holds a nested ArrayWithOffsets reads it through
+// encoding views, with the rows that column readers return. The writer encodes
+// every array of scalars in a listed column, so the array in field "tags" of
+// "session" is one.
+TEST_F(E2EIndexTestBase, encodingViewLookupsOfNestedEncodedTypes) {
+  auto fileType = ROW(
+      {{"key", BIGINT()},
+       {"session", ROW({{"id", BIGINT()}, {"tags", ARRAY(BIGINT())}})}});
+  {
+    auto options = indexedStripePerBatchOptions();
+    options.dictionaryArrayColumns.insert("session");
+    Writer writer(
+        fileType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    writer.write(vectorMaker_->rowVector(
+        fileType->names(),
+        {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3}),
+         vectorMaker_->rowVector(
+             {"id", "tags"},
+             {vectorMaker_->flatVector<int64_t>({10, 11, 12, 13}),
+              vectorMaker_->arrayVector<int64_t>(
+                  {{1, 2}, {3}, {4, 4}, {5, 6, 7}})})}));
+    writer.close();
+  }
+
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({1, 3})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+  const auto lookUp = [&](bool encodingView) {
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), makeScanSpec(fileType));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(fileType);
+    rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    NIMBLE_CHECK_NOT_NULL(indexReader);
+    return readLookup(bounds, {}, /*maxOutputRows=*/1'000, *indexReader);
+  };
+  const auto expected = lookUp(/*encodingView=*/false);
+  ASSERT_EQ(expected.requests.size(), 2);
+  const auto actual = lookUp(/*encodingView=*/true);
+  expectSameLookupRows(expected, actual);
+  EXPECT_EQ(
+      actual.statSum(
+          SelectiveNimbleIndexReader::kNumEncodingViewIneligibleReaders),
+      0);
+  EXPECT_EQ(
+      actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 1);
+}
+
+// A lookup with a filter reads through column readers even when the options
+// enable encoding views.
+TEST_F(E2EIndexTestBase, encodingViewLookupsWithFiltersUseColumnReaders) {
+  constexpr int32_t kNumStripes{2};
+  constexpr int32_t kRowsPerStripe{4};
+  auto rowType = ROW({{"key", BIGINT()}, {"value", BIGINT()}});
+  std::vector<RowVectorPtr> batches;
+  std::vector<int64_t> lookupKeys;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> keys;
+    std::vector<int64_t> values;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      keys.push_back(stripe * 10 + row);
+      values.push_back(stripe * 100 + row);
+      lookupKeys.push_back(stripe * 10 + row);
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->flatVector<int64_t>(values)}));
+  }
+  {
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        indexedStripePerBatchOptions());
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>(lookupKeys)});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+  const auto lookUp = [&](bool encodingView) {
+    std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+    filters["value"] =
+        std::make_unique<BigintRange>(2, 102, /*nullAllowed=*/false);
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(rowType, filters));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(rowType);
+    rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    NIMBLE_CHECK_NOT_NULL(indexReader);
+    return readLookup(bounds, {}, /*maxOutputRows=*/1'000, *indexReader);
+  };
+  const auto expected = lookUp(/*encodingView=*/false);
+  // Values 2, 3, 100, 101 and 102 pass the filter.
+  EXPECT_EQ(expected.requests.size(), 5);
+  const auto actual = lookUp(/*encodingView=*/true);
+  expectSameLookupRows(expected, actual);
+  EXPECT_EQ(
+      actual.statSum(
+          SelectiveNimbleIndexReader::kNumEncodingViewIneligibleReaders),
+      1);
+  EXPECT_EQ(
+      actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 0);
+}
+
+// A lookup that prunes values nested in a column, which column readers prune
+// and encoding views do not, reads through column readers even when the
+// options enable encoding views: a filter on the keys of a map that the file
+// does not flatten, or on the keys of a FlatMap that keeps none of them, a
+// pruned field of a struct, and a limit on the elements of an array.
+TEST_F(E2EIndexTestBase, encodingViewLookupsWithPrunedValuesUseColumnReaders) {
+  constexpr int32_t kNumStripes{2};
+  constexpr int32_t kRowsPerStripe{4};
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"tags", MAP(INTEGER(), BIGINT())},
+      {"features", MAP(INTEGER(), BIGINT())},
+      {"point", ROW({"x", "y"}, BIGINT())},
+      {"values", ARRAY(BIGINT())},
+  });
+
+  // Each map has keys 1 and 2 in every row, and each array 2 elements.
+  std::vector<RowVectorPtr> batches;
+  std::vector<int64_t> lookupKeys;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    std::vector<int64_t> keys;
+    std::vector<vector_size_t> offsets;
+    std::vector<int32_t> mapKeys;
+    std::vector<int64_t> values;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      const int64_t key = stripe * 10 + row;
+      keys.push_back(key);
+      lookupKeys.push_back(key);
+      offsets.push_back(static_cast<vector_size_t>(values.size()));
+      for (int32_t mapKey = 1; mapKey <= 2; ++mapKey) {
+        mapKeys.push_back(mapKey);
+        values.push_back(key * 10 + mapKey);
+      }
+    }
+    auto map = vectorMaker_->mapVector(
+        offsets,
+        vectorMaker_->flatVector<int32_t>(mapKeys),
+        vectorMaker_->flatVector<int64_t>(values));
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<int64_t>(keys),
+         map,
+         map,
+         vectorMaker_->rowVector(
+             {"x", "y"},
+             {vectorMaker_->flatVector<int64_t>(keys),
+              vectorMaker_->flatVector<int64_t>(keys)}),
+         vectorMaker_->arrayVector(
+             offsets, vectorMaker_->flatVector<int64_t>(values))}));
+  }
+  {
+    auto options = indexedStripePerBatchOptions();
+    options.flatMapColumns.emplace("features", std::set<std::string>{});
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>(lookupKeys)});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+
+  struct TestParam {
+    std::string name;
+    std::function<void(ScanSpec&)> pruneValues;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"keys of a map",
+       [](ScanSpec& spec) {
+         spec.childByName("tags")
+             ->childByName(ScanSpec::kMapKeysFieldName)
+             ->setFilter(
+                 std::make_unique<BigintRange>(1, 1, /*nullAllowed=*/false));
+       }},
+      {"keys of a FlatMap that the file lacks",
+       [](ScanSpec& spec) {
+         spec.childByName("features")
+             ->childByName(ScanSpec::kMapKeysFieldName)
+             ->setFilter(
+                 std::make_unique<BigintRange>(7, 9, /*nullAllowed=*/false));
+       }},
+      {"field of a struct",
+       [&](ScanSpec& spec) {
+         spec.childByName("point")->childByName("y")->setConstantValue(
+             BaseVector::createNullConstant(BIGINT(), 1, leafPool_.get()));
+       }},
+      {"elements of an array",
+       [](ScanSpec& spec) {
+         spec.childByName("values")->setMaxArrayElementsCount(1);
+       }},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto lookUp = [&](bool encodingView) {
+      auto scanSpec = makeScanSpec(rowType);
+      testData.pruneValues(*scanSpec);
+      dwio::common::ReaderOptions readerOptions(
+          leafPool_.get(), std::move(scanSpec));
+      auto reader = createReader(readerOptions);
+      RowReaderOptions rowReaderOpts;
+      rowReaderOpts.setRequestedType(rowType);
+      rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+      auto indexReader = reader->createIndexReader(rowReaderOpts);
+      NIMBLE_CHECK_NOT_NULL(indexReader);
+      return readLookup(bounds, {}, /*maxOutputRows=*/1'000, *indexReader);
+    };
+    const auto expected = lookUp(/*encodingView=*/false);
+    ASSERT_EQ(expected.requests.size(), lookupKeys.size());
+    const auto actual = lookUp(/*encodingView=*/true);
+    expectSameLookupRows(expected, actual);
+    EXPECT_EQ(
+        actual.statSum(
+            SelectiveNimbleIndexReader::kNumEncodingViewIneligibleReaders),
+        1);
+    EXPECT_EQ(
+        actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 0);
+  }
+}
+
+// Reads a FlatMap column of each value type, so that each kind of column reader
+// reads the values. The next stripe rebinds the key readers whose readers
+// can rebind, as SelectiveColumnReader::rebindable() tells, and builds the
+// others anew.
+TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReadersByValueType) {
+  constexpr int32_t kNumStripes{3};
+  constexpr int32_t kRowsPerStripe{4};
+  constexpr int32_t kNumKeys{2};
+  struct TestParam {
+    TypePtr valueType;
+
+    // True if a later stripe rebinds the reader of the values.
+    bool rebindable;
+
+    std::string debugString() const {
+      return fmt::format(
+          "valueType {}, rebindable {}", valueType->toString(), rebindable);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {BOOLEAN(), false},
+      {TINYINT(), false},
+      {SMALLINT(), true},
+      {INTEGER(), true},
+      {BIGINT(), true},
+      {REAL(), true},
+      {DOUBLE(), true},
+      {VARCHAR(), false},
+      {TIMESTAMP(), false},
+      {ARRAY(BIGINT()), true},
+      {ARRAY(ARRAY(DOUBLE())), true},
+      {ARRAY(VARCHAR()), false},
+      {MAP(INTEGER(), BIGINT()), false},
+      {ROW({"a", "b"}, BIGINT()), false},
+  };
+
+  // Arrays and maps have 2 entries each, so no stripe lacks the stream of
+  // their elements.
+  VectorFuzzer::Options fuzzerOptions;
+  fuzzerOptions.containerLength = 2;
+  fuzzerOptions.containerVariableLength = false;
+  fuzzerOptions.timestampPrecision =
+      VectorFuzzer::Options::TimestampPrecision::kMicroSeconds;
+  VectorFuzzer fuzzer(fuzzerOptions, leafPool_.get(), /*seed=*/0);
+
+  // Looks up rows 0 and 2 of every stripe in one batch.
+  const std::vector<int32_t> lookupRows{0, 2};
+  std::vector<int64_t> lookupKeys;
+  for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+    for (const auto row : lookupRows) {
+      lookupKeys.push_back(stripe * 10 + row);
+    }
+  }
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>(lookupKeys)});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto rowType = ROW({
+        {"key", BIGINT()},
+        {"values", MAP(INTEGER(), testData.valueType)},
+    });
+
+    // Every map has keys 1 and 2, and the value of key 2 in row 2 is null.
+    std::vector<RowVectorPtr> batches;
+    for (int32_t stripe = 0; stripe < kNumStripes; ++stripe) {
+      std::vector<int64_t> keys;
+      std::vector<vector_size_t> offsets;
+      std::vector<int32_t> mapKeys;
+      for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+        keys.push_back(stripe * 10 + row);
+        offsets.push_back(row * kNumKeys);
+        for (int32_t key = 1; key <= kNumKeys; ++key) {
+          mapKeys.push_back(key);
+        }
+      }
+      auto values =
+          fuzzer.fuzzFlat(testData.valueType, kRowsPerStripe * kNumKeys);
+      values->setNull(2 * kNumKeys + 1, /*isNull=*/true);
+      batches.push_back(vectorMaker_->rowVector(
+          {"key", "values"},
+          {vectorMaker_->flatVector<int64_t>(keys),
+           vectorMaker_->mapVector(
+               offsets, vectorMaker_->flatVector<int32_t>(mapKeys), values)}));
+    }
+
+    writeOneStripePerBatch(
+        batches,
+        {"values"},
+        /*skipConstantFlatMapInMapStreams=*/false);
+
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(rowType, {}));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(rowType);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+    indexReader->startLookup(bounds, {});
+
+    vector_size_t numRows{0};
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      ASSERT_NE(result, nullptr);
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        const auto lookup = numRows + row;
+        const auto& expected = batches[lookup / lookupRows.size()];
+        const auto expectedRow = lookupRows[lookup % lookupRows.size()];
+        ASSERT_TRUE(
+            result->output->equalValueAt(expected.get(), row, expectedRow))
+            << "lookup " << lookup << ": " << result->output->toString(row)
+            << " vs " << expected->toString(expectedRow);
+      }
+      numRows += result->output->size();
+    }
+    EXPECT_EQ(numRows, lookupKeys.size());
+
+    // The reader reports the stat only when it reuses a key reader.
+    const auto stats = indexReader->stats();
+    const auto it = stats.find(
+        std::string(SelectiveNimbleIndexReader::kNumReusedFlatMapKeyNodes));
+    if (!testData.rebindable) {
+      EXPECT_EQ(it, stats.end());
+      continue;
+    }
+    ASSERT_NE(it, stats.end());
+    EXPECT_EQ(it->second.sum, kNumKeys * (kNumStripes - 1));
+  }
+}
+
+TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReadersAfterNullMaps) {
+  auto rowType = ROW({{"key", BIGINT()}, {"scores", MAP(INTEGER(), REAL())}});
+
+  // Reads the map as a struct with one field per key.
+  auto structType = ROW({{"key", BIGINT()}, {"scores", ROW({"1"}, REAL())}});
+
+  // Writes two stripes of 4 rows. Every map has key 1, and row 2 of stripe 0
+  // has a null map.
+  writeOneStripePerBatch(
+      {vectorMaker_->rowVector(
+           rowType->names(),
+           {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3}),
+            vectorMaker_->mapVector(
+                {0, 1, 2, 2},
+                vectorMaker_->flatVector<int32_t>({1, 1, 1}),
+                vectorMaker_->flatVector<float>({1.0f, 1.5f, 2.5f}),
+                /*nulls=*/{2})}),
+       vectorMaker_->rowVector(
+           rowType->names(),
+           {vectorMaker_->flatVector<int64_t>({10, 11, 12, 13}),
+            vectorMaker_->mapVector(
+                {0, 1, 2, 3},
+                vectorMaker_->flatVector<int32_t>({1, 1, 1, 1}),
+                vectorMaker_->flatVector<float>({2.0f, 2.5f, 3.0f, 3.5f}))})},
+      {"scores"},
+      /*skipConstantFlatMapInMapStreams=*/false);
+
+  // Looks up rows 0 and 2 of both stripes with an IS NOT NULL filter on the
+  // map. The filter drops row 2 of stripe 0 before the reader of key 1 reads
+  // it, so the reader counts the row as a parent null and still holds it when
+  // stripe 1 rebinds the reader.
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({0, 2, 10, 12})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+  std::unordered_map<std::string, std::unique_ptr<Filter>> filters;
+  filters.emplace("scores", std::make_unique<IsNotNull>());
+
+  const auto expectedKeys = vectorMaker_->flatVector<int64_t>({0, 10, 12});
+  const auto expectedValues =
+      vectorMaker_->flatVector<float>({1.0f, 2.0f, 3.0f});
+  const auto expectedMaps = vectorMaker_->rowVector(
+      {"key", "scores"},
+      {expectedKeys,
+       vectorMaker_->mapVector(
+           {0, 1, 2},
+           vectorMaker_->flatVector<int32_t>({1, 1, 1}),
+           expectedValues)});
+  const auto expectedStructs = vectorMaker_->rowVector(
+      {"key", "scores"},
+      {expectedKeys, vectorMaker_->rowVector({"1"}, {expectedValues})});
+
+  struct TestParam {
+    bool flatMapAsStruct;
+
+    std::string debugString() const {
+      return fmt::format("flatMapAsStruct {}", flatMapAsStruct);
+    }
+  };
+  const std::vector<TestParam> testSettings{{false}, {true}};
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto& outputType = testData.flatMapAsStruct ? structType : rowType;
+    const auto& expected =
+        testData.flatMapAsStruct ? expectedStructs : expectedMaps;
+    auto scanSpec = createScanSpec(outputType, filters);
+    if (testData.flatMapAsStruct) {
+      scanSpec->childByName("scores")->setFlatMapAsStruct(true);
+    }
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), std::move(scanSpec));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(outputType);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+    indexReader->startLookup(bounds, {});
+
+    vector_size_t numRows{0};
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      ASSERT_NE(result, nullptr);
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        const auto expectedRow = numRows + row;
+        ASSERT_LT(expectedRow, expected->size());
+        ASSERT_TRUE(
+            result->output->equalValueAt(expected.get(), row, expectedRow))
+            << result->output->toString(row) << " vs "
+            << expected->toString(expectedRow);
+      }
+      numRows += result->output->size();
+    }
+    EXPECT_EQ(numRows, expected->size());
+
+    // The reader of key 1 is rebound to stripe 1.
+    const auto stats = indexReader->stats();
+    const auto it = stats.find(
+        std::string(SelectiveNimbleIndexReader::kNumReusedFlatMapKeyNodes));
+    ASSERT_NE(it, stats.end());
+    EXPECT_EQ(it->second.sum, 1);
   }
 }
 

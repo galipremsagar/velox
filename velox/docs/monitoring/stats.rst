@@ -150,6 +150,15 @@ These stats are reported only by TableWriter operator
    * - writeCompressionWallNanos
      - nanos
      - The walltime spent on file write data compression.
+   * - sortWriterDedupedRows
+     -
+     - The number of duplicate rows dropped by the sort writer. Reported only
+       when the session property ``sort_writer_num_unique_key_columns`` is
+       above zero.
+   * - sortWriterDedupeNanos
+     - nanos
+     - The walltime spent by the sort writer on dropping duplicate rows.
+       Reported only when ``sort_writer_num_unique_key_columns`` is above zero.
 
 Nimble Writer
 ~~~~~~~~~~~~~
@@ -295,6 +304,34 @@ These stats are reported only by Merge operator
      - The running wall time of the merge operator reading from the spilled source to
        produce the final output. This only applies when spilling is enabled for local
        merge.
+
+PythonCall
+----------
+These stats are reported only by PythonCall operator.
+
+.. list-table::
+   :widths: 50 25 50
+   :header-rows: 1
+
+   * - Stats
+     - Unit
+     - Description
+   * - pythonNumFunctions
+     -
+     - The number of distinct Python functions the worker runs. Each driver's worker reports it, so
+       the max, not the sum, is the node's count.
+   * - pythonUnpickleWallNanos
+     - nanos
+     - The time the worker took to unpickle the functions and the modules they import.
+   * - pythonFunctionWallNanos
+     - nanos
+     - The time the worker spent in the functions, per batch.
+   * - pythonWorkerCpuNanos
+     - nanos
+     - The CPU time of the worker process, user and system.
+   * - pythonWorkerPeakMemoryBytes
+     - bytes
+     - The peak resident memory of the worker process.
 
 Spilling
 --------
@@ -507,6 +544,12 @@ These stats are reported only by connector data or index sources.
      - The number of distinct stripes loaded across the lifetime of the index
        reader. Comparing with numStripeLoads (which counts every load call)
        reveals redundant loads of the same stripe.
+   * - numReusedFlatMapKeyNodes
+     -
+     - The number of FlatMap key readers that a stripe reused from an earlier
+       stripe instead of building new ones (Nimble). The index reader keeps the
+       readers of each FlatMap key it read, and rebinds them to the next stripe
+       that has the key. Reported only when greater than zero.
    * - indexStripeLoadWallNanos
      - nanos
      - Wall time spent loading stripes (or equivalent format-specific load
@@ -536,6 +579,16 @@ reported per column using ``column_<nodeId>`` and the column type. For example,
 ``parquet.pageLoadTimeNanos`` aggregates all Parquet columns, while
 ``parquet.column_2.BIGINT.pageLoadTimeNanos`` identifies one column.
 
+The Paimon connector reports the same stats. A Paimon split can hold several
+files, and its reader stats, such as ``skippedStrides`` and ``numStripes``, sum
+those of its files. A primary-key split is merged on read when it is not
+``rawConvertible``, or when one of its files, written by an older Paimon
+version, has no ``deleteRowCount``. Under the deduplicate and first-row merge
+engines, a merged split reads each file twice: once to merge the keys and once
+to return the merged rows. Both reads add to the IO stats, and only the second
+adds to the reader stats. Under the partial-update and aggregation merge
+engines, a merged split reads each file once and reports only IO stats.
+
 .. list-table::
    :widths: 50 25 50
    :header-rows: 1
@@ -564,7 +617,9 @@ reported per column using ``column_<nodeId>`` and the column type. For example,
        over-reading.
    * - numStripes
      -
-     - The number of stripes read from the file.
+     - The number of stripes in the range of the file that the split reads,
+       including the stripes skipped based on statistics. Reported for DWRF and
+       ORC files.
    * - numPrefetch
      -
      - The number of prefetch operations issued.

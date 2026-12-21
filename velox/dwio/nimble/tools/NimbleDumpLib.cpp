@@ -222,12 +222,16 @@ struct EncodingHistogramValue {
   size_t bytes;
 };
 
+using EncodingHistogramMap = std::unordered_map<
+    GroupingKey,
+    EncodingHistogramValue,
+    GroupingKeyHash,
+    GroupingKeyEqual>;
+
 struct HistogramRowCompare {
-  size_t operator()(
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& lhs,
-      const std::unordered_map<GroupingKey, EncodingHistogramValue>::
-          const_iterator& rhs) const {
+  bool operator()(
+      const EncodingHistogramMap::const_iterator& lhs,
+      const EncodingHistogramMap::const_iterator& rhs) const {
     const auto lhsEncoding = lhs->first.encodingType;
     const auto rhsEncoding = rhs->first.encodingType;
     const auto lhsSize = lhs->second.bytes;
@@ -574,13 +578,23 @@ void NimbleDumpLib::emitSchema(bool collapseFlatMap) {
                       type.asArrayWithOffsets().lengthsDescriptor().offset());
         break;
       }
-      case Kind::SlidingWindowMap: {
-        offsets = "o:" +
+      case Kind::SlidingWindowArray: {
+        offsets =
+            "o:" +
             folly::to<std::string>(
-                      type.asSlidingWindowMap().offsetsDescriptor().offset()) +
+                type.asSlidingWindowArray().offsetsDescriptor().offset()) +
             ",l:" +
             folly::to<std::string>(
-                      type.asSlidingWindowMap().lengthsDescriptor().offset());
+                type.asSlidingWindowArray().lengthsDescriptor().offset());
+        break;
+      }
+      case Kind::MapWithOffsets: {
+        offsets = "o:" +
+            folly::to<std::string>(
+                      type.asMapWithOffsets().offsetsDescriptor().offset()) +
+            ",l:" +
+            folly::to<std::string>(
+                      type.asMapWithOffsets().lengthsDescriptor().offset());
         break;
       }
     }
@@ -768,12 +782,7 @@ void NimbleDumpLib::emitHistogram(
   options.ioOptions.emplace(pool_.get())
       .setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
   auto tabletReader = TabletReader::create(file_, pool_.get(), options);
-  std::unordered_map<
-      GroupingKey,
-      EncodingHistogramValue,
-      GroupingKeyHash,
-      GroupingKeyEqual>
-      encodingHistogram;
+  EncodingHistogramMap encodingHistogram;
   const std::unordered_map<std::string, CompressionType> compressionMap{
       {toString(CompressionType::Uncompressed), CompressionType::Uncompressed},
       {toString(CompressionType::Zstd), CompressionType::Zstd},
@@ -828,9 +837,7 @@ void NimbleDumpLib::emitHistogram(
        {"Storage %", 10, Alignment::Right}},
       noHeader);
 
-  std::vector<
-      std::unordered_map<GroupingKey, EncodingHistogramValue>::const_iterator>
-      rows;
+  std::vector<EncodingHistogramMap::const_iterator> rows;
   for (auto it = encodingHistogram.begin(); it != encodingHistogram.end();
        ++it) {
     rows.emplace_back(it);
@@ -1341,6 +1348,8 @@ void NimbleDumpLib::emitIndex() {
   ostream_ << std::endl;
   ostream_ << "Number of Partitions: "
            << commaSeparated(indexLayout.numPartitions) << std::endl;
+  ostream_ << "Key Stream Layout: "
+           << index::toString(indexLayout.keyStreamLayout) << std::endl;
 
   if (!indexLayout.partitions.empty()) {
     ostream_ << "Index Groups:" << std::endl;
@@ -1373,27 +1382,64 @@ void NimbleDumpLib::emitIndex() {
          {"Metadata", 15, Alignment::Right},
          {"Key Offset", 15, Alignment::Right}},
         /*noHeader=*/false);
+
+    // In the Stripe layout, each stripe of a partition holds one key chunk in
+    // its key stream, so the partition has no key stream offset of its own.
+    const bool stripeLayout =
+        indexLayout.keyStreamLayout == index::KeyStreamLayout::kStripe;
     uint64_t totalChunks = 0;
     uint64_t totalKeyStreamBytes = 0;
     uint64_t totalMetadataBytes = 0;
     for (size_t i = 0; i < indexLayout.partitions.size(); ++i) {
       const auto& part = indexLayout.partitions[i];
+      uint64_t keyStreamBytes{0};
+      for (const auto& region : part.keyStreamRegions) {
+        keyStreamBytes += region.length;
+      }
+      const uint64_t keyStreamOffset = part.keyStreamRegions.empty()
+          ? 0
+          : part.keyStreamRegions.front().offset;
       partitionFormatter.writeRow({
           std::to_string(i),
           commaSeparated(part.numChunks),
           commaSeparated(part.numRows),
-          commaSeparated(part.keyStreamRegion.length),
+          commaSeparated(keyStreamBytes),
           commaSeparated(part.metadataSizeBytes),
-          commaSeparated(part.keyStreamRegion.offset),
+          stripeLayout ? "-" : commaSeparated(keyStreamOffset),
       });
       totalChunks += part.numChunks;
-      totalKeyStreamBytes += part.keyStreamRegion.length;
+      totalKeyStreamBytes += keyStreamBytes;
       totalMetadataBytes += part.metadataSizeBytes;
     }
     ostream_ << "Total Chunks: " << commaSeparated(totalChunks)
              << ", Key Stream: " << commaSeparated(totalKeyStreamBytes)
              << " bytes, Metadata: " << commaSeparated(totalMetadataBytes)
              << " bytes" << std::endl;
+
+    if (stripeLayout) {
+      ostream_ << "Stripe Key Streams:" << std::endl;
+      TableFormatter stripeFormatter(
+          ostream_,
+          enableColors_,
+          {{"Stripe", 8, Alignment::Right},
+           {"Partition", 10, Alignment::Right},
+           {"Offset", 15, Alignment::Right},
+           {"Size", 15, Alignment::Right}},
+          /*noHeader=*/false);
+
+      // Partitions hold consecutive stripes, in file order.
+      uint32_t stripe{0};
+      for (size_t i = 0; i < indexLayout.partitions.size(); ++i) {
+        for (const auto& region : indexLayout.partitions[i].keyStreamRegions) {
+          stripeFormatter.writeRow({
+              std::to_string(stripe++),
+              std::to_string(i),
+              commaSeparated(region.offset),
+              commaSeparated(region.length),
+          });
+        }
+      }
+    }
   }
 }
 

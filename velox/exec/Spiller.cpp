@@ -21,7 +21,7 @@
 #include "velox/common/testutil/TestValue.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/HashJoinBridge.h"
-#include "velox/exec/PrefixSort.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/external/timsort/TimSort.hpp"
 
 using facebook::velox::common::testutil::TestValue;
@@ -43,6 +43,7 @@ SpillerBase::SpillerBase(
       bits_(bits),
       rowType_(rowType),
       maxSpillRunRows_(maxSpillRunRows),
+      maxPrefixSortBytes_(spillConfig->prefixSortMaxBytes),
       parentId_(parentId),
       spillStats_(spillStats),
       compareFlags_([&sortingKeys]() {
@@ -65,6 +66,12 @@ SpillerBase::SpillerBase(
           memory::spillMemoryPool(),
           spillStats,
           spillConfig->fileCreateConfig) {
+  if (container_ != nullptr) {
+    VELOX_CHECK_EQ(
+        container_->rawDependentSize(),
+        0,
+        "A row container with a raw dependent cannot be spilled");
+  }
   TestValue::adjust("facebook::velox::exec::SpillerBase", this);
 }
 
@@ -98,12 +105,30 @@ bool SpillerBase::fillSpillRuns(RowContainerIterator* iterator) {
     std::vector<uint64_t> hashes(kHashBatchSize);
     std::vector<char*> rows(kHashBatchSize);
     const bool isSinglePartition = bits_.numPartitions() == 1;
+    uint64_t effectiveMaxRunRows{maxSpillRunRows_};
+    maxCachedPrefixSortRows_ = maxPrefixSortRunRows();
+    if (maxCachedPrefixSortRows_.has_value() &&
+        maxCachedPrefixSortRows_.value() > 0) {
+      // Bound total rows across this fill pass so every partition run stays
+      // within '*maxCachedPrefixSortRows_' regardless of hash skew, and
+      // concurrent partition sorts stay within 'maxPrefixSortBytes_' in
+      // aggregate.
+      effectiveMaxRunRows = effectiveMaxRunRows == 0
+          ? maxCachedPrefixSortRows_.value()
+          : std::min(effectiveMaxRunRows, maxCachedPrefixSortRows_.value());
+    }
 
     uint64_t totalRows{0};
     for (;;) {
+      const size_t maxBatchRows{
+          (maxCachedPrefixSortRows_.has_value() &&
+           maxCachedPrefixSortRows_.value() > 0)
+              ? static_cast<size_t>(std::min<uint64_t>(
+                    rows.size(), maxCachedPrefixSortRows_.value() - totalRows))
+              : rows.size()};
       // TODO: Reuse 'RowContainer::rowPointers_'.
       const auto numRows =
-          container_->listRows(iterator, rows.size(), rows.data());
+          container_->listRows(iterator, std::span(rows.data(), maxBatchRows));
       if (numRows == 0) {
         lastRun = true;
         break;
@@ -113,9 +138,7 @@ bool SpillerBase::fillSpillRuns(RowContainerIterator* iterator) {
       auto rowSet = folly::Range<char**>(rows.data(), numRows);
 
       if (!isSinglePartition) {
-        for (auto i = 0; i < container_->keyTypes().size(); ++i) {
-          container_->hash(i, rowSet, i > 0, hashes.data());
-        }
+        container_->hashKeys(rowSet, hashes);
       }
 
       // Put each in its run.
@@ -133,7 +156,7 @@ bool SpillerBase::fillSpillRuns(RowContainerIterator* iterator) {
       }
 
       totalRows += numRows;
-      if (maxSpillRunRows_ > 0 && totalRows >= maxSpillRunRows_) {
+      if (effectiveMaxRunRows > 0 && totalRows >= effectiveMaxRunRows) {
         break;
       }
     }
@@ -221,6 +244,24 @@ std::unique_ptr<SpillerBase::SpillStatus> SpillerBase::writeSpill(
   }
 }
 
+std::optional<uint64_t> SpillerBase::maxPrefixSortRunRows() const {
+  if (!needSort() || !state_.prefixSortConfig().has_value() ||
+      maxPrefixSortBytes_ == 0 || container_->numRows() == 0) {
+    return std::nullopt;
+  }
+  const auto& config = state_.prefixSortConfig().value();
+  const uint64_t totalBytes{PrefixSort::maxRequiredBytes(
+      container_, compareFlags_, config, memory::spillMemoryPool())};
+  if (totalBytes == 0) {
+    return std::nullopt;
+  }
+  const auto numRows{static_cast<uint64_t>(container_->numRows())};
+  const uint64_t perRowBytes{std::max<uint64_t>(
+      1, totalBytes / numRows + (totalBytes % numRows != 0 ? 1 : 0))};
+  const uint64_t maxRows{maxPrefixSortBytes_ / perRowBytes};
+  return maxRows < config.minNumRows ? 0 : maxRows;
+}
+
 void SpillerBase::ensureSorted(SpillRun& run) {
   // The spill data of a hash join doesn't need to be sorted.
   if (run.sorted || !needSort()) {
@@ -231,7 +272,12 @@ void SpillerBase::ensureSorted(SpillRun& run) {
   {
     NanosecondWallTimer timer(&sortTimeNs);
 
-    if (!state_.prefixSortConfig().has_value()) {
+    const bool usePrefixSort{
+        state_.prefixSortConfig().has_value() &&
+        (!maxCachedPrefixSortRows_.has_value() ||
+         run.rows.size() <= maxCachedPrefixSortRows_.value())};
+
+    if (!usePrefixSort) {
       gfx::timsort(
           run.rows.begin(),
           run.rows.end(),
@@ -371,7 +417,7 @@ void SpillerBase::finalizeSpill() {
 
 SpillerBase::SpillRun& SpillerBase::createOrGetSpillRun(
     const SpillPartitionId& id) {
-  if (FOLLY_UNLIKELY(!spillRuns_.contains(id))) {
+  if (!spillRuns_.contains(id)) [[unlikely]] {
     spillRuns_.emplace(id, SpillRun(*memory::spillMemoryPool()));
   }
   return spillRuns_.at(id);
@@ -421,7 +467,7 @@ void NoRowContainerSpiller::spill(
     const SpillPartitionId& partitionId,
     const RowVectorPtr& spillVector) {
   VELOX_CHECK(!finalized_);
-  if (FOLLY_UNLIKELY(spillVector == nullptr)) {
+  if (spillVector == nullptr) [[unlikely]] {
     return;
   }
   if (!state_.isPartitionSpilled(partitionId)) {

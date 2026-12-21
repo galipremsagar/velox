@@ -28,6 +28,10 @@ namespace facebook::velox::exec {
 class HashJoinBridge;
 }
 
+namespace facebook::velox::exec {
+class LambdaExpr;
+}
+
 namespace facebook::velox::wave {
 /// Abstract representation of Wave instructions. These translate to a kernel
 /// right before execution.
@@ -36,6 +40,43 @@ template <typename T, typename U>
 T addBytes(U* p, int32_t bytes) {
   return reinterpret_cast<T>(reinterpret_cast<uintptr_t>(p) + bytes);
 }
+
+/// A lambda argument of a call, e.g. x -> x + c1 in transform(c0, x -> x +
+/// c1).
+struct LambdaArg {
+  const exec::LambdaExpr* lambda;
+  // Position of the lambda in the inputs of the call's Expr.
+  int32_t argIdx;
+  // The captured columns are 'numCaptures' inputs of the call's operand from
+  // 'firstCapture', in the order of LambdaExpr::captures().
+  int32_t firstCapture;
+  int32_t numCaptures;
+};
+
+/// A call that allocates in the body of a lambda of an operand, see
+/// LambdaGen.cpp. The result vector of the operand gets 'levels'
+/// allocators for 'type' for it.
+struct LambdaAllocation {
+  TypePtr type;
+  int32_t levels;
+  int32_t unitsPerRow;
+};
+
+/// Kind of conditional whose result an AbstractOperand is. The inputs after
+/// the first are computed only for the rows that the inputs before them leave
+/// undecided.
+enum class ConditionalKind : int8_t {
+  kNone,
+  // if or switch: 'inputs' has the condition and value of each clause, then
+  // the else value if any.
+  kSwitch,
+  // and, or: the first false (true) input decides the row. An error in an
+  // input is kept and stands unless a later input decides the row.
+  kAnd,
+  kOr,
+  // coalesce: the first non-null input.
+  kCoalesce,
+};
 
 /// Represents an input/output of an instruction or WaveOperator on host. The
 /// device-side Operator is made at launch time based on this.
@@ -97,10 +138,14 @@ struct AbstractOperand {
   /// Corresponding Expr. Needs to be set if inlinable.
   const exec::Expr* expr{nullptr};
 
-  // 1:1 to inputs of 'expr'. The same Expr will be different trees of
+  // 1:1 to inputs of 'expr' that are not lambdas, followed by the captures
+  // of the lambdas, see 'lambdas'. The same Expr will be different trees of
   // AbstractOperand if these are in different conditional
   // branches. Dedupping CSEs is only for non-conditionally executed.
   std::vector<AbstractOperand*> inputs;
+
+  // The lambda arguments of 'expr', in argument order.
+  std::vector<LambdaArg> lambdas;
 
   // True if value must be stored in memory, e.g. accessed in different kernel
   // or if operand of retriable.
@@ -108,6 +153,54 @@ struct AbstractOperand {
 
   // True if this may need retry, e.g. like string concat that allocates.
   bool retriable{false};
+
+  // True if the function computing this allocates variable length results.
+  // The result vector gets a VarlenAllocator.
+  bool varlenAllocates{false};
+
+  // True if the rows of this ARRAY or MAP may have their elements in
+  // Operand::childOverride, e.g. the result of array_agg. Results of
+  // expressions get the overrides without this.
+  bool childOverrides{false};
+
+  // True if the function computing this may give up on inputs too large for
+  // one thread and leave these for a parallel kernel.
+  bool varlenMayGiveUp{false};
+
+  // Expected allocation units (bytes for strings, elements for arrays) per
+  // row, for sizing the first allocation.
+  int32_t varlenUnitsPerRow{0};
+
+  // Number of levels the function allocates, see WaveVector::prepareVarlen.
+  int32_t varlenLevels{1};
+
+  // True if the body of a lambda argument calls a function that allocates.
+  // The operand is then retriable and allocates, also if the function itself
+  // does not.
+  bool lambdaAllocates{false};
+
+  // The calls that allocate in the bodies of 'lambdas', in the order of the
+  // lambdas and of their call sites. Set by code generation.
+  std::vector<LambdaAllocation> lambdaAllocations;
+
+  // True for the result of TRY. 'inputs' has the expression under TRY. An
+  // error in that expression makes the row null instead of failing the query.
+  bool isTry{false};
+
+  // Set for the result of a conditional. Only the rows that reach an input
+  // compute it.
+  ConditionalKind conditional{ConditionalKind::kNone};
+
+  // For a conditional, the operands under it that are shared with other
+  // expressions. They are computed for all rows, before the conditional.
+  std::vector<AbstractOperand*> conditionalShared;
+
+  // True for a subexpression shared by many expressions, computed before
+  // them. 'inputs' has the subexpression. An error in it is kept as the
+  // row's error code instead of failing the query. Each expression that uses
+  // it then fails, turns the error into a null under TRY, or drops it if
+  // another argument of a function that propagates nulls is null.
+  bool isDeferError{false};
 
   // True of a column whose first access is conditional, e.g. behind a filter or
   // join.
@@ -219,11 +312,24 @@ struct AdvanceResult {
   /// Extra token to mark reason for 'syncDrivers', e.g. the host side
   /// handle to a device hash table to rehash.
   void* reason{nullptr};
+
+  /// True if the pipeline's sink is full, e.g. a partial group by. The driver
+  /// holds the stream until the next pipeline has consumed the sink and
+  /// 'reason', the OperatorState of the sink, is reset. Then the stream
+  /// continues as described by 'this'. If 'numRows' is 0, there is nothing to
+  /// continue.
+  bool sinkFull{false};
 };
 
 /// Opcodes for abstract instructions that have a host side representation and
 /// status.
-enum class OpCode { kAggregate, kReadAggregate, kHashBuild, kHashJoinExpand };
+enum class OpCode {
+  kAggregate,
+  kReadAggregate,
+  kHashBuild,
+  kHashJoinExpand,
+  kVarlen,
+};
 
 class Program;
 
@@ -257,6 +363,16 @@ struct AbstractInstruction {
       LaunchControl* control,
       OperatorState* state,
       int32_t instructionIdx) const {
+    return {};
+  }
+
+  /// Makes an instruction that holds state without producing output for each
+  /// input continuable after its input is at end, e.g. a partial group by.
+  /// Returns the AdvanceResult to continue with, or an empty one if there is
+  /// nothing left. Called repeatedly until empty, after no more input can
+  /// come.
+  virtual AdvanceResult finish(WaveStream& /*stream*/, OperatorState* /*state*/)
+      const {
     return {};
   }
 
@@ -336,9 +452,9 @@ struct AbstractState {
   /// Comment
   std::string label;
 
-  /// True if there is one item per WaveDriver, If false, there is one item per
-  /// WaveStream.
-  bool isGlobal;
+  /// True if each WaveDriver has its own copy, e.g. a partial group by. If
+  /// false, the state is shared by all WaveDrivers of the Task pipeline.
+  bool isDriverLocal{false};
   AbstractInstruction* instruction;
 };
 
@@ -408,13 +524,33 @@ struct AbstractAggregation : public AbstractOperator {
       OperatorState* state,
       int32_t instructionIdx) const override;
 
+  /// Flushes a partial group by at the end of its input, see
+  /// isResettableSink().
+  AdvanceResult finish(WaveStream& stream, OperatorState* state) const override;
+
   std::function<std::shared_ptr<OperatorState>(WaveStream& stream)>
   stateCreateFunction() override;
 
+  /// True for a grouped partial or intermediate step. It is flushed to the
+  /// next pipeline when it has 'maxPartialRows' groups and at the end of its
+  /// input, and then starts over empty.
+  bool isResettableSink() const {
+    return intermediateOutput && !keys.empty() && maxPartialRows > 0;
+  }
+
   InstructionStatus instructionStatus;
 
+  /// True if the updates merge accumulators instead of adding raw input.
   bool intermediateInput{false};
+
+  /// True if the result is accumulators for a later step. A grouped one is
+  /// a resettable sink: it holds up to 'maxPartialRows' groups, then its rows
+  /// go to the next pipeline and it starts over empty.
   bool intermediateOutput{false};
+
+  /// Maximum number of groups of a grouped partial or intermediate step. 0 if
+  /// the group by grows without limit.
+  int64_t maxPartialRows{0};
   std::vector<AbstractOperand*> keys;
   std::vector<AbstractField> keyFields;
   std::vector<AbstractAggInstruction> aggregates;
@@ -513,6 +649,120 @@ struct AbstractHashJoinExpand : public AbstractOperator {
   InstructionStatus status;
   int32_t continueLabel;
 };
+
+/// A call of a variable length function that may run out of space for its
+/// results or give up on rows too large for one thread. After a launch,
+/// canAdvance() runs the parallel kernel for rows given up on, adds space
+/// for rows that did not fit and asks for a retry of the kernel level.
+struct AbstractVarlen : public AbstractInstruction {
+  AbstractVarlen(
+      int32_t serial,
+      AbstractOperand* result,
+      std::vector<AbstractOperand*> inputs,
+      int32_t continueLabel)
+      : AbstractInstruction(OpCode::kVarlen, serial),
+        result(result),
+        inputs(std::move(inputs)),
+        continueLabel(continueLabel) {}
+
+  AdvanceResult canAdvance(
+      WaveStream& stream,
+      LaunchControl* control,
+      OperatorState* state,
+      int32_t instructionIdx) const override;
+
+  int32_t continueIdx() const override {
+    return continueLabel;
+  }
+
+  /// True if the last launch left rows that did not fit or were given up
+  /// on.
+  virtual bool needsRetry(WaveStream& stream) const;
+
+  std::string toString() const override;
+
+  AbstractOperand* result;
+  std::vector<AbstractOperand*> inputs;
+
+  // Label for continuing the kernel level. All AbstractVarlens of a level
+  // share it.
+  int32_t continueLabel;
+
+  // Index of the entry point of the parallel kernel for rows given up on in
+  // the Program's kernel. -1 if none.
+  int32_t parallelEntryPoint{-1};
+
+  // The kernel box (branch of a multibox kernel) of the call.
+  int32_t branchIdx{0};
+};
+
+/// Retry of an update of accumulators that allocate, e.g. array_agg, in a
+/// kernel after the group lookup. The lanes that ran out of space are retried
+/// after the host adds space to the group by's AccumulatorArena. Has the
+/// opcode of AbstractVarlen so that the retry runs only the failed lanes of
+/// the failed kernel box.
+struct AbstractAccumulatorSpace : public AbstractVarlen {
+  AbstractAccumulatorSpace(
+      int32_t serial,
+      AbstractState* state,
+      int32_t continueLabel)
+      : AbstractVarlen(serial, nullptr, {}, continueLabel), state(state) {}
+
+  void reserveState(InstructionStatus& reservedState) override;
+
+  InstructionStatus* mutableInstructionStatus() override {
+    return &instructionStatus;
+  }
+
+  AdvanceResult canAdvance(
+      WaveStream& stream,
+      LaunchControl* control,
+      OperatorState* state,
+      int32_t instructionIdx) const override;
+
+  bool needsRetry(WaveStream& stream) const override;
+
+  std::string toString() const override;
+
+  /// The state of the group by.
+  AbstractState* state;
+
+  /// The grid level AccumulatorReturn.
+  InstructionStatus instructionStatus;
+};
+
+/// Number of installments added to accumulator arenas in the process. For
+/// tests.
+int64_t numAccumulatorInstallments();
+
+/// Registers the message of the error code 'key' raised by kernels. Throws
+/// if 'key' has a different message.
+void registerKernelMessage(int32_t key, std::string message);
+
+/// Returns the message of the kernel error code 'key'.
+std::string kernelMessage(int32_t key);
+
+/// Number of retries of kernels with variable length calls in the process.
+/// For tests.
+int64_t numVarlenRetries();
+
+/// Units (bytes for strings, elements for arrays) allocated by variable
+/// length calls in the process, not counting attempts that did not fit. For
+/// tests.
+int64_t numVarlenUnitsAllocated();
+
+/// Installments added to variable length results by all retries and
+/// batches. For tests.
+int64_t numVarlenInstallments();
+
+/// Rows given up on that got a thread block or a warp in the process. For
+/// tests.
+int64_t numVarlenBlockPerRowRows();
+int64_t numVarlenWarpPerRowRows();
+
+/// Number of parallel kernels run for rows given up on in the process. For
+/// tests.
+int64_t numVarlenGiveUpKernels();
 
 /// Serializes 'row' to characters interpretable on device.
 std::string rowTypeString(const RowTypePtr& row);

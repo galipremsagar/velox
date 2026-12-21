@@ -45,7 +45,10 @@
 #include "velox/exec/rpc/RpcErrorClassification.h"
 #include "velox/expression/rpc/AsyncRPCFunction.h"
 
+#include <folly/Function.h>
+#include <folly/Try.h>
 #include <folly/futures/Promise.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -55,6 +58,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <iterator>
 #include <set>
 #include <string>
 #include <thread>
@@ -246,6 +250,373 @@ TEST_F(RPCStateTest, capacityRetryDispatchesOnlyWithinBudget) {
     EXPECT_EQ(failed->response.error().message, "rejected");
     EXPECT_TRUE(failed->sharedOverloadHandled);
   }
+}
+
+namespace {
+// A rejection of row 1 with a capacity-retry hint.
+RPCResponse hintedRejection(velox::rpc::CapacityRetry hint) {
+  auto response = RPCResponse::failed(
+      1, velox::rpc::RPCErrorKind::kRateLimited, "rejected");
+  response.setCapacityRetry(hint);
+  return response;
+}
+
+// A rejection of row 1 with 'hint' that arrives after 'delay'.
+folly::SemiFuture<RPCResponse> delayedRejection(
+    velox::rpc::CapacityRetry hint,
+    std::chrono::milliseconds delay) {
+  return folly::futures::sleep(delay).deferValue(
+      [hint](auto&&) { return hintedRejection(hint); });
+}
+} // namespace
+
+// A hint's maxRetries ends the row's retries once that many have run, with
+// most of the budget left.
+TEST_F(RPCStateTest, capacityRetryStopsAfterMaxRetries) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  const velox::rpc::CapacityRetry hint{
+      .retryAfter = std::chrono::milliseconds(0),
+      .budget = std::chrono::minutes(10),
+      .maxRetries = 1,
+  };
+
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      folly::makeSemiFuture(hintedRejection(hint)));
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  auto retries = state_->takeDueRetries(1);
+  ASSERT_EQ(retries.size(), 1);
+
+  state_->addRetriedRow(
+      state_,
+      retries[0],
+      folly::makeSemiFuture(hintedRejection(hint)),
+      nullptr);
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  EXPECT_FALSE(state_->hasRetries());
+  const auto failed = state_->tryClaimReady();
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(
+      failed->response.errorKind(), velox::rpc::RPCErrorKind::kRateLimited);
+}
+
+// A hint with a maxRetries needs no budget: the count alone limits the row,
+// so a zero budget still lets it retry.
+TEST_F(RPCStateTest, capacityRetryWithMaxRetriesNeedsNoBudget) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      folly::makeSemiFuture(hintedRejection({
+          .retryAfter = std::chrono::milliseconds(0),
+          .maxRetries = 1,
+      })));
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  /* sleep override */
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  EXPECT_EQ(state_->takeDueRetries(1).size(), 1);
+}
+
+TEST_F(RPCStateTest, capacityRetryRejectsInvalidCounts) {
+  VELOX_ASSERT_THROW(
+      hintedRejection({
+          .retryAfter = std::chrono::milliseconds(0),
+          .maxRetries = 0,
+      }),
+      "Capacity retry maxRetries must be positive");
+  VELOX_ASSERT_THROW(
+      hintedRejection({
+          .retryAfter = std::chrono::milliseconds(0),
+          .maxRetries = 1,
+          .numInPlaceRetries = -1,
+      }),
+      "Capacity retry numInPlaceRetries must not be negative");
+  VELOX_ASSERT_THROW(
+      hintedRejection({
+          .retryAfter = std::chrono::milliseconds(0),
+          .budget = std::chrono::seconds(1),
+          .minRetries = -1,
+      }),
+      "Capacity retry minRetries must not be negative");
+  VELOX_ASSERT_THROW(
+      hintedRejection({
+          .retryAfter = std::chrono::milliseconds(0),
+          .maxRetries = 1,
+          .minRetries = 1,
+      }),
+      "Capacity retry minRetries applies only without maxRetries");
+  VELOX_ASSERT_THROW(
+      hintedRejection({.retryAfter = std::chrono::milliseconds(0)}),
+      "Capacity retry without maxRetries needs a positive budget or minRetries");
+  // A floor alone is a valid limit: that many retries, with no time budget.
+  EXPECT_NO_THROW(hintedRejection({
+      .retryAfter = std::chrono::milliseconds(0),
+      .minRetries = 1,
+  }));
+}
+
+// A time-limited hint's minRetries grants retries after its budget runs out,
+// so attempts slower than the budget still get that many retries.
+TEST_F(RPCStateTest, capacityRetryFloorOutlastsTheBudget) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  const velox::rpc::CapacityRetry hint{
+      .retryAfter = std::chrono::milliseconds(0),
+      .budget = std::chrono::milliseconds(1),
+      .minRetries = 2,
+  };
+  const auto slowAttempt = std::chrono::milliseconds(20);
+
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      delayedRejection(hint, slowAttempt));
+  for (int retry = 0; retry < 2; ++retry) {
+    SCOPED_TRACE(retry);
+    waitFor([&]() { return state_->numInFlight() == 0; });
+    auto retries = state_->takeDueRetries(1);
+    ASSERT_EQ(retries.size(), 1);
+    state_->addRetriedRow(
+        state_, retries[0], delayedRejection(hint, slowAttempt), nullptr);
+  }
+
+  // Two retries ran and the budget is long gone, so the third rejection ends
+  // the row.
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  EXPECT_FALSE(state_->hasRetries());
+  const auto failed = state_->tryClaimReady();
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(
+      failed->response.errorKind(), velox::rpc::RPCErrorKind::kRateLimited);
+  // Both retries started after the 1 ms budget, so the floor granted both.
+  EXPECT_EQ(state_->operatorSnapshot().numCapacityRetryFloorRetries, 2);
+}
+
+// The transport's in-place retries count toward minRetries.
+TEST_F(RPCStateTest, capacityRetryFloorCountsInPlaceRetries) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      delayedRejection(
+          {
+              .retryAfter = std::chrono::milliseconds(0),
+              .budget = std::chrono::milliseconds(1),
+              .numInPlaceRetries = 2,
+              .minRetries = 2,
+          },
+          std::chrono::milliseconds(20)));
+  waitFor([&]() { return state_->numInFlight() == 0; });
+
+  EXPECT_FALSE(state_->hasRetries());
+  const auto failed = state_->tryClaimReady();
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(
+      failed->response.errorKind(), velox::rpc::RPCErrorKind::kRateLimited);
+}
+
+// A floor keeps a row retrying past its budget, but no longer than an hour from
+// its first attempt, the longest a single call may take. A longer budget wins.
+TEST_F(RPCStateTest, capacityRetryFloorEndsWithinAnHour) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  auto deadlineAfterFirstAttempt = [&](int64_t rowId,
+                                       std::chrono::milliseconds budget) {
+    auto response = RPCResponse::failed(
+        rowId, velox::rpc::RPCErrorKind::kRateLimited, "rejected");
+    response.setCapacityRetry({
+        .retryAfter = std::chrono::milliseconds(0),
+        .budget = budget,
+        .minRetries = 100,
+    });
+    state_->addPendingRow(
+        state_,
+        rowId,
+        RPCState::RowLocation{0, 0},
+        folly::makeSemiFuture(std::move(response)));
+    waitFor([&]() { return state_->numInFlight() == 0; });
+    const auto retries = state_->takeDueRetries(1);
+    EXPECT_EQ(retries.size(), 1);
+    return retries.empty()
+        ? std::chrono::nanoseconds(0)
+        : std::chrono::nanoseconds(
+              retries[0].deadlineNs - retries[0].firstAttemptNs);
+  };
+
+  EXPECT_EQ(
+      deadlineAfterFirstAttempt(1, std::chrono::milliseconds(1)),
+      std::chrono::hours(1));
+  EXPECT_EQ(
+      deadlineAfterFirstAttempt(2, std::chrono::hours(2)),
+      std::chrono::hours(2));
+}
+
+// In-place retries add up across attempts toward the floor: with one in-place
+// retry per attempt and minRetries 3, one operator retry reaches the floor.
+TEST_F(RPCStateTest, capacityRetryFloorAddsUpInPlaceRetries) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  const velox::rpc::CapacityRetry hint{
+      .retryAfter = std::chrono::milliseconds(0),
+      .budget = std::chrono::milliseconds(1),
+      .numInPlaceRetries = 1,
+      .minRetries = 3,
+  };
+  const auto slowAttempt = std::chrono::milliseconds(20);
+
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      delayedRejection(hint, slowAttempt));
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  auto retries = state_->takeDueRetries(1);
+  ASSERT_EQ(retries.size(), 1);
+  state_->addRetriedRow(
+      state_, retries[0], delayedRejection(hint, slowAttempt), nullptr);
+
+  // One in-place retry, one operator retry, one more in-place retry: the floor
+  // of 3 is met and the budget is gone, so the row ends.
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  EXPECT_FALSE(state_->hasRetries());
+  const auto failed = state_->tryClaimReady();
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(
+      failed->response.errorKind(), velox::rpc::RPCErrorKind::kRateLimited);
+}
+
+// The transport's in-place retries count toward maxRetries: the operator and
+// the transport share one retry count.
+TEST_F(RPCStateTest, capacityRetryCountsInPlaceRetries) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  auto hint = [](int32_t numInPlaceRetries) {
+    return hintedRejection({
+        .retryAfter = std::chrono::milliseconds(0),
+        .maxRetries = 3,
+        .numInPlaceRetries = numInPlaceRetries,
+    });
+  };
+
+  // The first attempt retried twice in place, so one retry is left.
+  state_->addPendingRow(
+      state_, 1, RPCState::RowLocation{0, 0}, folly::makeSemiFuture(hint(2)));
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  auto retries = state_->takeDueRetries(1);
+  ASSERT_EQ(retries.size(), 1);
+
+  state_->addRetriedRow(
+      state_, retries[0], folly::makeSemiFuture(hint(0)), nullptr);
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  EXPECT_FALSE(state_->hasRetries());
+  const auto failed = state_->tryClaimReady();
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(
+      failed->response.errorKind(), velox::rpc::RPCErrorKind::kRateLimited);
+}
+
+// Retries under hints without a maxRetries, such as overloads on a deadline,
+// neither spend a later rate limit's maxRetries nor lengthen its first wait.
+TEST_F(RPCStateTest, capacityRetryCountsHintKindsApart) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  const velox::rpc::CapacityRetry overload{
+      .retryAfter = std::chrono::milliseconds(0),
+      .budget = std::chrono::minutes(10),
+  };
+
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      folly::makeSemiFuture(hintedRejection(overload)));
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  auto retries = state_->takeDueRetries(1);
+  ASSERT_EQ(retries.size(), 1);
+  for (int i = 0; i < 2; ++i) {
+    state_->addRetriedRow(
+        state_,
+        retries[0],
+        folly::makeSemiFuture(hintedRejection(overload)),
+        nullptr);
+    waitFor([&]() { return state_->numInFlight() == 0; });
+    retries = state_->takeDueRetries(1);
+    ASSERT_EQ(retries.size(), 1);
+  }
+
+  // A 200 ms first wait, which three earlier rejections of the same kind
+  // would have doubled to 1.6 s.
+  state_->addRetriedRow(
+      state_,
+      retries[0],
+      folly::makeSemiFuture(hintedRejection({
+          .retryAfter = std::chrono::milliseconds(200),
+          .budget = std::chrono::minutes(10),
+          .maxRetryAfter = std::chrono::seconds(10),
+          .maxRetries = 3,
+      })),
+      nullptr);
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  EXPECT_TRUE(state_->hasRetries());
+  /* sleep override */
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  EXPECT_EQ(state_->takeDueRetries(1).size(), 1);
+}
+
+// The other order: rate-limit retries leave an overload's backoff at its first
+// wait.
+TEST_F(RPCStateTest, capacityRetryCountsHintKindsApartAfterRateLimits) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  const velox::rpc::CapacityRetry rateLimit{
+      .retryAfter = std::chrono::milliseconds(0),
+      .maxRetries = 5,
+  };
+
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      folly::makeSemiFuture(hintedRejection(rateLimit)));
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  auto retries = state_->takeDueRetries(1);
+  ASSERT_EQ(retries.size(), 1);
+  for (int i = 0; i < 2; ++i) {
+    state_->addRetriedRow(
+        state_,
+        retries[0],
+        folly::makeSemiFuture(hintedRejection(rateLimit)),
+        nullptr);
+    waitFor([&]() { return state_->numInFlight() == 0; });
+    retries = state_->takeDueRetries(1);
+    ASSERT_EQ(retries.size(), 1);
+  }
+
+  // A 200 ms first wait, which three earlier rejections of the same kind
+  // would have doubled to 1.6 s.
+  state_->addRetriedRow(
+      state_,
+      retries[0],
+      folly::makeSemiFuture(hintedRejection({
+          .retryAfter = std::chrono::milliseconds(200),
+          .budget = std::chrono::minutes(10),
+          .maxRetryAfter = std::chrono::seconds(10),
+      })),
+      nullptr);
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  EXPECT_TRUE(state_->hasRetries());
+  /* sleep override */
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  EXPECT_EQ(state_->takeDueRetries(1).size(), 1);
 }
 
 // A row past its budget fails as soon as the driver claims, without waiting
@@ -486,6 +857,32 @@ TEST_F(RPCStateTest, repeatedRejectionsGrowTheWaitUpToItsCap) {
   EXPECT_FALSE(secondWaitExceeds400Ms(2, std::chrono::milliseconds(0)));
 }
 
+// A count-limited row backs off from the retries it has had, the transport's
+// in-place ones included: two in-place retries make the first operator wait
+// 100 ms * 2^2 = 400 ms.
+TEST_F(RPCStateTest, countLimitedBackoffGrowsWithInPlaceRetries) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  auto response = RPCResponse::failed(
+      1, velox::rpc::RPCErrorKind::kRateLimited, "rejected");
+  response.setCapacityRetry({
+      .retryAfter = std::chrono::milliseconds(100),
+      .maxRetryAfter = std::chrono::seconds(2),
+      .maxRetries = 5,
+      .numInPlaceRetries = 2,
+  });
+  state_->addPendingRow(
+      state_,
+      1,
+      RPCState::RowLocation{0, 0},
+      folly::makeSemiFuture(std::move(response)));
+  waitFor([&]() { return state_->hasRetries(); });
+  /* sleep override */
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  EXPECT_EQ(state_->numDueRetries(), 0);
+  waitFor([&]() { return state_->numDueRetries() == 1; });
+}
+
 // With jitter, rows rejected together draw their waits from [0, retryAfter],
 // so their retries spread over the window instead of coming due at once.
 TEST_F(RPCStateTest, jitterSpreadsRetries) {
@@ -498,7 +895,7 @@ TEST_F(RPCStateTest, jitterSpreadsRetries) {
     response.setCapacityRetry(
         {.retryAfter = std::chrono::milliseconds(800),
          .budget = std::chrono::seconds(60),
-         .jitter = true});
+         .jitter = velox::rpc::CapacityRetryJitter::kFull});
     state_->addPendingRow(
         state_,
         rowId,
@@ -513,6 +910,44 @@ TEST_F(RPCStateTest, jitterSpreadsRetries) {
   EXPECT_GT(dueAtMidpoint, 0);
   EXPECT_LT(dueAtMidpoint, kRows);
   waitFor([&]() { return state_->numDueRetries() == kRows; });
+}
+
+// Equal jitter draws each wait from [nominal / 2, nominal]: rows rejected
+// together come due no earlier than half the nominal wait, spread over the
+// second half, and all by the nominal wait.
+TEST_F(RPCStateTest, equalJitterWaitsAtLeastHalf) {
+  constexpr int32_t kRows = 40;
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  const auto start = std::chrono::steady_clock::now();
+  for (int32_t rowId = 0; rowId < kRows; ++rowId) {
+    auto response = RPCResponse::failed(
+        rowId, velox::rpc::RPCErrorKind::kRateLimited, "rejected");
+    response.setCapacityRetry({
+        .retryAfter = std::chrono::milliseconds(800),
+        .budget = std::chrono::seconds(60),
+        .jitter = velox::rpc::CapacityRetryJitter::kEqual,
+    });
+    state_->addPendingRow(
+        state_,
+        rowId,
+        RPCState::RowLocation{0, 0},
+        folly::makeSemiFuture(std::move(response)));
+  }
+  waitFor([&]() { return state_->numInFlight() == 0; });
+  auto sleepUntil = [&](std::chrono::milliseconds sinceStart) {
+    /* sleep override */
+    std::this_thread::sleep_until(start + sinceStart);
+  };
+
+  sleepUntil(std::chrono::milliseconds(300));
+  EXPECT_EQ(state_->numDueRetries(), 0);
+  sleepUntil(std::chrono::milliseconds(600));
+  const auto dueAtThreeQuarters = state_->numDueRetries();
+  EXPECT_GT(dueAtThreeQuarters, 0);
+  EXPECT_LT(dueAtThreeQuarters, kRows);
+  sleepUntil(std::chrono::milliseconds(950));
+  EXPECT_EQ(state_->numDueRetries(), kRows);
 }
 
 // A rejection is counted as a capacity retry once it is admitted again, not
@@ -618,6 +1053,103 @@ TEST_F(RPCStateTest, completedRowReleasesAdmissionBeforeDriverOutput) {
   EXPECT_TRUE(claimedRow->admissionEpoch.has_value());
 }
 
+TEST_F(RPCStateTest, rowRejectionTellsLimiterWhetherCapacityWasNamed) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  using velox::rpc::CapacityRetryCause;
+  int64_t rowId{0};
+  // Of 100 calls in flight, one rejected, CAPACITY_PROBING keeps 80% of the 99
+  // the backend held on a capacity rejection, and halves its window of 200 on
+  // a quota rejection.
+  for (const auto& [cause, expected] :
+       std::vector<std::pair<CapacityRetryCause, int64_t>>{
+           {CapacityRetryCause::kCapacity, 79},
+           {CapacityRetryCause::kQuota, 100},
+       }) {
+    auto limiter = std::make_shared<RPCRateLimiter>("test.row.cause");
+    limiter->configure(
+        {.adaptive = true,
+         .ceiling = 1'000,
+         .floor = 50,
+         .flowControlPolicy = RPCFlowControlPolicy::kCapacityProbing});
+    // The limiter admits a few calls at a time until its first response.
+    std::vector<RPCRateLimiter::Token> tokens;
+    while (tokens.size() < 100) {
+      auto chunk = limiter->tryAcquireUpTo(100 - tokens.size());
+      ASSERT_FALSE(chunk.empty());
+      std::move(chunk.begin(), chunk.end(), std::back_inserter(tokens));
+    }
+    auto lease = limiter->makeLease(std::move(tokens.back()));
+    tokens.pop_back();
+    auto response = RPCResponse::failed(
+        ++rowId, velox::rpc::RPCErrorKind::kRateLimited, "rejected");
+    response.setCapacityRetry(
+        {.cause = cause,
+         .retryAfter = std::chrono::milliseconds(0),
+         .budget = std::chrono::seconds(60)});
+    state_->addPendingRow(
+        state_,
+        rowId,
+        RPCState::RowLocation{0, 0},
+        folly::makeSemiFuture(std::move(response)),
+        std::move(lease));
+    waitFor([&]() { return state_->numInFlight() == 0; });
+    EXPECT_EQ(limiter->stats().capacity, expected);
+  }
+}
+
+TEST_F(RPCStateTest, rejectionsCountByCause) {
+  state_->setStreamingMode(RPCStreamingMode::kPerRow);
+  state_->setCapacityRetryEnabled(true);
+  const auto reject = [&](int64_t rowId, velox::rpc::CapacityRetry hint) {
+    auto response = RPCResponse::failed(
+        rowId, velox::rpc::RPCErrorKind::kRateLimited, "rejected");
+    response.setCapacityRetry(hint);
+    state_->addPendingRow(
+        state_,
+        rowId,
+        RPCState::RowLocation{0, 0},
+        folly::makeSemiFuture(std::move(response)));
+    waitFor([&]() { return state_->numInFlight() == 0; });
+  };
+  using velox::rpc::CapacityRetryCause;
+  const auto retried = [](CapacityRetryCause cause) {
+    return velox::rpc::CapacityRetry{
+        .cause = cause,
+        .retryAfter = std::chrono::milliseconds(0),
+        .budget = std::chrono::seconds(60)};
+  };
+  reject(1, retried(CapacityRetryCause::kQuota));
+  reject(2, retried(CapacityRetryCause::kCapacity));
+  // The transport already spent the row's only retry in place.
+  reject(
+      3,
+      {.cause = CapacityRetryCause::kCapacity,
+       .retryAfter = std::chrono::milliseconds(0),
+       .maxRetries = 1,
+       .numInPlaceRetries = 1});
+  reject(4, retried(CapacityRetryCause::kUnknown));
+  {
+    state_->addPendingRow(
+        state_,
+        5,
+        RPCState::RowLocation{0, 0},
+        folly::makeSemiFuture(
+            RPCResponse::failed(
+                5, velox::rpc::RPCErrorKind::kRateLimited, "rejected")));
+    waitFor([&]() { return state_->numInFlight() == 0; });
+  }
+
+  EXPECT_EQ(state_->takeDueRetries(10).size(), 3);
+  std::vector<int64_t> outputRows;
+  while (const auto ready = state_->tryClaimReady()) {
+    outputRows.push_back(ready->rowId);
+  }
+  EXPECT_THAT(outputRows, testing::UnorderedElementsAre(3, 5));
+  const auto snapshot = state_->operatorSnapshot();
+  EXPECT_EQ(snapshot.numQuotaRejections, 1);
+  EXPECT_EQ(snapshot.numCapacityRejections, 2);
+}
+
 TEST_F(RPCStateTest, completedOverloadBacksOffBeforeReleasingAdmission) {
   state_->setStreamingMode(RPCStreamingMode::kPerRow);
   auto limiter = std::make_shared<RPCRateLimiter>("test.row.overload");
@@ -653,6 +1185,125 @@ TEST_F(RPCStateTest, completedOverloadBacksOffBeforeReleasingAdmission) {
   ASSERT_TRUE(claimedRow.has_value());
   EXPECT_TRUE(claimedRow->sharedOverloadHandled);
   EXPECT_TRUE(claimedRow->admissionEpoch.has_value());
+}
+
+class RPCStateOverloadedAttemptsTest : public RPCStateTest {
+ protected:
+  void SetUp() override {
+    RPCStateTest::SetUp();
+    state_->setStreamingMode(RPCStreamingMode::kPerRow);
+    limiter_->configure(
+        RPCRateLimiter::Config{
+            .adaptive = true,
+            .ceiling = kCeiling,
+            .floor = 1,
+        });
+  }
+
+  // Dispatches one row under an admission lease and returns the promise that
+  // completes it.
+  folly::Promise<RPCResponse> dispatch(int64_t rowId) {
+    auto tokens = limiter_->tryAcquireUpTo(1);
+    VELOX_CHECK_EQ(tokens.size(), 1);
+    auto [promise, future] = folly::makePromiseContract<RPCResponse>();
+    state_->addPendingRow(
+        state_,
+        rowId,
+        RPCState::RowLocation{0, 0},
+        std::move(future),
+        limiter_->makeLease(std::move(tokens.front())));
+    return std::move(promise);
+  }
+
+  // Dispatches one row, completes it with 'response' and claims it.
+  std::optional<RPCState::ReadyRow> completeAndClaim(RPCResponse response) {
+    auto promise = dispatch(42);
+    const auto numInFlight = state_->numInFlight();
+    promise.setValue(std::move(response));
+    waitFor([&]() { return state_->numInFlight() < numInFlight; });
+
+    ContinueFuture waitFuture{ContinueFuture::makeEmpty()};
+    std::optional<RPCState::ReadyRow> claimedRow;
+    EXPECT_EQ(
+        state_->tryClaimOrWait(&waitFuture, &claimedRow),
+        RPCState::ClaimResult::kClaimed);
+    return claimedRow;
+  }
+
+  static RPCResponse success() {
+    return RPCResponse::ok(42, makeTextPayload("answer"));
+  }
+
+  static RPCResponse successAfterOverloadedAttempts() {
+    auto response = success();
+    response.numOverloadedAttempts = 3;
+    return response;
+  }
+
+  static constexpr int64_t kCeiling{8};
+  std::shared_ptr<RPCRateLimiter> limiter_{
+      std::make_shared<RPCRateLimiter>("test.row.overloaded_attempts")};
+};
+
+// The attempts and the retried success are counted, and the shared limiter
+// does not back off for them.
+TEST_F(
+    RPCStateOverloadedAttemptsTest,
+    successAfterOverloadedAttemptsIsCounted) {
+  const auto row = completeAndClaim(successAfterOverloadedAttempts());
+
+  ASSERT_TRUE(row.has_value());
+  EXPECT_FALSE(row->sharedOverloadHandled);
+  EXPECT_EQ(limiter_->stats().limitMilli, kCeiling * 1000);
+  const auto snapshot = state_->operatorSnapshot();
+  EXPECT_EQ(snapshot.numOverloadedAttempts, 3);
+  EXPECT_EQ(snapshot.numSuccessesAfterOverload, 1);
+}
+
+TEST_F(
+    RPCStateOverloadedAttemptsTest,
+    successWithoutOverloadedAttemptsIsClean) {
+  const auto row = completeAndClaim(success());
+
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(limiter_->stats().limitMilli, kCeiling * 1000);
+  EXPECT_EQ(state_->operatorSnapshot().numSuccessesAfterOverload, 0);
+}
+
+// A failed response is classified by its own error kind. Its overloaded
+// attempts are still counted.
+TEST_F(
+    RPCStateOverloadedAttemptsTest,
+    failureAfterOverloadedAttemptsKeepsItsErrorKind) {
+  auto response = RPCResponse::failed(
+      42, velox::rpc::RPCErrorKind::kBackendError, "backend error");
+  response.numOverloadedAttempts = 3;
+
+  const auto row = completeAndClaim(std::move(response));
+
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(limiter_->stats().limitMilli, kCeiling * 1000);
+  const auto snapshot = state_->operatorSnapshot();
+  EXPECT_EQ(snapshot.numOverloadedAttempts, 3);
+  EXPECT_EQ(snapshot.numSuccessesAfterOverload, 0);
+}
+
+// A capacity rejection that goes back for another admission counts its
+// overloaded attempts too.
+TEST_F(RPCStateOverloadedAttemptsTest, capacityRetryCountsOverloadedAttempts) {
+  state_->setCapacityRetryEnabled(true);
+  auto rejected = RPCResponse::failed(
+      42, velox::rpc::RPCErrorKind::kRateLimited, "rejected");
+  rejected.numOverloadedAttempts = 1;
+  rejected.setCapacityRetry(
+      {.retryAfter = std::chrono::milliseconds(0),
+       .budget = std::chrono::seconds(60)});
+  auto promise = dispatch(42);
+
+  promise.setValue(std::move(rejected));
+  waitFor([&]() { return state_->hasRetries(); });
+
+  EXPECT_EQ(state_->operatorSnapshot().numOverloadedAttempts, 1);
 }
 
 TEST_F(RPCStateTest, completedRowMemoryIsAccountedUntilReleased) {
@@ -791,122 +1442,196 @@ TEST_F(RPCStateTest, completedBatchOverloadBacksOffBeforeDriverOutput) {
   EXPECT_TRUE(readyBatch->admissionEpoch.has_value());
 }
 
-TEST_F(RPCStateTest, closeReleasesQueuedPayloadAndIgnoresLateCompletion) {
-  auto root = memory::memoryManager()->addRootPool("rpcCloseAccounting");
-  auto pool = root->addLeafChild("leaf");
-  const auto baseline = pool->usedBytes();
+// A flush's overloaded attempts are summed over its responses and counted
+// apart from PER_ROW rows. The limiter does not back off for them. Like the
+// completion itself, they are not counted once the state is closed: the
+// operator has published its final stats by then.
+TEST_F(RPCStateTest, completedBatchCountsOverloadedAttemptsApart) {
+  state_->setStreamingMode(RPCStreamingMode::kBatch);
+  auto limiter =
+      std::make_shared<RPCRateLimiter>("test.batch.overloaded_attempts");
+  limiter->configure(
+      RPCRateLimiter::Config{
+          .adaptive = true,
+          .ceiling = 2,
+          .floor = 1,
+          .decreaseFactor = 0.5,
+      });
+  auto reserved = limiter->tryAcquireUpTo(1);
+  ASSERT_EQ(reserved.size(), 1);
 
-  auto state = std::make_shared<RPCState>(pool);
-  state->setStreamingMode(RPCStreamingMode::kPerRow);
-  auto [readyPromise, readyFuture] = folly::makePromiseContract<RPCResponse>();
-  state->addPendingRow(
-      state, 1, RPCState::RowLocation{0, 0}, std::move(readyFuture));
-  RPCResponse readyResponse;
-  readyResponse.setPayload(makeTextPayload(std::string(4096, 'x')));
-  readyPromise.setValue(std::move(readyResponse));
-  waitFor([&]() { return state->numInFlight() == 0; });
-  EXPECT_GT(pool->usedBytes(), baseline);
-
-  state->close();
-  EXPECT_EQ(pool->usedBytes(), baseline);
-  state->close();
-
-  auto lateState = std::make_shared<RPCState>(pool);
-  lateState->setStreamingMode(RPCStreamingMode::kPerRow);
-  auto [latePromise, lateFuture] = folly::makePromiseContract<RPCResponse>();
-  lateState->addPendingRow(
-      lateState, 2, RPCState::RowLocation{0, 0}, std::move(lateFuture));
-  lateState->close();
-  RPCResponse lateResponse;
-  lateResponse.setPayload(makeTextPayload(std::string(4096, 'y')));
-  latePromise.setValue(std::move(lateResponse));
-  waitFor([&]() { return lateState->numInFlight() == 0; });
-  EXPECT_EQ(pool->usedBytes(), baseline);
-}
-
-TEST_F(RPCStateTest, closeReleasesPerRowAndBatchAdmission) {
-  auto rowLimiter = std::make_shared<RPCRateLimiter>("test.close.row");
-  rowLimiter->configure(RPCRateLimiter::Config{.ceiling = 1});
-  auto rowTokens = rowLimiter->tryAcquireUpTo(1);
-  ASSERT_EQ(rowTokens.size(), 1);
-  auto rowLease = rowLimiter->makeLease(std::move(rowTokens.front()));
-
-  auto rowState = std::make_shared<RPCState>(testPool());
-  rowState->setStreamingMode(RPCStreamingMode::kPerRow);
-  auto [rowPromise, rowFuture] = folly::makePromiseContract<RPCResponse>();
-  rowState->addPendingRow(
-      rowState,
-      1,
-      RPCState::RowLocation{0, 0},
-      std::move(rowFuture),
-      std::move(rowLease));
-  ASSERT_EQ(rowLimiter->stats().pending, 1);
-
-  rowState->close();
-  EXPECT_EQ(rowLimiter->stats().pending, 0);
-  rowPromise.setValue(RPCResponse{});
-  waitFor([&]() { return rowState->numInFlight() == 0; });
-  EXPECT_EQ(rowLimiter->stats().pending, 0);
-
-  auto batchLimiter = std::make_shared<RPCRateLimiter>("test.close.batch");
-  batchLimiter->configure(RPCRateLimiter::Config{.ceiling = 1});
-  auto batchTokens = batchLimiter->tryAcquireUpTo(1);
-  ASSERT_EQ(batchTokens.size(), 1);
-  auto admissionLease = batchLimiter->makeLease(std::move(batchTokens));
-
-  auto batchState = std::make_shared<RPCState>(testPool());
-  batchState->setStreamingMode(RPCStreamingMode::kBatch);
-  auto [batchPromise, batchFuture] =
+  auto [promise, future] =
       folly::makePromiseContract<std::vector<RPCResponse>>();
-  batchState->addPendingBatch(
-      batchState,
-      std::move(batchFuture),
+  state_->addPendingBatch(
+      state_,
+      std::move(future),
       {},
       /*admissionUnits=*/1,
-      std::move(admissionLease));
-  ASSERT_EQ(batchLimiter->stats().pending, 1);
+      limiter->makeLease(std::move(reserved)));
+  std::vector<RPCResponse> responses;
+  responses.push_back(RPCResponse::ok(0, makeTextPayload("answer")));
+  responses.back().numOverloadedAttempts = 3;
+  responses.push_back(
+      RPCResponse::failed(
+          1, velox::rpc::RPCErrorKind::kBackendError, "backend error"));
+  responses.back().numOverloadedAttempts = 2;
+  promise.setValue(std::move(responses));
 
-  batchState->close();
-  EXPECT_EQ(batchLimiter->stats().pending, 0);
-  batchPromise.setValue(std::vector<RPCResponse>(1));
-  EXPECT_EQ(batchLimiter->stats().pending, 0);
-}
+  // The completion callback ran inline, so the count is live before the driver
+  // polls the flush.
+  const auto snapshot = state_->operatorSnapshot();
+  EXPECT_EQ(snapshot.numBatchOverloadedAttempts, 5);
+  EXPECT_EQ(snapshot.numOverloadedAttempts, 0);
+  EXPECT_EQ(snapshot.numSuccessesAfterOverload, 0);
+  std::optional<RPCState::ReadyBatch> readyBatch;
+  waitFor([&]() {
+    readyBatch = state_->tryPollReady();
+    return readyBatch.has_value();
+  });
+  ASSERT_TRUE(readyBatch.has_value());
+  EXPECT_FALSE(readyBatch->sharedOverloadHandled);
+  EXPECT_EQ(limiter->stats().limitMilli, 2'000);
 
-TEST_F(RPCStateTest, closeReleasesReadyBatchAndIgnoresLateBatch) {
-  auto root = memory::memoryManager()->addRootPool("rpcBatchCloseAccounting");
-  auto pool = root->addLeafChild("leaf");
-  const auto baseline = pool->usedBytes();
-
-  auto state = std::make_shared<RPCState>(pool);
-  state->setStreamingMode(RPCStreamingMode::kBatch);
-  auto [readyPromise, readyFuture] =
-      folly::makePromiseContract<std::vector<RPCResponse>>();
-  state->addPendingBatch(
-      state, std::move(readyFuture), {}, /*admissionUnits=*/1);
-  std::vector<RPCResponse> readyResponses(1);
-  readyResponses[0].setPayload(makeTextPayload(std::string(4096, 'x')));
-  readyPromise.setValue(std::move(readyResponses));
-  waitFor(
-      [&]() { return state->operatorSnapshot().numCompletionsSignaled == 1; });
-  EXPECT_GT(pool->usedBytes(), baseline);
-
-  state->close();
-  EXPECT_EQ(pool->usedBytes(), baseline);
-
-  auto lateState = std::make_shared<RPCState>(pool);
-  lateState->setStreamingMode(RPCStreamingMode::kBatch);
   auto [latePromise, lateFuture] =
       folly::makePromiseContract<std::vector<RPCResponse>>();
-  lateState->addPendingBatch(
-      lateState, std::move(lateFuture), {}, /*admissionUnits=*/1);
-  lateState->close();
-  std::vector<RPCResponse> lateResponses(1);
-  lateResponses[0].setPayload(makeTextPayload(std::string(4096, 'y')));
+  state_->addPendingBatch(
+      state_, std::move(lateFuture), {}, /*admissionUnits=*/1);
+  state_->close();
+  std::vector<RPCResponse> lateResponses;
+  lateResponses.push_back(RPCResponse::ok(2, makeTextPayload("late answer")));
+  lateResponses.back().numOverloadedAttempts = 4;
   latePromise.setValue(std::move(lateResponses));
-  waitFor([&]() {
-    return lateState->operatorSnapshot().numCompletionsSignaled == 1;
-  });
-  EXPECT_EQ(pool->usedBytes(), baseline);
+  const auto afterClose = state_->operatorSnapshot();
+  EXPECT_EQ(afterClose.numBatchOverloadedAttempts, 5);
+  EXPECT_EQ(afterClose.numCompletionsSignaled, 1);
+}
+
+constexpr RPCStreamingMode kStreamingModes[] = {
+    RPCStreamingMode::kPerRow,
+    RPCStreamingMode::kBatch};
+
+// Registers one request and returns a callable that completes its future.
+folly::Function<void(folly::Try<RPCResponse>)> addPendingRequest(
+    const std::shared_ptr<RPCState>& state,
+    RPCStreamingMode mode,
+    std::shared_ptr<RPCRateLimiter::AdmissionLease> admissionLease = nullptr) {
+  state->setStreamingMode(mode);
+  const RPCState::RowLocation location{0, 0};
+  if (mode == RPCStreamingMode::kPerRow) {
+    auto [promise, future] = folly::makePromiseContract<RPCResponse>();
+    state->addPendingRow(
+        state, 0, location, std::move(future), std::move(admissionLease));
+    return
+        [promise = std::move(promise)](folly::Try<RPCResponse> result) mutable {
+          promise.setTry(std::move(result));
+        };
+  }
+
+  auto [promise, future] =
+      folly::makePromiseContract<std::vector<RPCResponse>>();
+  state->addPendingBatch(
+      state,
+      std::move(future),
+      {location},
+      /*admissionUnits=*/1,
+      std::move(admissionLease));
+  return
+      [promise = std::move(promise)](folly::Try<RPCResponse> result) mutable {
+        if (result.hasException()) {
+          promise.setException(std::move(result).exception());
+          return;
+        }
+        std::vector<RPCResponse> responses;
+        responses.push_back(std::move(result).value());
+        promise.setValue(std::move(responses));
+      };
+}
+
+folly::Try<RPCResponse> makeCompletion(bool fail) {
+  if (fail) {
+    return folly::Try<RPCResponse>{
+        folly::make_exception_wrapper<std::runtime_error>("RPC failed")};
+  }
+  return folly::Try{
+      RPCResponse::ok(/*rowId=*/0, makeTextPayload(std::string(4'096, 'x')))};
+}
+
+TEST_F(RPCStateTest, closeReleasesQueuedPayloadAndIgnoresLateCompletion) {
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    auto root = memory::memoryManager()->addRootPool("rpcCloseAccounting");
+    auto pool = root->addLeafChild("leaf");
+    const auto baseline = pool->usedBytes();
+
+    auto state = std::make_shared<RPCState>(pool);
+    auto complete = addPendingRequest(state, mode);
+    complete(makeCompletion(/*fail=*/false));
+    waitFor([&]() {
+      return state->operatorSnapshot().numCompletionsSignaled == 1;
+    });
+    EXPECT_GT(pool->usedBytes(), baseline);
+
+    state->close();
+    EXPECT_EQ(pool->usedBytes(), baseline);
+    state->close();
+
+    for (const bool fail : {false, true}) {
+      SCOPED_TRACE(fail);
+      auto lateState = std::make_shared<RPCState>(pool);
+      auto completeLate = addPendingRequest(lateState, mode);
+      lateState->close();
+      EXPECT_EQ(lateState->numInFlight(), 0);
+      completeLate(makeCompletion(fail));
+      EXPECT_EQ(lateState->operatorSnapshot().numCompletionsSignaled, 0);
+      EXPECT_EQ(pool->usedBytes(), baseline);
+    }
+  }
+}
+
+TEST_F(RPCStateTest, closeReleasesState) {
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    for (const bool fail : {false, true}) {
+      SCOPED_TRACE(fail);
+      auto root = memory::memoryManager()->addRootPool();
+      auto pool = root->addLeafChild("rpc");
+      std::weak_ptr<memory::MemoryPool> weakPool = root;
+
+      auto state = std::make_shared<RPCState>(pool);
+      auto complete = addPendingRequest(state, mode);
+      std::weak_ptr<RPCState> weakState = state;
+
+      state->close();
+      state.reset();
+      pool.reset();
+      root.reset();
+      EXPECT_TRUE(weakState.expired());
+      EXPECT_TRUE(weakPool.expired());
+
+      complete(makeCompletion(fail));
+    }
+  }
+}
+
+TEST_F(RPCStateTest, closeReleasesAdmission) {
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    auto limiter = std::make_shared<RPCRateLimiter>("test.close");
+    limiter->configure(RPCRateLimiter::Config{.ceiling = 1});
+    auto tokens = limiter->tryAcquireUpTo(1);
+    ASSERT_EQ(tokens.size(), 1);
+
+    auto state = std::make_shared<RPCState>(testPool());
+    auto complete =
+        addPendingRequest(state, mode, limiter->makeLease(std::move(tokens)));
+    ASSERT_EQ(limiter->stats().pending, 1);
+
+    state->close();
+    EXPECT_EQ(limiter->stats().pending, 0);
+    complete(makeCompletion(/*fail=*/false));
+    EXPECT_EQ(state->numInFlight(), 0);
+    EXPECT_EQ(limiter->stats().pending, 0);
+  }
 }
 
 TEST_F(RPCStateTest, payloadAccountingFailureFailsTheQuery) {
@@ -994,66 +1719,35 @@ TEST_F(RPCStateTest, claimedChargeOutlivesStateCloseWithoutDoubleFree) {
   EXPECT_EQ(pool->usedBytes(), 0);
 }
 
-TEST_F(RPCStateTest, closeRacingRowCompletionLeavesNoCharge) {
+TEST_F(RPCStateTest, closeRacingCompletionLeavesNoCharge) {
   auto root = memory::memoryManager()->addRootPool("rpcCloseRaceAccounting");
   auto pool = root->addLeafChild("leaf");
   const auto baseline = pool->usedBytes();
 
-  for (int32_t i = 0; i < 100; ++i) {
-    auto state = std::make_shared<RPCState>(pool);
-    state->setStreamingMode(RPCStreamingMode::kPerRow);
-    auto [promise, future] = folly::makePromiseContract<RPCResponse>();
-    state->addPendingRow(
-        state, i, RPCState::RowLocation{0, i}, std::move(future));
+  for (const auto mode : kStreamingModes) {
+    SCOPED_TRACE(mode == RPCStreamingMode::kPerRow ? "per-row" : "batch");
+    for (int32_t i = 0; i < 100; ++i) {
+      SCOPED_TRACE(i);
+      auto state = std::make_shared<RPCState>(pool);
+      auto complete = addPendingRequest(state, mode);
 
-    std::atomic<bool> start{false};
-    // Moved into an init-capture rather than captured by reference: a
-    // structured binding cannot be captured before Clang 16.
-    std::thread completer([&start, p = std::move(promise)]() mutable {
-      while (!start.load(std::memory_order_acquire)) {
-      }
-      RPCResponse response;
-      response.setPayload(makeTextPayload(std::string(4096, 'x')));
-      p.setValue(std::move(response));
-    });
-    start.store(true, std::memory_order_release);
-    state->close();
-    completer.join();
-    waitFor([&]() { return state->numInFlight() == 0; });
-    EXPECT_EQ(pool->usedBytes(), baseline) << "iteration " << i;
-  }
-}
-
-TEST_F(RPCStateTest, closeRacingBatchCompletionLeavesNoCharge) {
-  auto root =
-      memory::memoryManager()->addRootPool("rpcBatchCloseRaceAccounting");
-  auto pool = root->addLeafChild("leaf");
-  const auto baseline = pool->usedBytes();
-
-  for (int32_t i = 0; i < 100; ++i) {
-    auto state = std::make_shared<RPCState>(pool);
-    state->setStreamingMode(RPCStreamingMode::kBatch);
-    auto [promise, future] =
-        folly::makePromiseContract<std::vector<RPCResponse>>();
-    state->addPendingBatch(state, std::move(future), {}, /*admissionUnits=*/1);
-
-    std::atomic<bool> start{false};
-    // Moved into an init-capture rather than captured by reference: a
-    // structured binding cannot be captured before Clang 16.
-    std::thread completer([&start, p = std::move(promise)]() mutable {
-      while (!start.load(std::memory_order_acquire)) {
-      }
-      std::vector<RPCResponse> responses(1);
-      responses[0].setPayload(makeTextPayload(std::string(4096, 'x')));
-      p.setValue(std::move(responses));
-    });
-    start.store(true, std::memory_order_release);
-    state->close();
-    completer.join();
-    waitFor([&]() {
-      return state->operatorSnapshot().numCompletionsSignaled == 1;
-    });
-    EXPECT_EQ(pool->usedBytes(), baseline) << "iteration " << i;
+      std::atomic<bool> start{false};
+      std::thread completer([&start, &complete]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        complete(makeCompletion(/*fail=*/false));
+      });
+      start.store(true, std::memory_order_release);
+      state->close();
+      const auto afterClose = state->operatorSnapshot();
+      completer.join();
+      const auto afterCompletion = state->operatorSnapshot();
+      EXPECT_EQ(afterCompletion.inFlight, 0);
+      EXPECT_EQ(
+          afterCompletion.numCompletionsSignaled,
+          afterClose.numCompletionsSignaled);
+      EXPECT_EQ(pool->usedBytes(), baseline);
+    }
   }
 }
 

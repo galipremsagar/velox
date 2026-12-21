@@ -17,6 +17,7 @@
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 #include "velox/vector/FlatMapVector.h"
+#include "velox/vector/tests/utils/VectorAssertions.h"
 
 namespace facebook::velox::test {
 
@@ -65,6 +66,19 @@ VectorPtr VectorTestBase::wrapInDictionary(
       indices, indices->size() / sizeof(vector_size_t), vector);
 }
 
+RowVectorPtr VectorTestBase::makeNamedRowVector(
+    const std::vector<std::pair<std::string, VectorPtr>>& children) {
+  std::vector<std::string> names;
+  std::vector<VectorPtr> vectors;
+  names.reserve(children.size());
+  vectors.reserve(children.size());
+  for (const auto& [name, child] : children) {
+    names.push_back(name);
+    vectors.push_back(child);
+  }
+  return makeRowVector(names, vectors);
+}
+
 BufferPtr VectorTestBase::makeOddIndices(vector_size_t size) {
   return makeIndices(size, [](vector_size_t i) { return 2 * i + 1; });
 }
@@ -90,6 +104,14 @@ BufferPtr VectorTestBase::makeIndices(
     rawIndices[i] = indices[i];
   }
   return indicesBuffer;
+}
+
+// static
+BufferPtr VectorTestBase::makeBufferView(std::span<const std::byte> bytes) {
+  return BufferView<NoopReleaser>::create(
+      reinterpret_cast<const uint8_t*>(bytes.data()),
+      bytes.size(),
+      NoopReleaser{});
 }
 
 BufferPtr VectorTestBase::makeNulls(
@@ -147,32 +169,14 @@ VectorPtr VectorTestBase::asArray(VectorPtr elements) {
 }
 
 void assertEqualVectors(const VectorPtr& expected, const VectorPtr& actual) {
-  ASSERT_EQ(expected->size(), actual->size());
-  ASSERT_TRUE(expected->type()->equivalent(*actual->type()))
-      << "Expected " << expected->type()->toString() << ", but got "
-      << actual->type()->toString();
-  for (auto i = 0; i < expected->size(); i++) {
-    ASSERT_TRUE(expected->equalValueAt(actual.get(), i, i))
-        << "at " << i << ": expected " << expected->toString(i) << ", but got "
-        << actual->toString(i);
-  }
+  VectorAssertions::equal(expected, actual);
 }
 
 void assertEqualVectors(
     const VectorPtr& expected,
     const VectorPtr& actual,
     const SelectivityVector& rowsToCompare) {
-  ASSERT_LE(rowsToCompare.end(), actual->size())
-      << "Vectors should at least have the required amount of rows that need "
-         "to be verified.";
-  ASSERT_TRUE(expected->type()->equivalent(*actual->type()))
-      << "Expected " << expected->type()->toString() << ", but got "
-      << actual->type()->toString();
-  rowsToCompare.applyToSelected([&](vector_size_t i) {
-    ASSERT_TRUE(expected->equalValueAt(actual.get(), i, i))
-        << "at " << i << ": expected " << expected->toString(i) << ", but got "
-        << actual->toString(i);
-  });
+  VectorAssertions::equal(expected, actual, rowsToCompare);
 }
 
 void assertCopyableVector(const VectorPtr& vector) {

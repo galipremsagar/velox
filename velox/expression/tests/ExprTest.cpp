@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
+#include <gmock/gmock.h>
 #include <cstdint>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <vector>
 #include "glog/logging.h"
@@ -25,11 +27,13 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/core/Expressions.h"
+#include "velox/exec/tests/utils/ExpressionBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/expression/CoalesceExpr.h"
 #include "velox/expression/ConjunctExpr.h"
 #include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
+#include "velox/expression/FieldReference.h"
 #include "velox/expression/SwitchExpr.h"
 #include "velox/functions/Udf.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -49,6 +53,16 @@ using namespace facebook::velox::common::testutil;
 
 namespace facebook::velox::test {
 namespace {
+// Asserts that '_expression' throws a VeloxException and passes it to
+// '_check', a callable that takes 'const VeloxException&'.
+#define ASSERT_VELOX_EXCEPTION(_expression, _check) \
+  try {                                             \
+    static_cast<void>(_expression);                 \
+    FAIL() << "Expected an exception";              \
+  } catch (const VeloxException& e) {               \
+    _check(e);                                      \
+  }
+
 class ExprTest : public testing::Test, public VectorTestBase {
  protected:
   static void SetUpTestCase() {
@@ -83,6 +97,27 @@ class ExprTest : public testing::Test, public VectorTestBase {
     auto untyped = parse::DuckSqlExpressionsParser(options_).parseExpr(text);
     return core::Expressions::inferTypes(
         untyped, rowType, lambdaInputTypes, execCtx_->pool(), nullptr);
+  }
+
+  // Returns lhs + rhs, typed as 'lhs'.
+  static core::TypedExprPtr plus(
+      const core::TypedExprPtr& lhs,
+      const core::TypedExprPtr& rhs) {
+    return std::make_shared<core::CallTypedExpr>(lhs->type(), "plus", lhs, rhs);
+  }
+
+  // Returns 'expr' nested 'depth' times as (e + e) + e, where all three e are
+  // the same node:
+  //  - depth 1: (x + x) + x
+  //  - depth 2: (y + y) + y, where y is the depth-1 result
+  //  - and so on.
+  // The result adds 2 * depth nodes to 'expr', while 'expr' appears 3^depth
+  // times when printed as a tree.
+  static core::TypedExprPtr makeDeepDag(core::TypedExprPtr expr, int depth) {
+    for (auto i = 0; i < depth; ++i) {
+      expr = plus(plus(expr, expr), expr);
+    }
+    return expr;
   }
 
   std::vector<core::TypedExprPtr> parseMultipleExpression(
@@ -354,60 +389,52 @@ class ExprTest : public testing::Test, public VectorTestBase {
     return sql;
   }
 
-  std::exception_ptr assertError(
-      const std::string& expression,
-      const VectorPtr& input,
-      const std::string& context,
-      const std::string& additionalContext,
-      const std::string& message) {
-    try {
-      evaluate(expression, makeRowVector({input}));
-      EXPECT_TRUE(false) << "Expected an error";
-    } catch (VeloxException& e) {
+  // Returns a check for ASSERT_VELOX_EXCEPTION: the exception has 'context',
+  // 'additionalContext' and 'message'. Contexts are compared without the path
+  // of any saved input.
+  auto errorWith(
+      std::string context,
+      std::string additionalContext,
+      std::string message) {
+    return [this,
+            context = std::move(context),
+            additionalContext = std::move(additionalContext),
+            message = std::move(message)](const VeloxException& e) {
       EXPECT_EQ(context, trimInputPath(e.context()));
       EXPECT_EQ(additionalContext, trimInputPath(e.additionalContext()));
       EXPECT_EQ(message, e.message());
-      return e.wrappedException();
-    }
-    return nullptr;
+    };
   }
 
   void assertErrorSimplified(
       const std::string& expression,
       const VectorPtr& input,
       const std::string& message) {
-    try {
-      auto inputVector = makeRowVector({input});
-      auto exprSetSimplified = compileExpression<exec::ExprSetSimplified>(
-          expression, asRowType(inputVector->type()));
-      evaluate<exec::ExprSetSimplified>(exprSetSimplified.get(), inputVector);
-      ASSERT_TRUE(false) << "Expected an error";
-    } catch (VeloxException& e) {
-      ASSERT_EQ(message, e.message());
-    }
-  }
-
-  std::exception_ptr assertWrappedException(
-      const std::string& expression,
-      const VectorPtr& input,
-      const std::string& context,
-      const std::string& additionalContext,
-      const std::string& message) {
-    try {
-      evaluate(expression, makeRowVector({input}));
-      EXPECT_TRUE(false) << "Expected an error";
-    } catch (VeloxException& e) {
-      EXPECT_EQ(context, trimInputPath(e.context()));
-      EXPECT_EQ(additionalContext, trimInputPath(e.additionalContext()));
-      EXPECT_EQ(message, e.message());
-      return e.wrappedException();
-    }
-
-    return nullptr;
+    auto inputVector = makeRowVector({input});
+    VELOX_ASSERT_THROW(
+        evaluate<exec::ExprSetSimplified>(
+            compileExpression<exec::ExprSetSimplified>(
+                expression, asRowType(inputVector->type()))
+                .get(),
+            inputVector),
+        message);
   }
 
   void testToSql(const std::string& expression, const RowTypePtr& rowType) {
-    auto exprSet = compileExpression(expression, rowType);
+    testToSql(compileExpression(expression, rowType), rowType);
+  }
+
+  void testToSql(const core::ExprPtr& expression, const RowTypePtr& rowType) {
+    testToSql(
+        compileExpression(
+            core::Expressions::inferTypes(
+                expression, rowType, execCtx_->pool())),
+        rowType);
+  }
+
+  void testToSql(
+      const std::unique_ptr<exec::ExprSet>& exprSet,
+      const RowTypePtr& rowType) {
     auto sql = exprSet->expr(0)->toSql();
     auto copy = compileExpression(sql, rowType);
     ASSERT_EQ(
@@ -520,7 +547,7 @@ TEST_P(ParameterizedExprTest, constant) {
   auto constant = constExpr->value()->as<ConstantVector<int64_t>>()->valueAt(0);
   EXPECT_EQ(10, constant);
 
-  exprSet = compileExpression("a * (1 + 2 + 3)", ROW({"a"}, {BIGINT()}));
+  exprSet = compileExpression("a * (1 + 2 + 3)", ROW("a", BIGINT()));
   ASSERT_EQ(2, exprSet->expr(0)->inputs().size());
   constExpr =
       dynamic_cast<exec::ConstantExpr*>(exprSet->expr(0)->inputs()[1].get());
@@ -539,13 +566,7 @@ TEST_P(ParameterizedExprTest, constantNull) {
   auto nullConstant = std::make_shared<core::ConstantTypedExpr>(
       INTEGER(), variant::null(TypeKind::INTEGER));
 
-  // Builds the following expression: "plus(c0, plus(c0, null))"
-  auto expression = std::make_shared<core::CallTypedExpr>(
-      INTEGER(),
-      "plus",
-      inputExpr,
-      std::make_shared<core::CallTypedExpr>(
-          INTEGER(), "plus", inputExpr, nullConstant));
+  auto expression = plus(inputExpr, plus(inputExpr, nullConstant));
 
   // Execute it and check it returns all null results.
   auto vector = makeNullableFlatVector<int32_t>({1, std::nullopt, 3});
@@ -1632,10 +1653,10 @@ TEST_P(ParameterizedExprTest, opaque) {
 TEST_P(ParameterizedExprTest, switchExpr) {
   vector_size_t size = 1'000;
   auto vector = makeRowVector(
-      {makeFlatVector<int32_t>(size, [](auto row) { return row; }),
-       makeFlatVector<int32_t>(
+      {makeFlatVector<int64_t>(size, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(
            size, [](auto row) { return row; }, nullEvery(5)),
-       makeConstant<int32_t>(0, size)});
+       makeConstant<int64_t>(0, size)});
 
   auto result =
       evaluate("case c0 when 7 then 1 when 11 then 2 else 0 end", vector);
@@ -1741,20 +1762,15 @@ TEST_P(ParameterizedExprTest, switchExpr) {
   assertEqualVectors(expected, result);
 }
 
-// Simple CASE expressions with an explicit subject are now routed through
-// CaseExpr (emitted as "case" by parseCaseExpr).  CaseExpr evaluates
-// the subject exactly once per row and reuses the cached vector for each WHEN
-// comparison via the pre-resolved 'eq' VectorFunction.
-
 TEST_P(ParameterizedExprTest, caseExprBasic) {
   // Verify correct value matching and null propagation for a simple CASE with
   // a deterministic column subject.
   vector_size_t size = 1'000;
   auto vector = makeRowVector(
-      {makeFlatVector<int32_t>(size, [](auto row) { return row % 3; }),
-       makeFlatVector<int32_t>(
+      {makeFlatVector<int64_t>(size, [](auto row) { return row % 3; }),
+       makeFlatVector<int64_t>(
            size, [](auto row) { return row % 3; }, nullEvery(5)),
-       makeConstant<int32_t>(0, size)});
+       makeConstant<int64_t>(0, size)});
 
   // Basic matching.
   auto result =
@@ -1799,6 +1815,15 @@ TEST_P(ParameterizedExprTest, caseExprBasic) {
   assertEqualVectors(expected, result);
 }
 
+TEST_P(ParameterizedExprTest, caseExprNestedNulls) {
+  const auto input = makeRowVector(
+      {makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]", "[2]"}),
+       makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]", "[3]"})});
+  assertEqualVectors(
+      makeFlatVector<int64_t>({0, 0, 1, 2}),
+      evaluate("case c0 when c1 then 1 when c0 then 2 else 0 end", input));
+}
+
 TEST_P(ParameterizedExprTest, caseExprNonConstantThen) {
   // THEN clauses that reference input columns (not constants).
   vector_size_t size = 1'000;
@@ -1833,7 +1858,7 @@ TEST_P(ParameterizedExprTest, caseExprRandSubjectEvaluatedOnce) {
       {makeFlatVector<int64_t>(size, [](auto row) { return row; })});
 
   auto result = evaluate(
-      "case cast(floor(rand() * 3.0) as integer)"
+      "case cast(floor(rand() * 3.0) as bigint)"
       " when 0 then 0"
       " when 1 then 1"
       " when 2 then 2"
@@ -1858,7 +1883,7 @@ TEST_P(ParameterizedExprTest, caseExprWhenNullNeverMatches) {
   // so WHEN NULL never matches any row — including rows where the subject
   // itself is null.  The value 3 (THEN result of WHEN NULL) must never appear.
   vector_size_t size = 1'000;
-  auto vector = makeRowVector({makeFlatVector<int32_t>(
+  auto vector = makeRowVector({makeFlatVector<int64_t>(
       size, [](auto row) { return row % 3; }, nullEvery(5))});
 
   auto result = evaluate(
@@ -1866,7 +1891,7 @@ TEST_P(ParameterizedExprTest, caseExprWhenNullNeverMatches) {
       " when 0 then 0"
       " when 1 then 1"
       " when 2 then 2"
-      " when null then 3"
+      " when cast(null as bigint) then 3"
       " end",
       vector);
 
@@ -1889,7 +1914,15 @@ TEST_P(ParameterizedExprTest, caseExprWhenNullNeverMatches) {
 }
 
 TEST_P(ParameterizedExprTest, caseExprSanityChecks) {
-  auto vector = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
+  auto vector = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+
+  // A later WHEN must also match the subject during type resolution.
+  VELOX_ASSERT_THROW(
+      parseExpression(
+          "case c0 when 7 then 1 when cast(11 as integer) then 2 end",
+          ROW("c0", BIGINT())),
+      "All WHEN values must have the same type as the subject. "
+      "Expected BIGINT, got INTEGER.");
 
   // Then clauses have different types.
   VELOX_ASSERT_THROW(
@@ -2144,7 +2177,7 @@ TEST_P(ParameterizedExprTest, switchPropagatesNullsAllThenClauses) {
       "case when c0 = 1 then c0 + 10 "
       "when c0 = 2 then c0 + 20 "
       "when c0 is null then coalesce(c0, cast(0 as bigint)) end",
-      ROW({"c0"}, {BIGINT()}));
+      ROW("c0", BIGINT()));
   EXPECT_FALSE(propagatesNulls(typedExpr));
 }
 
@@ -2489,11 +2522,11 @@ TEST_P(ParameterizedExprTest, rewriteInputs) {
     auto alpha =
         std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "alpha");
     auto expr = parseExpression(
-        "(a + b) * 2.1", ROW({"a", "b"}, {INTEGER(), DOUBLE()}));
+        "(a + b) * 2.1", ROW({{"a", INTEGER()}, {"b", DOUBLE()}}));
     expr = expr->rewriteInputNames({{"a", alpha}});
 
     auto expectedExpr = parseExpression(
-        "(alpha + b) * 2.1", ROW({"alpha", "b"}, {INTEGER(), DOUBLE()}));
+        "(alpha + b) * 2.1", ROW({{"alpha", INTEGER()}, {"b", DOUBLE()}}));
     ASSERT_EQ(*expectedExpr, *expr);
   }
 
@@ -2503,12 +2536,12 @@ TEST_P(ParameterizedExprTest, rewriteInputs) {
         std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "alpha");
     auto beta = std::make_shared<core::FieldAccessTypedExpr>(DOUBLE(), "beta");
     auto expr = parseExpression(
-        "a + b * c", ROW({"a", "b", "c"}, {INTEGER(), DOUBLE(), DOUBLE()}));
+        "a + b * c", ROW({{"a", INTEGER()}, {"b", DOUBLE()}, {"c", DOUBLE()}}));
     expr = expr->rewriteInputNames({{"a", alpha}, {"b", beta}});
 
     auto expectedExpr = parseExpression(
         "alpha + beta * c",
-        ROW({"alpha", "beta", "c"}, {INTEGER(), DOUBLE(), DOUBLE()}));
+        ROW({{"alpha", INTEGER()}, {"beta", DOUBLE()}, {"c", DOUBLE()}}));
     ASSERT_EQ(*expectedExpr, *expr);
   }
 
@@ -2516,12 +2549,11 @@ TEST_P(ParameterizedExprTest, rewriteInputs) {
   {
     auto alpha =
         std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "alpha");
-    auto expr =
-        parseExpression("i -> i * a", ROW({"a"}, {INTEGER()}), {INTEGER()});
+    auto expr = parseExpression("i -> i * a", ROW("a", INTEGER()), {INTEGER()});
     expr = expr->rewriteInputNames({{"a", alpha}});
 
-    auto expectedExpr = parseExpression(
-        "i -> i * alpha", ROW({"alpha"}, {INTEGER()}), {INTEGER()});
+    auto expectedExpr =
+        parseExpression("i -> i * alpha", ROW("alpha", INTEGER()), {INTEGER()});
     ASSERT_EQ(*expectedExpr, *expr);
   }
 
@@ -2530,11 +2562,11 @@ TEST_P(ParameterizedExprTest, rewriteInputs) {
     auto alpha =
         std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "alpha");
     auto expr = parseExpression(
-        "i -> i * b.a", ROW({"b"}, {ROW({"a"}, {INTEGER()})}), {INTEGER()});
+        "i -> i * b.a", ROW("b", ROW("a", INTEGER())), {INTEGER()});
     expr = expr->rewriteInputNames({{"a", alpha}});
 
     auto expectedExpr = parseExpression(
-        "i -> i * b.a", ROW({"b"}, {ROW({"a"}, {INTEGER()})}), {INTEGER()});
+        "i -> i * b.a", ROW("b", ROW("a", INTEGER())), {INTEGER()});
     ASSERT_EQ(*expectedExpr, *expr);
   }
 }
@@ -2551,7 +2583,7 @@ TEST_F(ExprTest, memo) {
   auto evenIndices = makeIndices(100, [](auto row) { return 8 + row * 2; });
   auto oddIndices = makeIndices(100, [](auto row) { return 9 + row * 2; });
 
-  auto rowType = ROW({"c0"}, {base->type()});
+  auto rowType = ROW("c0", base->type());
   auto exprSet = compileExpression("c0[1] = 1", rowType);
 
   auto [result, stats] = evaluateWithStats(
@@ -2622,7 +2654,7 @@ TEST_P(ParameterizedExprTest, memoNulls) {
   BufferPtr nulls =
       AlignedBuffer::allocate<bool>(5, execCtx_->pool(), bits::kNull);
 
-  auto rowType = ROW({"c0"}, {base->type()});
+  auto rowType = ROW("c0", base->type());
   auto exprSet = compileExpression("STRPOS(c0, 'abc') >= 0", rowType);
 
   auto result = evaluate(
@@ -2661,7 +2693,7 @@ TEST_P(ParameterizedExprTest, peelNulls) {
   auto c0Indices = makeIndices(5, [](auto row) { return row; });
   auto c1Indices = makeIndices(5, [](auto row) { return row; });
 
-  auto rowType = ROW({"c0", "c1"}, {c0->type(), c1->type()});
+  auto rowType = ROW({{"c0", c0->type()}, {"c1", c1->type()}});
   // This expression is very deliberately written this way.
   // REGEXP_EXTRACT will return null for all but row 2, it is important we
   // get nulls and non-nulls so applyRows and rows will be distinct.
@@ -2891,124 +2923,133 @@ TEST_P(ParameterizedExprTest, exceptionContext) {
   FLAGS_velox_save_input_on_expression_any_failure_path = "";
   FLAGS_velox_save_input_on_expression_system_failure_path = "";
 
-  try {
-    evaluate("always_throws(c0) + c1", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("always_throws(c0)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(always_throws(c0), c1)",
-        e.additionalContext());
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("always_throws(c0) + c1", data), [&](const VeloxException& e) {
+        ASSERT_EQ("always_throws(c0)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(always_throws(c0), c1)",
+            e.additionalContext());
+      });
 
-  try {
-    evaluate("c0 + (c0 + c1) % 0", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
-        e.additionalContext());
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("c0 + (c0 + c1) % 0", data), [&](const VeloxException& e) {
+        ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
+            e.additionalContext());
+      });
 
-  try {
-    evaluate("c0 + (c1 % 0)", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("mod(cast((c1) as BIGINT), 0:BIGINT)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((c1) as BIGINT), 0:BIGINT))",
-        e.additionalContext());
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("c0 + (c1 % 0)", data), [&](const VeloxException& e) {
+        ASSERT_EQ("mod(cast((c1) as BIGINT), 0:BIGINT)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((c1) as BIGINT), 0:BIGINT))",
+            e.additionalContext());
+      });
 
   // Enable saving vector and expression SQL for system errors only.
   auto tempDirectory = TempDirectoryPath::create();
   FLAGS_velox_save_input_on_expression_system_failure_path =
       tempDirectory->getPath();
 
-  try {
-    evaluate("runtime_error(c0) + c1", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("runtime_error(c0)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(runtime_error(c0), c1)",
-        trimInputPath(e.additionalContext()));
-    verifyDataAndSqlPaths(e, data);
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("runtime_error(c0) + c1", data), [&](const VeloxException& e) {
+        ASSERT_EQ("runtime_error(c0)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(runtime_error(c0), c1)",
+            trimInputPath(e.additionalContext()));
+        verifyDataAndSqlPaths(e, data);
+      });
 
-  try {
-    evaluate("c0 + (c0 + c1) % 0", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
-        e.additionalContext())
-        << e.errorSource();
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("c0 + (c0 + c1) % 0", data), [&](const VeloxException& e) {
+        ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
+            e.additionalContext())
+            << e.errorSource();
+      });
 
-  try {
-    evaluate("c0 + (c0 + c1) % 0", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
-        e.additionalContext());
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("c0 + (c0 + c1) % 0", data), [&](const VeloxException& e) {
+        ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
+            e.additionalContext());
+      });
 
   // Enable saving vector and expression SQL for all errors.
   FLAGS_velox_save_input_on_expression_any_failure_path =
       tempDirectory->getPath();
   FLAGS_velox_save_input_on_expression_system_failure_path = "";
 
-  try {
-    evaluate("always_throws(c0) + c1", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("always_throws(c0)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(always_throws(c0), c1)",
-        trimInputPath(e.additionalContext()));
-    verifyDataAndSqlPaths(e, data);
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("always_throws(c0) + c1", data), [&](const VeloxException& e) {
+        ASSERT_EQ("always_throws(c0)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(always_throws(c0), c1)",
+            trimInputPath(e.additionalContext()));
+        verifyDataAndSqlPaths(e, data);
+      });
 
-  try {
-    evaluate("c0 + (c0 + c1) % 0", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
-        trimInputPath(e.additionalContext()));
-    verifyDataAndSqlPaths(e, data);
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("c0 + (c0 + c1) % 0", data), [&](const VeloxException& e) {
+        ASSERT_EQ("mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((plus(c0, c1)) as BIGINT), 0:BIGINT))",
+            trimInputPath(e.additionalContext()));
+        verifyDataAndSqlPaths(e, data);
+      });
 
-  try {
-    evaluate("c0 + (c1 % 0)", data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("mod(cast((c1) as BIGINT), 0:BIGINT)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((c1) as BIGINT), 0:BIGINT))",
-        trimInputPath(e.additionalContext()));
-    verifyDataAndSqlPaths(e, data);
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("c0 + (c1 % 0)", data), [&](const VeloxException& e) {
+        ASSERT_EQ("mod(cast((c1) as BIGINT), 0:BIGINT)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((c1) as BIGINT), 0:BIGINT))",
+            trimInputPath(e.additionalContext()));
+        verifyDataAndSqlPaths(e, data);
+      });
 
-  try {
-    evaluateMultiple({"c0 + (c1 % 0)", "c0 + c1"}, data);
-    FAIL() << "Expected an exception";
-  } catch (const VeloxException& e) {
-    ASSERT_EQ("mod(cast((c1) as BIGINT), 0:BIGINT)", e.context());
-    ASSERT_EQ(
-        "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((c1) as BIGINT), 0:BIGINT))",
-        trimInputPath(e.additionalContext()));
-    verifyDataAndSqlPaths(e, data);
-  }
+  ASSERT_VELOX_EXCEPTION(
+      evaluateMultiple({"c0 + (c1 % 0)", "c0 + c1"}, data),
+      [&](const VeloxException& e) {
+        ASSERT_EQ("mod(cast((c1) as BIGINT), 0:BIGINT)", e.context());
+        ASSERT_EQ(
+            "Top-level Expression: plus(cast((c0) as BIGINT), mod(cast((c1) as BIGINT), 0:BIGINT))",
+            trimInputPath(e.additionalContext()));
+        verifyDataAndSqlPaths(e, data);
+      });
 }
 
 // Test that custom owner is included in exception context.
+// The error context names the top-level expression with each shared
+// subexpression written out once.
+TEST_P(ParameterizedExprTest, sharedExceptionContext) {
+  registerFunction<TestingAlwaysThrowsFunction, int32_t, int32_t>(
+      {"always_throws"});
+  FLAGS_velox_save_input_on_expression_any_failure_path = "";
+  FLAGS_velox_save_input_on_expression_system_failure_path = "";
+
+  const auto data = makeRowVector({makeFlatVector<int32_t>({1, 2, 3})});
+  const auto leaf =
+      parseExpression("always_throws(c0)", asRowType(data->type()));
+
+  {
+    exec::ExprSet exprSet({makeDeepDag(leaf, 1)}, execCtx_.get());
+    ASSERT_VELOX_EXCEPTION(evaluate(&exprSet, data), [](const VeloxException& e) {
+      ASSERT_EQ(
+          "Top-level Expression: plus(plus(always_throws(c0) as #1, #1), #1)",
+          e.additionalContext());
+    });
+  }
+
+  {
+    exec::ExprSet exprSet({makeDeepDag(leaf, 30)}, execCtx_.get());
+    // always_throws fails with an empty message.
+    VELOX_ASSERT_USER_THROW(evaluate(&exprSet, data), "");
+  }
+}
+
 TEST_P(ParameterizedExprTest, exceptionContextWithCustomOwner) {
   auto data = makeFlatVector<int32_t>({1, 2, 3});
 
@@ -3016,19 +3057,19 @@ TEST_P(ParameterizedExprTest, exceptionContextWithCustomOwner) {
   registerFunction<AlwaysThrowsWithCustomOwner, int32_t, int32_t>(
       {"always_throws_custom_owner"});
 
-  assertError(
-      "always_throws_custom_owner(c0)",
-      data,
-      "Owner: custom-owner-team. Top-level Expression: always_throws_custom_owner(c0)",
-      "",
-      "Expected error from custom owner function");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("always_throws_custom_owner(c0)", makeRowVector({data})),
+      errorWith(
+          "Owner: custom-owner-team. Top-level Expression: always_throws_custom_owner(c0)",
+          "",
+          "Expected error from custom owner function"));
 
-  assertError(
-      "always_throws_custom_owner(c0) + 1",
-      data,
-      "Owner: custom-owner-team. Expression: always_throws_custom_owner(c0)",
-      "Top-level Expression: plus(cast((always_throws_custom_owner(c0)) as BIGINT), 1:BIGINT)",
-      "Expected error from custom owner function");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("always_throws_custom_owner(c0) + 1", makeRowVector({data})),
+      errorWith(
+          "Owner: custom-owner-team. Expression: always_throws_custom_owner(c0)",
+          "Top-level Expression: plus(cast((always_throws_custom_owner(c0)) as BIGINT), 1:BIGINT)",
+          "Expected error from custom owner function"));
 
   // Register and test vector function.
   exec::registerVectorFunction(
@@ -3037,19 +3078,20 @@ TEST_P(ParameterizedExprTest, exceptionContextWithCustomOwner) {
       std::make_unique<AlwaysThrowsVectorFunctionWithCustomOwner>(),
       exec::VectorFunctionMetadataBuilder().owner("vector-owner-team").build());
 
-  assertError(
-      "always_throws_vector_custom_owner(c0)",
-      data,
-      "Owner: vector-owner-team. Top-level Expression: always_throws_vector_custom_owner(c0)",
-      "",
-      "Expected error from custom owner vector function");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("always_throws_vector_custom_owner(c0)", makeRowVector({data})),
+      errorWith(
+          "Owner: vector-owner-team. Top-level Expression: always_throws_vector_custom_owner(c0)",
+          "",
+          "Expected error from custom owner vector function"));
 
-  assertError(
-      "always_throws_vector_custom_owner(c0) + 1",
-      data,
-      "Owner: vector-owner-team. Expression: always_throws_vector_custom_owner(c0)",
-      "Top-level Expression: plus(cast((always_throws_vector_custom_owner(c0)) as BIGINT), 1:BIGINT)",
-      "Expected error from custom owner vector function");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "always_throws_vector_custom_owner(c0) + 1", makeRowVector({data})),
+      errorWith(
+          "Owner: vector-owner-team. Expression: always_throws_vector_custom_owner(c0)",
+          "Top-level Expression: plus(cast((always_throws_vector_custom_owner(c0)) as BIGINT), 1:BIGINT)",
+          "Expected error from custom owner vector function"));
 }
 
 namespace {
@@ -3070,21 +3112,29 @@ TEST_P(ParameterizedExprTest, stdExceptionContext) {
   registerFunction<AlwaysThrowsStdExceptionFunction, int64_t, int64_t>(
       {"throw_invalid_argument"});
 
-  auto wrappedEx = assertError(
-      "throw_invalid_argument(c0) + 5",
-      data,
-      "throw_invalid_argument(c0)",
-      "Top-level Expression: plus(throw_invalid_argument(c0), 5:BIGINT)",
-      "This is a test");
-  ASSERT_THROW(std::rethrow_exception(wrappedEx), std::invalid_argument);
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("throw_invalid_argument(c0) + 5", makeRowVector({data})),
+      [&](const VeloxException& e) {
+        errorWith(
+            "throw_invalid_argument(c0)",
+            "Top-level Expression: plus(throw_invalid_argument(c0), 5:BIGINT)",
+            "This is a test")(e);
+        ASSERT_THROW(
+            std::rethrow_exception(e.wrappedException()),
+            std::invalid_argument);
+      });
 
-  wrappedEx = assertError(
-      "throw_invalid_argument(c0 + 5)",
-      data,
-      "Top-level Expression: throw_invalid_argument(plus(c0, 5:BIGINT))",
-      "",
-      "This is a test");
-  ASSERT_THROW(std::rethrow_exception(wrappedEx), std::invalid_argument);
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("throw_invalid_argument(c0 + 5)", makeRowVector({data})),
+      [&](const VeloxException& e) {
+        errorWith(
+            "Top-level Expression: throw_invalid_argument(plus(c0, 5:BIGINT))",
+            "",
+            "This is a test")(e);
+        ASSERT_THROW(
+            std::rethrow_exception(e.wrappedException()),
+            std::invalid_argument);
+      });
 }
 
 /// Verify the output of ConstantExpr::toString().
@@ -3123,10 +3173,10 @@ TEST_F(ExprTest, constantEqualsNullConsistency) {
   auto nonNullBaseVectorToExpr = std::make_shared<core::ConstantTypedExpr>(
       BaseVector::createConstant(VARCHAR(), Variant{"test"}, 1, pool()));
 
-  EXPECT_FALSE(nonNullVariantToExpr->equals(*nullBaseVectorToExpr));
-  EXPECT_FALSE(nullVariantToExpr->equals(*nonNullBaseVectorToExpr));
-  EXPECT_TRUE(nonNullVariantToExpr->equals(*nonNullBaseVectorToExpr));
-  EXPECT_TRUE(nullVariantToExpr->equals(*nullBaseVectorToExpr));
+  EXPECT_FALSE(*nonNullVariantToExpr == *nullBaseVectorToExpr);
+  EXPECT_FALSE(*nullVariantToExpr == *nonNullBaseVectorToExpr);
+  EXPECT_TRUE(*nonNullVariantToExpr == *nonNullBaseVectorToExpr);
+  EXPECT_TRUE(*nullVariantToExpr == *nullBaseVectorToExpr);
 }
 
 // Verify consistency of ConstantTypeExpr::toString/hash/equals APIs. The
@@ -3145,8 +3195,8 @@ TEST_F(ExprTest, constantToStringEqualsHashConsistency) {
 
     EXPECT_EQ(a->toString(), b->toString());
 
-    EXPECT_TRUE(a->equals(*b));
-    EXPECT_TRUE(b->equals(*a));
+    EXPECT_TRUE(*a == *b);
+    EXPECT_TRUE(*b == *a);
 
     EXPECT_EQ(a->hash(), b->hash());
 
@@ -3159,8 +3209,8 @@ TEST_F(ExprTest, constantToStringEqualsHashConsistency) {
 
     EXPECT_EQ(a->toString(), c->toString());
 
-    EXPECT_TRUE(a->equals(*c));
-    EXPECT_TRUE(c->equals(*a));
+    EXPECT_TRUE(*a == *c);
+    EXPECT_TRUE(*c == *a);
 
     EXPECT_EQ(a->hash(), c->hash());
   };
@@ -3206,23 +3256,23 @@ TEST_F(ExprTest, constantToStringEqualsHashConsistency) {
 }
 
 TEST_P(ParameterizedExprTest, fieldAccessToString) {
-  auto rowType =
-      ROW({"a", "b"},
-          {BIGINT(), ROW({"c", "d"}, {DOUBLE(), ROW({"e"}, {VARCHAR()})})});
+  auto rowType = ROW(
+      {{"a", BIGINT()},
+       {"b", ROW({{"c", DOUBLE()}, {"d", ROW("e", VARCHAR())}})}});
 
   exec::ExprSet exprSet(
       {std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "a"),
        std::make_shared<core::FieldAccessTypedExpr>(
            DOUBLE(),
            std::make_shared<core::FieldAccessTypedExpr>(
-               ROW({"c", "d"}, {DOUBLE(), ROW({"e"}, {VARCHAR()})}), "b"),
+               ROW({{"c", DOUBLE()}, {"d", ROW("e", VARCHAR())}}), "b"),
            "c"),
        std::make_shared<core::FieldAccessTypedExpr>(
            VARCHAR(),
            std::make_shared<core::FieldAccessTypedExpr>(
-               ROW({"e"}, {VARCHAR()}),
+               ROW("e", VARCHAR()),
                std::make_shared<core::FieldAccessTypedExpr>(
-                   ROW({"c", "d"}, {DOUBLE(), ROW({"e"}, {VARCHAR()})}), "b"),
+                   ROW({{"c", DOUBLE()}, {"d", ROW("e", VARCHAR())}}), "b"),
                "d"),
            "e")},
       execCtx_.get());
@@ -3364,13 +3414,14 @@ TEST_P(ParameterizedExprTest, constantToSql) {
   ASSERT_EQ(
       toSqlComplex(
           BaseVector::createNullConstant(
-              ROW({"a", "b"}, {BOOLEAN(), DOUBLE()}), 10, pool())),
+              ROW({{"a", BOOLEAN()}, {"b", DOUBLE()}}), 10, pool())),
       "NULL::STRUCT(a BOOLEAN, b DOUBLE)");
   ASSERT_EQ(
       toSqlComplex(
           BaseVector::createNullConstant(
-              ROW({"a", "b"},
-                  {BOOLEAN(), ROW({"c", "d"}, {DOUBLE(), VARCHAR()})}),
+              ROW(
+                  {{"a", BOOLEAN()},
+                   {"b", ROW({{"c", DOUBLE()}, {"d", VARCHAR()}})}}),
               10,
               pool())),
       "NULL::STRUCT(a BOOLEAN, b STRUCT(c DOUBLE, d VARCHAR))");
@@ -3408,13 +3459,12 @@ TEST_P(ParameterizedExprTest, lambdaToSql) {
 }
 
 TEST_P(ParameterizedExprTest, toSql) {
-  auto rowType =
-      ROW({"a", "b", "c.d", "e", "f"},
-          {INTEGER(),
-           BIGINT(),
-           VARCHAR(),
-           ARRAY(BIGINT()),
-           MAP(VARCHAR(), DOUBLE())});
+  auto rowType = ROW(
+      {{"a", INTEGER()},
+       {"b", BIGINT()},
+       {"c.d", VARCHAR()},
+       {"e", ARRAY(BIGINT())},
+       {"f", MAP(VARCHAR(), DOUBLE())}});
 
   // CAST.
   testToSql("a + 3", rowType);
@@ -3428,8 +3478,8 @@ TEST_P(ParameterizedExprTest, toSql) {
   // SWITCH.
   testToSql("if(a > 0, 1, 10)", rowType);
   testToSql("if(a = 10, true, false)", rowType);
-  testToSql("case a when 7 then 1 when 11 then 2 else 0 end", rowType);
-  testToSql("case a when 7 then 1 when 11 then 2 when 17 then 3 end", rowType);
+  testToSql("case b when 7 then 1 when 11 then 2 else 0 end", rowType);
+  testToSql("case b when 7 then 1 when 11 then 2 when 17 then 3 end", rowType);
   // Use a::bigint explicitly so the subject and the THEN-clause expression
   // both go through the same ExprCompiler cast path, avoiding a CSE
   // divergence between the original and re-compiled expression trees.
@@ -3457,8 +3507,18 @@ TEST_P(ParameterizedExprTest, toSql) {
   // Array, map and row literals.
   testToSql("contains(array[1, 2, 3], a)", rowType);
   testToSql("map(array[a, b, 5], array[10, 20, 30])", rowType);
+
+  // Not a SQL string: the parser folds a map() call over constant arrays into
+  // a map constant with flat keys and values. toSql() writes that constant as
+  // a map() call, which compiles to the same map with dictionary-encoded keys
+  // and values, so the two would print differently. Building the call
+  // directly makes both sides evaluate map().
   testToSql(
-      "element_at(map(array[1, 2, 3], array['a', 'b', 'c']), a)", rowType);
+      expr_builder::call(
+          "map",
+          expr_builder::call("array_constructor", 1L, 2L, 3L),
+          expr_builder::call("array_constructor", "a", "b", "c")),
+      rowType);
   testToSql("row_constructor(a, b, 'test')", rowType);
   testToSql("row_constructor(true, 1.5, 'abc', array[1, 2, 3])", rowType);
 
@@ -3472,7 +3532,7 @@ TEST_P(ParameterizedExprTest, toSql) {
   testToSql("pi()", rowType);
 
   // Field dereference.
-  rowType = ROW({"o"}, {ROW({"i"}, {std::move(rowType)})});
+  rowType = ROW("o", ROW("i", std::move(rowType)));
   testToSql("o.i", rowType);
   testToSql("(o).i.e", rowType);
 }
@@ -3596,56 +3656,63 @@ TEST_P(ParameterizedExprTest, tryWithConstantFailure) {
 }
 
 TEST_P(ParameterizedExprTest, castExceptionContext) {
-  assertError(
-      "cast(c0 as bigint)",
-      makeFlatVector<std::string>({"1a"}),
-      "Top-level Expression: cast((c0) as BIGINT)",
-      "",
-      "Cannot cast VARCHAR '1a' to BIGINT. Non-whitespace character found after end of conversion: \"\"");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "cast(c0 as bigint)",
+          makeRowVector({makeFlatVector<std::string>({"1a"})})),
+      errorWith(
+          "Top-level Expression: cast((c0) as BIGINT)",
+          "",
+          "Cannot cast VARCHAR '1a' to BIGINT. Non-whitespace character found after end of conversion: \"\""));
 
-  assertError(
-      "cast(c0 as timestamp)",
-      makeFlatVector(std::vector<int8_t>{1}),
-      "Top-level Expression: cast((c0) as TIMESTAMP)",
-      "",
-      "Cannot cast TINYINT '1' to TIMESTAMP. Conversion to Timestamp is not supported");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "cast(c0 as timestamp)",
+          makeRowVector({makeFlatVector(std::vector<int8_t>{1})})),
+      errorWith(
+          "Top-level Expression: cast((c0) as TIMESTAMP)",
+          "",
+          "Cannot cast TINYINT '1' to TIMESTAMP. Conversion to Timestamp is not supported"));
 }
 
 TEST_P(ParameterizedExprTest, switchExceptionContext) {
-  assertError(
-      "case c0 when 7 then c0 / 0 else 0 end",
-      makeFlatVector(std::vector<int64_t>{7}),
-      "divide(c0, 0:BIGINT)",
-      "Top-level Expression: switch(eq(c0, 7:BIGINT), divide(c0, 0:BIGINT), 0:BIGINT)",
-      "division by zero");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "case c0 when 7 then c0 / 0 else 0 end",
+          makeRowVector({makeFlatVector(std::vector<int64_t>{7})})),
+      errorWith(
+          "divide(c0, 0:BIGINT)",
+          "Top-level Expression: switch(eq(c0, 7:BIGINT), divide(c0, 0:BIGINT), 0:BIGINT)",
+          "division by zero"));
 }
 
 TEST_P(ParameterizedExprTest, conjunctExceptionContext) {
   auto data = makeFlatVector<int64_t>(20, [](auto row) { return row; });
 
-  assertError(
-      "if (c0 % 409 < 300 and c0 / 0 < 30, 1, 2)",
-      data,
-      "divide(c0, 0:BIGINT)",
-      "Top-level Expression: switch(and(lt(mod(c0, 409:BIGINT), 300:BIGINT), lt(divide(c0, 0:BIGINT), 30:BIGINT)), 1:BIGINT, 2:BIGINT)",
-      "division by zero");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "if (c0 % 409 < 300 and c0 / 0 < 30, 1, 2)", makeRowVector({data})),
+      errorWith(
+          "divide(c0, 0:BIGINT)",
+          "Top-level Expression: switch(and(lt(mod(c0, 409:BIGINT), 300:BIGINT), lt(divide(c0, 0:BIGINT), 30:BIGINT)), 1:BIGINT, 2:BIGINT)",
+          "division by zero"));
 }
 
 TEST_P(ParameterizedExprTest, lambdaExceptionContext) {
   auto array = makeArrayVector<int64_t>(
       10, [](auto /*row*/) { return 5; }, [](auto row) { return row * 3; });
 
-  assertError(
-      "filter(c0, x -> (x / 0 > 1))",
-      array,
-      "divide(x, 0:BIGINT)",
-      "Top-level Expression: filter(c0, (x) -> gt(divide(x, 0:BIGINT), 1:BIGINT))",
-      "division by zero");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate("filter(c0, x -> (x / 0 > 1))", makeRowVector({array})),
+      errorWith(
+          "divide(x, 0:BIGINT)",
+          "Top-level Expression: filter(c0, (x) -> gt(divide(x, 0:BIGINT), 1:BIGINT))",
+          "division by zero"));
 }
 
 /// Verify that null inputs result in exceptions, not crashes.
 TEST_P(ParameterizedExprTest, invalidInputs) {
-  auto rowType = ROW({"a"}, {BIGINT()});
+  auto rowType = ROW("a", BIGINT());
   auto exprSet = compileExpression("a + 5", rowType);
 
   // Try null top-level vector.
@@ -3665,9 +3732,9 @@ TEST_P(ParameterizedExprTest, invalidInputs) {
 TEST_P(ParameterizedExprTest, lambdaWithRowField) {
   auto array = makeArrayVector<int64_t>(
       10, [](auto /*row*/) { return 5; }, [](auto row) { return row * 3; });
-  auto row = makeRowVector(
-      {"val"},
-      {makeFlatVector<int64_t>(10, [](vector_size_t row) { return row; })});
+  auto row = makeNamedRowVector(
+      "val",
+      makeFlatVector<int64_t>(10, [](vector_size_t row) { return row; }));
 
   auto rowVector = makeRowVector({"c0", "c1"}, {row, array});
 
@@ -3778,7 +3845,7 @@ TEST_P(ParameterizedExprTest, flatNoNullsFastPath) {
   ASSERT_EQ(1, exprSet->exprs().size());
   ASSERT_TRUE(exprSet->exprs()[0]->supportsFlatNoNullsFastPath());
 
-  exprSet = compileExpression("a.c0", ROW({"a"}, {ROW({"c0"}, {INTEGER()})}));
+  exprSet = compileExpression("a.c0", ROW("a", ROW("c0", INTEGER())));
   ASSERT_EQ(1, exprSet->exprs().size());
   ASSERT_FALSE(exprSet->exprs()[0]->supportsFlatNoNullsFastPath());
 }
@@ -4201,24 +4268,28 @@ TEST_P(ParameterizedExprTest, applyFunctionNoResult) {
   // At various places in the code, we don't check if result has been set or
   // not.  Conjuncts have the nice property that they set throwOnError to
   // false and don't check if the result VectorPtr is nullptr.
-  assertError(
-      "always_throws_vector_function(c0) AND (c0 = 1)",
-      makeFlatVector<int32_t>({1, 2, 3}),
-      "always_throws_vector_function(c0)",
-      "Top-level Expression: and(always_throws_vector_function(c0), eq(cast((c0) as BIGINT), 1:BIGINT))",
-      TestingAlwaysThrowsVectorFunction::kVeloxErrorMessage);
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "always_throws_vector_function(c0) AND (c0 = 1)",
+          makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})),
+      errorWith(
+          "always_throws_vector_function(c0)",
+          "Top-level Expression: and(always_throws_vector_function(c0), eq(cast((c0) as BIGINT), 1:BIGINT))",
+          TestingAlwaysThrowsVectorFunction::kVeloxErrorMessage));
 
   exec::registerVectorFunction(
       "no_op",
       NoOpVectorFunction::signatures(),
       std::make_unique<NoOpVectorFunction>());
 
-  assertError(
-      "no_op(c0) AND (c0 = 2)",
-      makeFlatVector<int32_t>({1, 2, 3}),
-      "no_op(c0)",
-      "Top-level Expression: and(no_op(c0), eq(cast((c0) as BIGINT), 2:BIGINT))",
-      "Function neither returned results nor threw exception.");
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "no_op(c0) AND (c0 = 2)",
+          makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})),
+      errorWith(
+          "no_op(c0)",
+          "Top-level Expression: and(no_op(c0), eq(cast((c0) as BIGINT), 2:BIGINT))",
+          "Function neither returned results nor threw exception."));
 }
 
 TEST_P(ParameterizedExprTest, mapKeysAndValues) {
@@ -4233,7 +4304,7 @@ TEST_P(ParameterizedExprTest, mapKeysAndValues) {
       MAP(BIGINT(), BIGINT()),
       makeNulls(vectorSize, nullEvery(3)),
       vectorSize,
-      makeIndices(vectorSize, folly::identity),
+      makeIndices(vectorSize, std::identity{}),
       makeIndices(vectorSize, [](auto /* row */) { return 1; }),
       makeFlatIdentityVector<int64_t>(vectorSize),
       makeFlatVector<int64_t>(vectorSize, [](auto i) { return 10 * i; }));
@@ -4344,12 +4415,14 @@ TEST_P(ParameterizedExprTest, stdExceptionInVectorFunction) {
       TestingAlwaysThrowsVectorFunction::signatures(),
       std::make_unique<TestingAlwaysThrowsVectorFunction>(false));
 
-  assertError(
-      "always_throws_vector_function(c0)",
-      makeFlatVector<int32_t>({1, 2, 3}),
-      "Top-level Expression: always_throws_vector_function(c0)",
-      "",
-      TestingAlwaysThrowsVectorFunction::kStdErrorMessage);
+  ASSERT_VELOX_EXCEPTION(
+      evaluate(
+          "always_throws_vector_function(c0)",
+          makeRowVector({makeFlatVector<int32_t>({1, 2, 3})})),
+      errorWith(
+          "Top-level Expression: always_throws_vector_function(c0)",
+          "",
+          TestingAlwaysThrowsVectorFunction::kStdErrorMessage));
 
   assertErrorSimplified(
       "always_throws_vector_function(c0)",
@@ -4832,10 +4905,10 @@ TEST_P(ParameterizedExprTest, smallerWrappedBaseVector) {
 TEST_P(ParameterizedExprTest, nullPropagation) {
   auto singleString = parseExpression(
       "substr(c0, 1, if (length(c0) > 2, length(c0) - 1, 0))",
-      ROW({"c0"}, {VARCHAR()}));
+      ROW("c0", VARCHAR()));
   auto twoStrings = parseExpression(
       "substr(c0, 1, if (length(c1) > 2, length(c0) - 1, 0))",
-      ROW({"c0", "c1"}, {VARCHAR(), VARCHAR()}));
+      ROW({"c0", "c1"}, VARCHAR()));
   EXPECT_TRUE(propagatesNulls(singleString));
   EXPECT_FALSE(propagatesNulls(twoStrings));
 
@@ -4844,7 +4917,7 @@ TEST_P(ParameterizedExprTest, nullPropagation) {
   auto switchInTry = parseExpression(
       "try(switch(subscript(c0, array_min(c1)), FALSE, FALSE,"
       "FALSE, is_null('6338838335202944843'::BIGINT)))",
-      ROW({"c0", "c1"}, {ARRAY({BOOLEAN()}), ARRAY({BIGINT()})}));
+      ROW({{"c0", ARRAY({BOOLEAN()})}, {"c1", ARRAY({BIGINT()})}}));
   EXPECT_FALSE(propagatesNulls(switchInTry));
 }
 
@@ -4885,21 +4958,25 @@ TEST_P(ParameterizedExprTest, ifWithLazyNulls) {
   assertEqualVectors(result, resultFromLazy);
 }
 
-int totalDefaultNullFunc = 0;
 template <typename T>
 struct DefaultNullFunc {
+  // Number of calls since the last reset.
+  static inline int numCalls{0};
+
   void call(int64_t& output, int64_t input1, int64_t input2) {
     output = input1 + input2;
-    totalDefaultNullFunc++;
+    ++numCalls;
   }
 };
 
-int totalNotDefaultNullFunc = 0;
 template <typename T>
 struct NotDefaultNullFunc {
+  // Number of calls since the last reset.
+  static inline int numCalls{0};
+
   bool callNullable(int64_t& output, const int64_t* input) {
-    output = totalNotDefaultNullFunc++;
-    return input;
+    output = numCalls++;
+    return input != nullptr;
   }
 };
 
@@ -4910,17 +4987,19 @@ TEST_F(ExprTest, commonSubExpressionWithPeeling) {
 
   // func1(func2(c0), c0) propagates nulls of c0. since func1 is default null.
   std::string expr1 = "default_null(not_default_null(c0), c0)";
-  EXPECT_TRUE(propagatesNulls(parseExpression(expr1, ROW({"c0"}, {BIGINT()}))));
+  EXPECT_TRUE(propagatesNulls(parseExpression(expr1, ROW("c0", BIGINT()))));
 
   // func2(c0) does not propagate nulls.
   std::string expr2 = "not_default_null(c0)";
-  EXPECT_FALSE(
-      propagatesNulls(parseExpression(expr2, ROW({"c0"}, {BIGINT()}))));
+  EXPECT_FALSE(propagatesNulls(parseExpression(expr2, ROW("c0", BIGINT()))));
 
+  auto& numDefaultNullCalls = DefaultNullFunc<exec::VectorExec>::numCalls;
+  auto& numNotDefaultNullCalls = NotDefaultNullFunc<exec::VectorExec>::numCalls;
   auto clearResults = [&]() {
-    totalDefaultNullFunc = 0;
-    totalNotDefaultNullFunc = 0;
+    numDefaultNullCalls = 0;
+    numNotDefaultNullCalls = 0;
   };
+  clearResults();
 
   // When the input does not have additional nulls, peeling happens for both
   // expr1, and expr2 identically, hence each of them will be evaluated only
@@ -4930,8 +5009,8 @@ TEST_F(ExprTest, commonSubExpressionWithPeeling) {
         makeIndices({0, 0, 0, 1}), 4, makeFlatVector<int64_t>({1, 2, 3, 4}))});
     auto check = [&](const std::vector<std::string>& expressions) {
       auto result = makeRowVector(evaluateMultiple(expressions, data));
-      ASSERT_EQ(totalDefaultNullFunc, 2);
-      ASSERT_EQ(totalNotDefaultNullFunc, 2);
+      ASSERT_EQ(numDefaultNullCalls, 2);
+      ASSERT_EQ(numNotDefaultNullCalls, 2);
       clearResults();
     };
     check({expr1, expr2});
@@ -4952,18 +5031,18 @@ TEST_F(ExprTest, commonSubExpressionWithPeeling) {
     {
       auto results = makeRowVector(evaluateMultiple({expr1, expr2}, data));
 
-      ASSERT_EQ(totalDefaultNullFunc, 2);
+      ASSERT_EQ(numDefaultNullCalls, 2);
       // It is evaluated twice during expr1 and 4 times during expr2.
-      ASSERT_EQ(totalNotDefaultNullFunc, 6);
+      ASSERT_EQ(numNotDefaultNullCalls, 6);
       clearResults();
     }
     {
       // if expr2 appears again it shall be not be re-evaluated.
       auto results =
           makeRowVector(evaluateMultiple({expr1, expr2, expr1, expr2}, data));
-      ASSERT_EQ(totalDefaultNullFunc, 2);
+      ASSERT_EQ(numDefaultNullCalls, 2);
       // It is evaluated twice during expr1 and 4 times during expr2.
-      ASSERT_EQ(totalNotDefaultNullFunc, 6);
+      ASSERT_EQ(numNotDefaultNullCalls, 6);
       clearResults();
     }
     {
@@ -4978,10 +5057,10 @@ TEST_F(ExprTest, commonSubExpressionWithPeeling) {
       core::ExecCtx execCtx(pool_.get(), queryCtx.get());
       auto results = makeRowVector(evaluateMultiple(
           {expr1, expr2, expr1, expr2}, data, std::nullopt, &execCtx));
-      ASSERT_EQ(totalDefaultNullFunc, 2);
+      ASSERT_EQ(numDefaultNullCalls, 2);
       // It is evaluated twice during expr1 and 4 times during expr2, expr2 is
       // evaluated twice.
-      ASSERT_EQ(totalNotDefaultNullFunc, 10);
+      ASSERT_EQ(numNotDefaultNullCalls, 10);
     }
   }
 }
@@ -5100,14 +5179,14 @@ TEST_P(ParameterizedExprTest, dereference) {
   // the outer dereference expression (i.e., dereference of f0) receive
   // dictionary-encoded input without peeling.
   auto child = makeFlatVector<int64_t>({1, 2});
-  auto d0 = makeRowVector({"f0"}, {child});
+  auto d0 = makeNamedRowVector("f0", child);
   auto constantD0 = BaseVector::wrapInConstant(6, 0, d0);
   auto indices = makeIndices({0, 1, 2, 3, 4, 5});
   auto nulls = makeNulls(6, [](auto row) { return row == 5; });
   auto dictionaryD0 =
       BaseVector::wrapInDictionary(nulls, indices, 6, constantD0);
-  auto c0 = makeRowVector({"d0"}, {dictionaryD0});
-  auto input = makeRowVector({"c0"}, {c0});
+  auto c0 = makeNamedRowVector("d0", dictionaryD0);
+  auto input = makeNamedRowVector("c0", c0);
 
   // Skip row 4 during evaluation. FieldReference should not have errors dealing
   // with this situation.
@@ -5127,16 +5206,16 @@ TEST_P(ParameterizedExprTest, dereference) {
   // Test dereferencing a field vector that is shorter than the struct. Evaluate
   // nested dereference so that the outer dereference expression receives
   // constant-encoded input.
-  auto rowType = ROW({"f0"}, {BIGINT()});
+  auto rowType = ROW("f0", BIGINT());
   constantD0 = BaseVector::createNullConstant(rowType, 6, pool());
-  c0 = makeRowVector({"d0"}, {constantD0});
+  c0 = makeNamedRowVector("d0", constantD0);
   auto result = evaluate("(c0).d0.f0", makeRowVector({c0}));
   auto expected = makeNullConstant(TypeKind::BIGINT, 6);
   assertEqualVectors(expected, result);
 }
 
 TEST_P(ParameterizedExprTest, inputFreeFieldReferenceMetaData) {
-  auto exprSet = compileExpression("c0", {ROW({"c0"}, {INTEGER()})});
+  auto exprSet = compileExpression("c0", {ROW("c0", INTEGER())});
   auto expr = exprSet->expr(0);
   EXPECT_EQ(expr->distinctFields().size(), 1);
   EXPECT_EQ((void*)expr->distinctFields()[0], expr.get());
@@ -5181,11 +5260,6 @@ TEST_P(ParameterizedExprTest, extractSubfields) {
       "transform(c2, c0 -> reduce(c0, 0, (c0, c2) -> c0 + c2, c0 -> c0 + c1[1]) + c0[1])",
       {"c1[1]", "c2"});
 }
-auto makeRow = [](const std::string& fieldName) {
-  return fmt::format(
-      "cast(row_constructor(1) as struct({} BOOLEAN))", fieldName);
-};
-
 TEST_P(ParameterizedExprTest, extractSubfieldsWithDereference) {
   // Tests extracting subfields from expressions using DeferenceTypedExpr to
   // access fields without the field names initialized (all empty string).  In
@@ -5209,6 +5283,18 @@ TEST_P(ParameterizedExprTest, extractSubfieldsWithDereference) {
   ASSERT_EQ(subfields[0].toString(), "c0");
 }
 
+// A subexpression shared by many paths contributes its subfields once.
+TEST_P(ParameterizedExprTest, sharedSubfields) {
+  auto exprSet = std::make_unique<exec::ExprSet>(
+      std::vector<core::TypedExprPtr>{
+          makeDeepDag(parseExpression("c0", ROW("c0", BIGINT())), 30)},
+      execCtx_.get());
+  auto subfields = exprSet->expr(0)->extractSubfields();
+
+  ASSERT_EQ(subfields.size(), 1);
+  EXPECT_EQ(subfields[0].toString(), "c0");
+}
+
 TEST_P(ParameterizedExprTest, lazyHandlingByDereference) {
   // Ensure FieldReference handles an input which has an encoding over a lazy
   // vector. Trying to access the inner flat vector of an input in the form
@@ -5228,6 +5314,12 @@ TEST_P(ParameterizedExprTest, lazyHandlingByDereference) {
   auto result = evaluate("(c0).c0.c0", makeRowVector({col1}));
 }
 
+// Returns SQL for a struct with one BOOLEAN field named 'fieldName'.
+std::string makeRow(const std::string& fieldName) {
+  return fmt::format(
+      "cast(row_constructor(1) as struct({} BOOLEAN))", fieldName);
+}
+
 TEST_P(ParameterizedExprTest, switchRowInputTypesAreTheSame) {
   assertErrorSimplified(
       fmt::format("switch(c0, {},  {})", makeRow("f1"), makeRow("f2")),
@@ -5240,30 +5332,20 @@ TEST_P(ParameterizedExprTest, switchRowInputTypesAreTheSame) {
       "Else clause of a SWITCH statement must have the same type as 'then' clauses. Expected ROW<f1:BOOLEAN>, but got ROW<f2:BOOLEAN>.");
 
   {
-    auto condition = compileExpression("c0", {ROW({"c0"}, {BOOLEAN()})});
+    auto condition = compileExpression("c0", {ROW("c0", BOOLEAN())});
     auto thenBranch = compileExpression(makeRow("f1"), {});
     auto elseBranch = compileExpression(makeRow("f1"), {});
-    try {
-      exec::SwitchExpr switchExpr(
-          ROW({"c0"}, {BOOLEAN()}),
-          {condition->expr(0), thenBranch->expr(0), elseBranch->expr(0)},
-          false);
-      EXPECT_TRUE(false) << "Expected an error";
-    } catch (VeloxException& e) {
-      EXPECT_EQ(
-          "Switch expression type different than then clause. "
-          "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.",
-          e.message());
-    }
+    VELOX_ASSERT_THROW(
+        exec::SwitchExpr(
+            ROW("c0", BOOLEAN()),
+            {condition->expr(0), thenBranch->expr(0), elseBranch->expr(0)},
+            false),
+        "Switch expression type different than then clause. "
+        "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.");
   }
 }
 
 TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
-  auto makeRow = [](const std::string& fieldName) {
-    return fmt::format(
-        "cast(row_constructor(1) as struct({} BOOLEAN))", fieldName);
-  };
-
   assertErrorSimplified(
       fmt::format("coalesce({},  {})", makeRow("f1"), makeRow("f2")),
       makeFlatVector<bool>(1),
@@ -5272,16 +5354,11 @@ TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
   {
     auto expr1 = compileExpression(makeRow("f1"), {});
     auto expr2 = compileExpression(makeRow("f1"), {});
-    try {
-      exec::CoalesceExpr coalesceExpr(
-          ROW({"c0"}, {BOOLEAN()}), {expr1->expr(0), expr2->expr(0)}, false);
-      EXPECT_TRUE(false) << "Expected an error";
-    } catch (VeloxException& e) {
-      EXPECT_EQ(
-          "Coalesce expression type different than its inputs. "
-          "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.",
-          e.message());
-    }
+    VELOX_ASSERT_THROW(
+        exec::CoalesceExpr(
+            ROW("c0", BOOLEAN()), {expr1->expr(0), expr2->expr(0)}, false),
+        "Coalesce expression type different than its inputs. "
+        "Expected ROW<f1:BOOLEAN>, but got ROW<c0:BOOLEAN>.");
   }
 
   {
@@ -5289,19 +5366,19 @@ TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
     // ConcatTypedExpr, and LambdaTypedExpr returns false when result types are
     // different.
     auto call1 = std::make_shared<const core::CallTypedExpr>(
-        ROW({"row_field0"}, {BIGINT()}),
+        ROW("row_field0", BIGINT()),
         "foo",
         std::make_shared<const core::FieldAccessTypedExpr>(BIGINT(), "c0"));
     auto call2 = std::make_shared<const core::CallTypedExpr>(
-        ROW({""}, {BIGINT()}),
+        ROW("", BIGINT()),
         "foo",
         std::make_shared<const core::FieldAccessTypedExpr>(BIGINT(), "c0"));
     ASSERT_FALSE(*call1 == *call2);
 
     auto fieldAccess1 = std::make_shared<const core::FieldAccessTypedExpr>(
-        ROW({"row_field0"}, {BIGINT()}), "c0");
+        ROW("row_field0", BIGINT()), "c0");
     auto fieldAccess2 = std::make_shared<const core::FieldAccessTypedExpr>(
-        ROW({""}, {BIGINT()}), "c0");
+        ROW("", BIGINT()), "c0");
     ASSERT_FALSE(*fieldAccess1 == *fieldAccess2);
 
     auto concat1 = std::make_shared<const core::ConcatTypedExpr>(
@@ -5317,9 +5394,9 @@ TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
     ASSERT_FALSE(*concat1 == *concat2);
 
     auto lambda1 = std::make_shared<const core::LambdaTypedExpr>(
-        ROW({"c0"}, {BIGINT()}), call1);
+        ROW("c0", BIGINT()), call1);
     auto lambda2 = std::make_shared<const core::LambdaTypedExpr>(
-        ROW({"c0"}, {BIGINT()}), call2);
+        ROW("c0", BIGINT()), call2);
     ASSERT_FALSE(*lambda1 == *lambda2);
   }
 
@@ -5335,10 +5412,10 @@ TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
             std::make_shared<const core::FieldAccessTypedExpr>(
                 BIGINT(), "c0")});
     core::TypedExprPtr coalesce = std::make_shared<const core::CallTypedExpr>(
-        ROW({"row_field0"}, {BIGINT()}),
+        ROW("row_field0", BIGINT()),
         "coalesce",
         std::make_shared<const core::FieldAccessTypedExpr>(
-            ROW({"row_field0"}, {BIGINT()}), "c1"),
+            ROW("row_field0", BIGINT()), "c1"),
         concat);
     core::TypedExprPtr dereference =
         std::make_shared<const core::FieldAccessTypedExpr>(
@@ -5350,14 +5427,11 @@ TEST_P(ParameterizedExprTest, coalesceRowInputTypesAreTheSame) {
                 BIGINT(), "c0")});
     ASSERT_FALSE(*concat == *concat2);
     core::TypedExprPtr cast = std::make_shared<const core::CallTypedExpr>(
-        ROW({"row_field0"}, {BIGINT()}), "cast", concat2);
+        ROW("row_field0", BIGINT()), "cast", concat2);
     core::TypedExprPtr dereference2 =
         std::make_shared<const core::FieldAccessTypedExpr>(
             BIGINT(), cast, "row_field0");
-    core::TypedExprPtr plus = std::make_shared<const core::CallTypedExpr>(
-        BIGINT(), "plus", dereference2, dereference);
-
-    ASSERT_NO_THROW(compileExpression(plus));
+    ASSERT_NO_THROW(compileExpression(plus(dereference2, dereference)));
   }
 }
 
@@ -5467,6 +5541,32 @@ VELOX_INSTANTIATE_TEST_SUITE_P(
             {true, 0},
             {true, 2000}}));
 
+TEST_F(ExprTest, fieldsReadForAllPassingRows) {
+  const auto rowType = ROW({"a", "b", "c"}, BIGINT());
+  auto fieldNames = [&](const std::string& sql) {
+    auto exprSet = compileExpression(sql, rowType);
+    std::vector<std::string> names;
+    for (const auto* field : exprSet->expr(0)->fieldsReadForAllPassingRows()) {
+      names.push_back(field->field());
+    }
+    return names;
+  };
+
+  // Each input of an AND reads its fields for every row that passes.
+  EXPECT_THAT(
+      fieldNames("a > 10 AND b > 20"), testing::UnorderedElementsAre("a", "b"));
+
+  // A field under a conditional may be read for only some of the passing rows.
+  EXPECT_THAT(
+      fieldNames("a > 10 AND if(b > 20, c < 30, c > 5)"),
+      testing::ElementsAre("a"));
+
+  // Only an AND reads its fields for every passing row.
+  EXPECT_THAT(fieldNames("a > 10 OR b > 20"), testing::IsEmpty());
+  EXPECT_THAT(
+      fieldNames("a > 10 OR if(b > 20, c < 30, c < 5)"), testing::IsEmpty());
+}
+
 TEST_F(ExprTest, disablePeeling) {
   // Verify that peeling is disabled when the config is set by checking whether
   // the number of rows processed is equal to the alphabet size (when enabled)
@@ -5548,6 +5648,77 @@ TEST_F(ExprTest, disablePeeling) {
       makeRowVector({constantArray}),
       {},
       execCtx.get()));
+}
+
+TEST_F(ExprTest, smallBatchFlattenOrPeel) {
+  // Batches below 'expression.min_rows_for_peeling' flatten a single
+  // dictionary input of small rows and peel one of large rows. A flattened
+  // input is processed once per dictionary row and gives a flat result. A
+  // peeled input is processed once per distinct base row and gives a
+  // dictionary result.
+  constexpr vector_size_t kDictionarySize = 4;
+  constexpr vector_size_t kNumBaseRows = 2;
+
+  auto makeExecCtx = [&](std::unordered_map<std::string, std::string> config) {
+    config.emplace(core::QueryConfig::kMinRowsForPeeling, "16");
+    auto queryCtx =
+        core::QueryCtx::create(nullptr, core::QueryConfig(std::move(config)));
+    return std::make_pair(
+        queryCtx, std::make_unique<core::ExecCtx>(pool_.get(), queryCtx.get()));
+  };
+
+  // Wraps 'kNumBaseRows' rows of arrays of arrays, each inner array holding
+  // 'innerSize' bigints, in a dictionary of 'kDictionarySize' rows.
+  auto makeInput = [&](vector_size_t innerSize) {
+    auto inner = makeArrayVector<int64_t>(
+        2 * kNumBaseRows,
+        [&](auto /*row*/) { return innerSize; },
+        [](auto row) { return row; });
+    auto base = makeArrayVector({0, 2}, inner);
+    return makeRowVector({wrapInDictionary(
+        makeIndices(kDictionarySize, [](auto row) { return row % 2; }),
+        kDictionarySize,
+        base)});
+  };
+
+  auto expectFlattened = [&](const RowVectorPtr& input,
+                             core::ExecCtx* execCtx) {
+    auto [results, stats] =
+        evaluateMultipleWithStats({"cardinality(c0)"}, input, {}, execCtx);
+    ASSERT_EQ(results[0]->encoding(), VectorEncoding::Simple::FLAT);
+    ASSERT_EQ(stats["cardinality"].numProcessedRows, kDictionarySize);
+    assertEqualVectors(makeConstant<int64_t>(2, kDictionarySize), results[0]);
+  };
+
+  auto expectPeeled = [&](const RowVectorPtr& input, core::ExecCtx* execCtx) {
+    auto [results, stats] =
+        evaluateMultipleWithStats({"cardinality(c0)"}, input, {}, execCtx);
+    ASSERT_EQ(results[0]->encoding(), VectorEncoding::Simple::DICTIONARY);
+    ASSERT_EQ(stats["cardinality"].numProcessedRows, kNumBaseRows);
+    assertEqualVectors(makeConstant<int64_t>(2, kDictionarySize), results[0]);
+  };
+
+  // Rows of 16 bytes and of 64KB.
+  auto smallRows = makeInput(1);
+  auto largeRows = makeInput(4'096);
+  const auto maxFlattenBytes =
+      kDictionarySize * exec::EvalCtx::kMaxFlattenRowBytes;
+  ASSERT_LE(smallRows->childAt(0)->estimateFlatSize(), maxFlattenBytes);
+  ASSERT_GT(largeRows->childAt(0)->estimateFlatSize(), maxFlattenBytes);
+
+  // Small rows are flattened and large rows are peeled.
+  {
+    auto [queryCtx, execCtx] = makeExecCtx({});
+    expectFlattened(smallRows, execCtx.get());
+    expectPeeled(largeRows, execCtx.get());
+  }
+
+  // Peeling disabled for debugging flattens large rows too.
+  {
+    auto [queryCtx, execCtx] = makeExecCtx(
+        {{core::QueryConfig::kDebugDisableExpressionWithPeeling, "true"}});
+    expectFlattened(largeRows, execCtx.get());
+  }
 }
 
 TEST_F(ExprTest, disableSharedSubExpressionReuse) {
@@ -5651,12 +5822,12 @@ TEST_F(ExprTest, disabledeferredLazyLoading) {
 
 TEST_F(ExprTest, evaluateConstantExpression) {
   auto eval = [&](const std::string& sql) {
-    auto expr = parseExpression(sql, ROW({"a"}, {BIGINT()}));
+    auto expr = parseExpression(sql, ROW("a", BIGINT()));
     return exec::tryEvaluateConstantExpression(expr, pool(), queryCtx_);
   };
 
   auto evalNoThrow = [&](const std::string& sql) {
-    auto expr = parseExpression(sql, ROW({"a"}, {BIGINT()}));
+    auto expr = parseExpression(sql, ROW("a", BIGINT()));
     return exec::tryEvaluateConstantExpression(
         expr, pool(), queryCtx_, true /* supressEvaluationFailures */);
   };
@@ -5714,7 +5885,7 @@ TEST_F(ExprTest, evaluateConstantExpression) {
 TEST_F(ExprTest, isDeterministic) {
   auto isDeterministic = [&](const std::string& sql) {
     SCOPED_TRACE(sql);
-    auto exprSet = compileExpression(sql, ROW({"c0"}, {ARRAY(DOUBLE())}));
+    auto exprSet = compileExpression(sql, ROW("c0", ARRAY(DOUBLE())));
     return exprSet->expr(0)->isDeterministic();
   };
 
@@ -5750,14 +5921,14 @@ TEST_F(ExprTest, lambdaConstantFolded) {
   // uninitialized ExprSet for eval.
   std::string expression =
       "reduce(regexp_split('a,b,c,d,e,f,g,h',','), array[array['']], (acc, x) -> array[array[x]], (id) -> id)";
-  auto typedExpr = parseExpression(expression, ROW({"c0"}, {INTEGER()}));
+  auto typedExpr = parseExpression(expression, ROW("c0", INTEGER()));
   exec::ExprSet exprSet({typedExpr}, execCtx_.get());
   exprSet.clear();
 }
 
 TEST_F(ExprTest, simpleExpressionEvaluator) {
   exec::SimpleExpressionEvaluator evaluator{queryCtx_.get(), pool_.get()};
-  const auto rowType = ROW({"c0", "c1"}, {ARRAY(INTEGER()), INTEGER()});
+  const auto rowType = ROW({{"c0", ARRAY(INTEGER())}, {"c1", INTEGER()}});
   const auto array = makeArrayVectorFromJson<int32_t>(
       {"[1, 2, 3, 4]", "null", "[5, 6]", "[]", "[null]", "[7, 8, 9]"});
   const auto data = makeFlatVector<int32_t>({1, 2, 3, 4, 5, 6});
@@ -5812,5 +5983,7 @@ TEST_F(ExprTest, simpleExpressionEvaluator) {
        expectedScalarExprResult,
        expectedArrayExprResult});
 }
+
+#undef ASSERT_VELOX_EXCEPTION
 } // namespace
 } // namespace facebook::velox::test

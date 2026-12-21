@@ -89,54 +89,84 @@ class CudfFunction {
       rmm::device_async_resource_ref mr) const = 0;
 };
 
+/// Builds a function using the session config. The config is valid only for
+/// this call; copy any settings needed after construction (or copy QueryConfig,
+/// which holds a single shared_ptr).
 using CudfFunctionFactory = std::function<std::shared_ptr<CudfFunction>(
     const std::string& name,
     const core::TypedExprPtr& expr,
-    memory::MemoryPool* pool)>;
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config)>;
 
-// Optional function-specific eligibility check applied after signature
-// matching. Use this for semantic restrictions that cannot be expressed by a
-// FunctionSignature. Both FunctionExpression::canEvaluate and
-// createCudfFunction apply this filter.
-using CudfCanEvaluate = std::function<bool(const core::TypedExprPtr& expr)>;
+/// Optional function-specific eligibility check applied after signature
+/// matching. Use this for semantic restrictions, including unsupported session
+/// settings, that cannot be expressed by a FunctionSignature. Both
+/// FunctionExpression::canEvaluate and createCudfFunction apply this filter
+/// with the session config. The config is valid only for the call.
+using CudfCanEvaluate = std::function<
+    bool(const core::TypedExprPtr& expr, const core::QueryConfig& config)>;
 
+/// Optional check that the function's kernel, for `expr`, fails the whole batch
+/// on one row's value, e.g. a DECIMAL divide by zero, where Velox CPU fails
+/// only if it evaluates that row. Special forms null the rows Velox CPU would
+/// skip, which such kernels pass; a function like coalesce can undo that.
+using CudfFailsOnInvalidRow =
+    std::function<bool(const core::TypedExprPtr& expr)>;
+
+/// A CudfFailsOnInvalidRow for a function whose kernel can fail on any call.
+inline bool alwaysFailsOnInvalidRow(const core::TypedExprPtr& /*expr*/) {
+  return true;
+}
+
+/// A function implementation and the signatures and settings it supports.
 struct CudfFunctionSpec {
   CudfFunctionFactory factory;
   std::vector<exec::FunctionSignaturePtr> signatures;
-  // If set, this must return true before the factory is selected.
+  /// If set, this must return true before the factory is selected.
   CudfCanEvaluate canEvaluate;
+  /// If unset, the kernel never fails the batch over a single row.
+  CudfFailsOnInvalidRow failsOnInvalidRow;
 };
 
+/// Registers a function implementation with an optional eligibility predicate.
+/// If overwrite is false, returns false when the name is already registered.
+/// Otherwise appends the implementation; the first matching registration wins.
 bool registerCudfFunction(
     const std::string& name,
     CudfFunctionFactory factory,
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite = true,
-    CudfCanEvaluate canEvaluate = nullptr);
+    CudfCanEvaluate canEvaluate = nullptr,
+    CudfFailsOnInvalidRow failsOnInvalidRow = nullptr);
 
+/// Registers the same function implementation under each alias.
 void registerCudfFunctions(
     const std::vector<std::string>& aliases,
     CudfFunctionFactory factory,
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite = true,
-    CudfCanEvaluate canEvaluate = nullptr);
+    CudfCanEvaluate canEvaluate = nullptr,
+    CudfFailsOnInvalidRow failsOnInvalidRow = nullptr);
 
-/// Create a CudfFunction for the given name and expression.
-/// Returns nullptr if no registered function matches the expression's
-/// signature.
+/// Creates a function for the expression and session config. Returns nullptr
+/// if no registered function matches the signature and eligibility predicate.
+/// The config is valid only for this call; see CudfFunctionFactory.
 std::shared_ptr<CudfFunction> createCudfFunction(
     const std::string& name,
     const core::TypedExprPtr& expr,
-    memory::MemoryPool* pool);
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config);
 
 bool registerBuiltinFunctions(const std::string& prefix);
 
 void unregisterFunctions();
 
-/// Turns the GPU cast from VARCHAR on or off. CastFunction parses strings with
-/// Presto's rules, so registerPrestoFunctions() turns it on and
-/// registerSparkFunctions() off; unregisterFunctions() turns it off as well.
-void setCastFromVarcharEnabled(bool enabled);
+/// Turns the GPU casts that follow Presto's rules on or off: the cast from
+/// VARCHAR, whose strings CastFunction parses as Presto does, and the cast
+/// from TIMESTAMP to VARCHAR, which it prints as Presto does.
+/// registerPrestoFunctions() turns them on and registerSparkFunctions() off;
+/// unregisterFunctions() turns them off as well.
+void setPrestoCastEnabled(bool enabled);
 
 class CudfExpression {
  public:
@@ -154,6 +184,7 @@ using CudfExpressionPtr = std::shared_ptr<CudfExpression>;
 
 class FunctionExpression : public CudfExpression {
  public:
+  /// Builds the function and its child evaluators with the session config.
   static std::shared_ptr<FunctionExpression> create(
       const core::TypedExprPtr& expr,
       const RowTypePtr& inputRowSchema,
@@ -168,9 +199,11 @@ class FunctionExpression : public CudfExpression {
 
   void close() override;
 
-  /// Check if this specific operation can be evaluated by FunctionExpression.
-  /// Does not recursively check children.
-  static bool canEvaluate(const core::TypedExprPtr& expr);
+  /// Checks if this operation supports the expression and session config.
+  /// Does not recursively check children or retain the config.
+  static bool canEvaluate(
+      const core::TypedExprPtr& expr,
+      const core::QueryConfig& config);
 
  private:
   static std::unique_ptr<cudf::column> makeStructChildColumn(
@@ -190,15 +223,133 @@ class FunctionExpression : public CudfExpression {
   RowTypePtr inputRowSchema_;
 };
 
+/// Evaluates AND and OR, handing each operand that can fail only the rows the
+/// operands before it leave undecided, so a guard like d <> 0 keeps q / d off
+/// the zero rows. The operands that cannot fail run first, so a guard works in
+/// either order, as on Velox CPU. Stops once every row is decided.
+class ConjunctExpression : public CudfExpression {
+ public:
+  /// Builds the function and its operand evaluators with the session config.
+  static std::shared_ptr<ConjunctExpression> create(
+      const core::TypedExprPtr& expr,
+      const RowTypePtr& inputRowSchema,
+      memory::MemoryPool* pool,
+      const core::QueryConfig& config);
+
+  ColumnOrView eval(
+      std::vector<cudf::column_view> inputColumnViews,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false) override;
+
+  void close() override;
+
+ private:
+  bool isAnd_{false};
+  std::shared_ptr<CudfFunction> function_;
+  // The non-constant operands, those that cannot fail first; LogicalFunction
+  // inlines the constants.
+  std::vector<std::shared_ptr<CudfExpression>> subexpressions_;
+  // For each operand in subexpressions_, the input columns to hide the
+  // decided rows in: those it reads if it can fail on a row, else none.
+  std::vector<std::vector<cudf::size_type>> maskedColumns_;
+};
+
+/// Evaluates IF and single-branch SWITCH, handing each branch that can fail
+/// only the rows it supplies, so a fail-fast kernel in one branch does not
+/// abort the batch over rows the condition discards.
+class ConditionalExpression : public CudfExpression {
+ public:
+  /// Builds the function and its operand evaluators with the session config.
+  static std::shared_ptr<ConditionalExpression> create(
+      const core::TypedExprPtr& expr,
+      const RowTypePtr& inputRowSchema,
+      memory::MemoryPool* pool,
+      const core::QueryConfig& config);
+
+  ColumnOrView eval(
+      std::vector<cudf::column_view> inputColumnViews,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr,
+      bool finalize = false) override;
+
+  void close() override;
+
+  /// True if the condition is computed, which the branch masks are built from.
+  /// A constant or input-reference condition stays on FunctionExpression.
+  static bool canEvaluate(
+      const core::TypedExprPtr& expr,
+      const core::QueryConfig& config);
+
+ private:
+  core::TypedExprPtr expr_;
+  std::shared_ptr<CudfFunction> function_;
+  // The condition followed by the non-constant branches; SwitchFunction
+  // inlines the constants.
+  std::vector<std::shared_ptr<CudfExpression>> subexpressions_;
+  // Whether each branch in subexpressions_[1..] is the THEN branch. Branch
+  // positions shift when a constant branch is dropped, so `if(c, 1, x)` keeps
+  // only the ELSE branch.
+  std::vector<bool> isThenBranch_;
+  // For each branch in subexpressions_[1..], the input columns to hide the
+  // rows it does not supply in: those it reads if it can fail on a row, else
+  // none.
+  std::vector<std::vector<cudf::size_type>> maskedColumns_;
+};
+
+/// The evaluator for a special form, a call that, like Velox CPU's ConjunctExpr
+/// and SwitchExpr, evaluates some operands only on some rows.
+struct CudfSpecialFormSpec {
+  /// Builds the evaluator for a call that 'canEvaluate' accepts, if set.
+  CudfExpressionEvaluatorCreate create;
+  /// If set, this must return true before 'create' is used.
+  CudfExpressionEvaluatorCanEvaluate canEvaluate;
+  /// Whether the operands can run in any order, as for AND and OR, so that
+  /// each one can be narrowed to the rows the others leave undecided.
+  /// Otherwise only the operands after the first, e.g. the branches of an IF,
+  /// are narrowed.
+  bool operandsCommute{false};
+};
+
+/// Registers the evaluator for the special forms in `names`. The forms keep
+/// their CudfFunction registration, which the evaluator uses to combine the
+/// operands, so FunctionExpression still evaluates a call that needs no
+/// narrowing.
+void registerCudfSpecialForm(
+    const std::vector<std::string>& names,
+    CudfSpecialFormSpec spec);
+
+/// True if `expr` is a registered special form with an operand that holds a
+/// kernel that fails on an invalid row (see CudfFailsOnInvalidRow): any
+/// operand of an AND or OR, or an operand after the first otherwise. Such a
+/// call must evaluate that operand only on the rows Velox CPU would, so the
+/// AST and JIT evaluators, which run every operand over every row, turn it
+/// down.
+bool needsOperandNarrowing(const core::TypedExprPtr& expr);
+
+/// True if the special-form evaluator registered for `expr` can evaluate it:
+/// the call needs narrowing and FunctionExpression can evaluate it. Does not
+/// recursively check the operands.
+bool canEvaluateSpecialForm(
+    const core::TypedExprPtr& expr,
+    const core::QueryConfig& config);
+
+/// Builds the special-form evaluator registered for `expr`, which
+/// canEvaluateSpecialForm() accepted.
+std::shared_ptr<CudfExpression> createSpecialFormExpression(
+    const core::TypedExprPtr& expr,
+    const RowTypePtr& inputRowSchema,
+    memory::MemoryPool* pool,
+    const core::QueryConfig& config);
+
 /// Create a CudfExpression from a TypedExpr, selecting the best evaluator.
 /// Does not apply expression-level optimization; callers that need
 /// optimization should run expression::optimize at the top-level entry point
 /// first.
 ///
-/// `config` is the session query config. Evaluators that compile Velox simple
-/// functions need it because Velox hands initialize() a QueryConfig, so a
-/// function whose setup depends on a session setting resolves it the same way
-/// it would on the CPU path.
+/// `config` is the session query config, used for evaluator eligibility and
+/// function construction. It is valid only for this call; evaluators and
+/// functions must copy settings they need afterwards (or copy QueryConfig).
 std::shared_ptr<CudfExpression> createCudfExpression(
     const core::TypedExprPtr& expr,
     const RowTypePtr& inputRowSchema,
@@ -211,11 +362,15 @@ std::shared_ptr<CudfExpression> createCudfExpression(
 /// same form the operator compiles at runtime; e.g. cast(<literal> as DECIMAL)
 /// folds to a plain decimal constant that the structural check accepts, rather
 /// than a live decimal-target cast that it would reject. Then applies the
-/// query-context-dependent fallbacks (a timezone-sensitive date_trunc under
-/// adjust_timestamp_to_session_timezone, and a cast from VARCHAR under
-/// legacy_cast or cast_string_to_floating_point_lenient_inf_nan, must stay on
-/// CPU) and a structural support check on the optimized expression. When
-/// `queryCtx` or `pool` is null, skips optimization and checks `expr` directly.
+/// query-context-dependent fallbacks (a timezone-sensitive date_trunc, and
+/// with a session time zone a cast from TIMESTAMP to VARCHAR, under
+/// adjust_timestamp_to_session_timezone; a cast from VARCHAR, or from
+/// TIMESTAMP to VARCHAR, under legacy_cast; and a cast from VARCHAR to REAL or
+/// DOUBLE under cast_string_to_floating_point_lenient_inf_nan, must stay on
+/// CPU) and evaluator eligibility, including per-function session checks, on
+/// the optimized expression. With a null queryCtx, eligibility uses default
+/// settings. When `queryCtx` or `pool` is null, skips optimization and checks
+/// `expr` directly.
 /// \param pool Leaf pool used for constant folding during optimization,
 ///             typically the operator's own pool.
 bool canExprRunOnGpu(
@@ -238,6 +393,9 @@ bool canJoinFilterRunOnGpu(
 bool containsCastFromVarchar(
     const core::TypedExprPtr& expr,
     bool floatingPointOnly);
+
+/// Returns true if 'expr' holds a CAST or TRY_CAST from TIMESTAMP to VARCHAR.
+bool containsTimestampToVarcharCast(const core::TypedExprPtr& expr);
 
 /// Extract the full field path from a field access / dereference chain.
 /// Returns nullopt for non-field expressions.

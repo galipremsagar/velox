@@ -17,6 +17,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/SchemaBuilder.h"
 #include "velox/dwio/nimble/common/SchemaGenerated.h"
@@ -28,30 +29,51 @@
 
 using namespace facebook;
 using namespace facebook::nimble;
+
+namespace {
+
+// Returns the pool that schema reads decode encoded Hybrid FlatMap group keys
+// from.
+velox::memory::MemoryPool& schemaPool() {
+  // Owns its manager, which tests that reset the default manager cannot free.
+  static velox::memory::MemoryManager manager;
+  static const auto pool = manager.addLeafPool();
+  return *pool;
+}
+
+} // namespace
+
 using testing::ElementsAre;
+
+// The keys that groups holding none lend to a type builder.
+const std::vector<std::string> kNoGroupKeys;
+
 TEST(SchemaSerializationTest, hybridFlatMapMetadataRoundTripsThroughSchema) {
   const std::vector<std::string> groupKeys{
       "feature,with:delimiters|and;slashes/",
       std::string{"prefix\0suffix", 13},
   };
-  SchemaBuilder schemaBuilder;
+  SchemaBuilder schemaBuilder{&schemaPool()};
   auto row = schemaBuilder.createRowTypeBuilder(1);
-  auto features =
-      schemaBuilder.createHybridFlatMapTypeBuilder(ScalarKind::String);
+  auto features = schemaBuilder.createHybridFlatMapTypeBuilder(
+      ScalarKind::String, HybridFlatMap::KeyPresenceMode::kBitmap);
   const std::vector<std::pair<std::string, std::string>> userAttributes{
       {"user.a", "1"}, {"user.b", "2"}};
   features->setAttributes({{"user.a", "1"}, {"user.b", "2"}});
   features->addGroup(
       0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Double));
+  const std::vector<std::string> secondGroupKeys{"C"};
   features->addGroup(
-      1, {"C"}, schemaBuilder.createScalarTypeBuilder(ScalarKind::Double));
+      1,
+      secondGroupKeys,
+      schemaBuilder.createScalarTypeBuilder(ScalarKind::Double));
   features->addGroup(
       HybridFlatMap::kDefaultGroupId,
-      {},
+      kNoGroupKeys,
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Double));
   row->addChild("features", features);
 
-  SchemaSerializer serializer;
+  SchemaSerializer serializer{&schemaPool()};
   SchemaDeserializer deserializer;
   const auto serializedSchema = serializer.serialize(schemaBuilder);
   flatbuffers::Verifier verifier{
@@ -98,18 +120,20 @@ TEST(SchemaSerializationTest, hybridFlatMapMetadataRoundTripsThroughSchema) {
   EXPECT_EQ(metadata->group_keys()->Get(1)->size(), 13);
   EXPECT_EQ(metadata->group_keys()->Get(2)->str(), "C");
 
-  const auto decodedMetadata = HybridFlatMap::deserialize(serializedMetadata);
-  ASSERT_EQ(decodedMetadata.groups.size(), 3);
-  EXPECT_EQ(decodedMetadata.groups[0].groupId, 0);
-  EXPECT_EQ(decodedMetadata.groups[0].groupKeys, groupKeys);
+  const HybridFlatMap decodedMetadata{
+      ScalarKind::String, serializedMetadata, &schemaPool()};
+  ASSERT_EQ(decodedMetadata.groups().size(), 3);
+  EXPECT_EQ(decodedMetadata.groups()[0].groupId, 0);
+  EXPECT_EQ(decodedMetadata.groups()[0].groupKeys, groupKeys);
   EXPECT_EQ(
-      decodedMetadata.groups[1].groupKeys, (std::vector<std::string>{"C"}));
-  EXPECT_EQ(decodedMetadata.groups[2].groupId, HybridFlatMap::kDefaultGroupId);
-  EXPECT_TRUE(decodedMetadata.groups[2].groupKeys.empty());
+      decodedMetadata.groups()[1].groupKeys, (std::vector<std::string>{"C"}));
+  EXPECT_EQ(
+      decodedMetadata.groups()[2].groupId, HybridFlatMap::kDefaultGroupId);
+  EXPECT_TRUE(decodedMetadata.groups()[2].groupKeys.empty());
 
   EXPECT_EQ(serialized->nodes()->Get(2)->kind(), serialization::Kind_Bool);
   EXPECT_EQ(serialized->nodes()->Get(3)->kind(), serialization::Kind_Bool);
-  const auto schema = deserializer.deserialize(serializedSchema);
+  const auto schema = deserializer.deserialize(serializedSchema, &schemaPool());
 
   const auto& hybridFlatMap = schema->asRow().childAt(0)->asHybridFlatMap();
   EXPECT_EQ(hybridFlatMap.kind(), Kind::HybridFlatMap);
@@ -136,7 +160,8 @@ TEST(SchemaSerializationTest, hybridFlatMapMetadataRoundTripsThroughSchema) {
   const std::string firstSerialization{serializedSchema};
   const auto reserializedSchema = serializer.serialize(*schema);
   EXPECT_EQ(reserializedSchema, firstSerialization);
-  const auto reserializedType = deserializer.deserialize(reserializedSchema);
+  const auto reserializedType =
+      deserializer.deserialize(reserializedSchema, &schemaPool());
   const auto& reserializedHybridMap =
       reserializedType->asRow().childAt(0)->asHybridFlatMap();
   ASSERT_EQ(reserializedHybridMap.groupCount(), 3);
@@ -153,19 +178,20 @@ TEST(SchemaSerializationTest, hybridFlatMapKeyKindsRoundTrip) {
            ScalarKind::Int64,
            ScalarKind::String,
        }) {
-    SchemaBuilder schemaBuilder;
-    auto hybridMap = schemaBuilder.createHybridFlatMapTypeBuilder(keyKind);
+    SchemaBuilder schemaBuilder{&schemaPool()};
+    auto hybridMap = schemaBuilder.createHybridFlatMapTypeBuilder(
+        keyKind, HybridFlatMap::KeyPresenceMode::kBitmap);
+    const std::vector<std::string> groupKeys{"configured"};
     hybridMap->addGroup(
-        0,
-        {"configured"},
-        schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
+        0, groupKeys, schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
     hybridMap->addGroup(
         HybridFlatMap::kDefaultGroupId,
-        {},
+        kNoGroupKeys,
         schemaBuilder.createScalarTypeBuilder(ScalarKind::Int64));
 
     const auto serializedSchema = serializer.serialize(schemaBuilder);
-    const auto schema = SchemaDeserializer::deserialize(serializedSchema);
+    const auto schema =
+        SchemaDeserializer::deserialize(serializedSchema, &schemaPool());
     ASSERT_TRUE(schema->isHybridFlatMap());
     EXPECT_EQ(schema->asHybridFlatMap().keyScalarKind(), keyKind);
     EXPECT_EQ(
@@ -199,6 +225,7 @@ TEST(SchemaSerializationTest, hybridFlatMapRejectsMalformedFlatMetadata) {
                                     const std::vector<uint32_t>& groupKeyCounts,
                                     const std::vector<std::string>& groupKeys) {
     flatbuffers::FlatBufferBuilder builder;
+    builder.ForceDefaults(true);
     std::vector<flatbuffers::Offset<flatbuffers::String>> keyOffsets;
     keyOffsets.reserve(groupKeys.size());
     for (const auto& key : groupKeys) {
@@ -219,8 +246,8 @@ TEST(SchemaSerializationTest, hybridFlatMapRejectsMalformedFlatMetadata) {
     const auto attribute = fbs::CreateStringPair(
         builder,
         builder.CreateString(
-            HybridFlatMap::kAttributeName.data(),
-            HybridFlatMap::kAttributeName.size()),
+            HybridFlatMapType::kAttributeName.data(),
+            HybridFlatMapType::kAttributeName.size()),
         builder.CreateString(metadata.data(), metadata.size()));
     const auto attributes = builder.CreateVector(&attribute, 1);
     fbs::SchemaNodeBuilder nodeBuilder{builder};
@@ -235,29 +262,41 @@ TEST(SchemaSerializationTest, hybridFlatMapRejectsMalformedFlatMetadata) {
   };
 
   NIMBLE_ASSERT_THROW(
-      HybridFlatMap::deserialize("malformed"),
+      HybridFlatMap(ScalarKind::String, "malformed", &schemaPool()),
       "Hybrid FlatMap metadata attribute is malformed");
 
-  const auto emptyMetadata = HybridFlatMap{}.serialize();
+  const auto emptyMetadata = HybridFlatMap::serialize(
+      ScalarKind::String,
+      /*groups=*/{},
+      HybridFlatMap::KeyPresenceMode::kBitmap,
+      /*groupKeysLayout=*/nullptr,
+      &schemaPool());
   const auto schemaWithEmptyMetadata =
       encodeSchemaWithMetadataAttribute(emptyMetadata);
   NIMBLE_ASSERT_THROW(
-      SchemaDeserializer::deserialize(schemaWithEmptyMetadata),
+      SchemaDeserializer::deserialize(schemaWithEmptyMetadata, &schemaPool()),
       "Hybrid FlatMap requires at least 1 group(s)");
 
   NIMBLE_ASSERT_THROW(
-      HybridFlatMap::deserialize(
-          encodeRawMetadata({0, HybridFlatMap::kDefaultGroupId}, {1}, {})),
+      HybridFlatMap(
+          ScalarKind::String,
+          encodeRawMetadata({0, HybridFlatMap::kDefaultGroupId}, {1}, {}),
+          &schemaPool()),
       "Hybrid FlatMap group IDs and key counts must have the same size");
 
   NIMBLE_ASSERT_THROW(
-      HybridFlatMap::deserialize(encodeRawMetadata(
-          {0, HybridFlatMap::kDefaultGroupId}, {1, 1}, {"a"})),
+      HybridFlatMap(
+          ScalarKind::String,
+          encodeRawMetadata({0, HybridFlatMap::kDefaultGroupId}, {1, 1}, {"a"}),
+          &schemaPool()),
       "Hybrid FlatMap group key counts must match group keys size");
 
   NIMBLE_ASSERT_THROW(
-      HybridFlatMap::deserialize(encodeRawMetadata(
-          {0, HybridFlatMap::kDefaultGroupId}, {0, 0}, {"unexpected"})),
+      HybridFlatMap(
+          ScalarKind::String,
+          encodeRawMetadata(
+              {0, HybridFlatMap::kDefaultGroupId}, {0, 0}, {"unexpected"}),
+          &schemaPool()),
       "Hybrid FlatMap group key counts must match group keys size");
 }
 
@@ -446,7 +485,24 @@ TEST(SchemaSerializationTest, arrayWithOffsetsType) {
       arr.elements()->asScalar().scalarDescriptor().scalarKind());
 }
 
-TEST(SchemaSerializationTest, slidingWindowMapType) {
+TEST(SchemaSerializationTest, slidingWindowArrayType) {
+  SchemaBuilder schemaBuilder;
+  NIMBLE_SCHEMA(
+      schemaBuilder,
+      NIMBLE_ROW({{"swa", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())}}));
+  auto root = roundTrip(schemaBuilder);
+  auto& row = root->asRow();
+  ASSERT_EQ(1, row.childrenCount());
+  EXPECT_EQ(Kind::SlidingWindowArray, row.childAt(0)->kind());
+  const auto& array = row.childAt(0)->asSlidingWindowArray();
+  EXPECT_NE(
+      array.offsetsDescriptor().offset(), array.lengthsDescriptor().offset());
+  EXPECT_EQ(
+      ScalarKind::Int64,
+      array.elements()->asScalar().scalarDescriptor().scalarKind());
+}
+
+TEST(SchemaSerializationTest, mapWithOffsetsType) {
   SchemaBuilder schemaBuilder;
   NIMBLE_SCHEMA(
       schemaBuilder,
@@ -456,8 +512,8 @@ TEST(SchemaSerializationTest, slidingWindowMapType) {
   auto root = roundTrip(schemaBuilder);
   auto& row = root->asRow();
   ASSERT_EQ(1, row.childrenCount());
-  EXPECT_EQ(Kind::SlidingWindowMap, row.childAt(0)->kind());
-  auto& swm = row.childAt(0)->asSlidingWindowMap();
+  EXPECT_EQ(Kind::MapWithOffsets, row.childAt(0)->kind());
+  auto& swm = row.childAt(0)->asMapWithOffsets();
   EXPECT_EQ(
       ScalarKind::String,
       swm.keys()->asScalar().scalarDescriptor().scalarKind());
@@ -779,7 +835,7 @@ TEST(SchemaSerializationTest, schemaNodesFromTypeMatchesBuilderNodes) {
   offsetArray->setChildren(offsetArrayElement);
   offsetArray->setAttributes(kArrayAttrs);
 
-  auto slidingMap = schemaBuilder.createSlidingWindowMapTypeBuilder();
+  auto slidingMap = schemaBuilder.createMapWithOffsetsTypeBuilder();
   slidingMap->setChildren(
       schemaBuilder.createScalarTypeBuilder(ScalarKind::String),
       schemaBuilder.createScalarTypeBuilder(ScalarKind::Int32));

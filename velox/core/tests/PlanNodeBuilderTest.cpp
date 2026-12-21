@@ -664,7 +664,6 @@ TEST_F(PlanNodeBuilderTest, partitionedOutputNode) {
       std::make_shared<GatherPartitionFunctionSpec>();
   const RowTypePtr outputType = ROW({"c0"}, {BIGINT()});
   const auto serdeKind = "Presto";
-  const std::string transportOptions = R"({"exchangeId":"test"})";
 
   const auto verify =
       [&](const std::shared_ptr<const PartitionedOutputNode>& node) {
@@ -675,7 +674,6 @@ TEST_F(PlanNodeBuilderTest, partitionedOutputNode) {
         EXPECT_EQ(node->isReplicateNullsAndAny(), replicateNullsAndAny);
         EXPECT_EQ(node->outputType(), outputType);
         EXPECT_EQ(node->serdeKind(), serdeKind);
-        EXPECT_EQ(node->transportOptions(), transportOptions);
         EXPECT_EQ(node->partitionFunctionSpecPtr(), partitionFunctionSpec);
         EXPECT_EQ(node->sources(), std::vector<PlanNodePtr>{source_});
       };
@@ -690,15 +688,12 @@ TEST_F(PlanNodeBuilderTest, partitionedOutputNode) {
                         .outputType(outputType)
                         .serdeKind(serdeKind)
                         .transportKind(std::string{TransportKind::kInMemory})
-                        .transportOptions(transportOptions)
                         .source(source_)
                         .build();
   verify(node);
 
   const auto node2 = PartitionedOutputNode::Builder(*node).build();
   verify(node2);
-
-  EXPECT_EQ(node->serialize()["transportOptions"], transportOptions);
 }
 
 TEST_F(PlanNodeBuilderTest, hashJoinNode) {
@@ -714,14 +709,14 @@ TEST_F(PlanNodeBuilderTest, hashJoinNode) {
   const auto left =
       ValuesNode::Builder()
           .id("values_node_id_1")
-          .values({makeRowVector(
-              {"c0"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})})
+          .values({makeNamedRowVector(
+              "c0", makeFlatVector<int64_t>(std::vector<int64_t>{1}))})
           .build();
   const auto right =
       ValuesNode::Builder()
           .id("values_node_id_2")
-          .values({makeRowVector(
-              {"c1"}, {makeFlatVector<int64_t>(std::vector<int64_t>{2})})})
+          .values({makeNamedRowVector(
+              "c1", makeFlatVector<int64_t>(std::vector<int64_t>{2}))})
           .build();
   const auto outputType = ROW({"c0", "match"}, {BIGINT(), BOOLEAN()});
 
@@ -767,14 +762,14 @@ TEST_F(PlanNodeBuilderTest, mergeJoinNode) {
   const auto left =
       ValuesNode::Builder()
           .id("values_node_id_1")
-          .values({makeRowVector(
-              {"c0"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})})
+          .values({makeNamedRowVector(
+              "c0", makeFlatVector<int64_t>(std::vector<int64_t>{1}))})
           .build();
   const auto right =
       ValuesNode::Builder()
           .id("values_node_id_2")
-          .values({makeRowVector(
-              {"c1"}, {makeFlatVector<int64_t>(std::vector<int64_t>{2})})})
+          .values({makeNamedRowVector(
+              "c1", makeFlatVector<int64_t>(std::vector<int64_t>{2}))})
           .build();
   const auto outputType = ROW({"c0"}, {BIGINT()});
 
@@ -820,8 +815,8 @@ TEST_F(PlanNodeBuilderTest, indexLookupJoinNode) {
   const auto left =
       ValuesNode::Builder()
           .id("values_node_id_1")
-          .values({makeRowVector(
-              {"c0"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})})
+          .values({makeNamedRowVector(
+              "c0", makeFlatVector<int64_t>(std::vector<int64_t>{1}))})
           .build();
   const auto right =
       TableScanNode::Builder()
@@ -876,14 +871,14 @@ TEST_F(PlanNodeBuilderTest, nestedLoopJoinNode) {
   const auto left =
       ValuesNode::Builder()
           .id("values_node_id_1")
-          .values({makeRowVector(
-              {"c0"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})})
+          .values({makeNamedRowVector(
+              "c0", makeFlatVector<int64_t>(std::vector<int64_t>{1}))})
           .build();
   const auto right =
       ValuesNode::Builder()
           .id("values_node_id_2")
-          .values({makeRowVector(
-              {"c1"}, {makeFlatVector<int64_t>(std::vector<int64_t>{2})})})
+          .values({makeNamedRowVector(
+              "c1", makeFlatVector<int64_t>(std::vector<int64_t>{2}))})
           .build();
   const auto outputType = ROW({"c0"}, {BIGINT()});
 
@@ -1383,6 +1378,7 @@ TEST_F(PlanNodeBuilderTest, topNRowNumberNode) {
         EXPECT_EQ(node->sortingOrders(), sortingOrders);
         EXPECT_EQ(node->limit(), limit);
         EXPECT_TRUE(node->generateRowNumber());
+        EXPECT_FALSE(node->isPartial());
         EXPECT_EQ(node->outputType()->names().back(), rowNumberColumnName);
         EXPECT_EQ(node->sources().size(), 1);
         EXPECT_EQ(node->sources()[0], source_);
@@ -1395,6 +1391,7 @@ TEST_F(PlanNodeBuilderTest, topNRowNumberNode) {
                         .sortingOrders(sortingOrders)
                         .rowNumberColumnName(rowNumberColumnName)
                         .limit(limit)
+                        .isPartial(false)
                         .source(source_)
                         .build();
   verify(node);

@@ -20,7 +20,6 @@
 #include <random>
 
 #include "velox/dwio/nimble/encodings/ALPRDEncoding.h"
-#include "velox/dwio/nimble/encodings/legacy/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/selection/NestedAlpSizeEstimation.h"
 #include "velox/dwio/nimble/encodings/selection/tests/RandomEncodingSelectionPolicy.h"
@@ -198,25 +197,14 @@ class ALPRDSelectionTest : public ::testing::Test {
   }
 
   void check(std::string_view encoded, std::span<const PhysicalType> values) {
-    for (auto useLegacy : {false, true}) {
-      SCOPED_TRACE(useLegacy);
-      // Legacy containers use fixed prefixes. The shared ALPRD decoder accepts
-      // both formats; compact-prefix container trees use the native factory.
-      if (useLegacy && Config::useVarint &&
-          EncodingPrefix::encodingType(encoded) != EncodingType::ALPRD) {
-        continue;
-      }
-      auto decoder = useLegacy
-          ? legacy::EncodingFactory(options_).create(*pool_, encoded, nullptr)
-          : EncodingFactory(options_).create(*pool_, encoded, nullptr);
-      ScopedVector<PhysicalType> actual{
-          values.size(), pool_.get(), options_.bufferPool};
-      std::fill(actual.begin(), actual.end(), 0);
-      decoder->materialize(values.size(), actual.data());
-      EXPECT_THAT(
-          (std::span<const PhysicalType>{actual}),
-          ::testing::ElementsAreArray(values));
-    }
+    auto decoder = EncodingFactory(options_).create(*pool_, encoded, nullptr);
+    ScopedVector<PhysicalType> actual{
+        values.size(), pool_.get(), options_.bufferPool};
+    std::fill(actual.begin(), actual.end(), 0);
+    decoder->materialize(values.size(), actual.data());
+    EXPECT_THAT(
+        (std::span<const PhysicalType>{actual}),
+        ::testing::ElementsAreArray(values));
   }
 
   std::shared_ptr<velox::memory::MemoryPool> pool_;
@@ -508,6 +496,7 @@ TYPED_TEST(ALPRDSelectionTest, childReadFactorsChooseSizesForParent) {
                    preferred,
                    numValues,
                    Statistics<ChildT>::create(sample),
+                   /*nestedEncodingReadFactors=*/{},
                    this->options_)
             .value();
       };
@@ -569,12 +558,14 @@ TYPED_TEST(ALPRDSelectionTest, projectedChildrenUseSafeSelectedEstimator) {
       EncodingType::FixedBitWidth,
       children.rowCount,
       Statistics<uint16_t>::create(children.codes),
+      /*nestedEncodingReadFactors=*/{},
       this->options_);
   const auto rightPartsSize =
       detail::EncodingSizeEstimation<PhysicalType>::estimateSize(
           EncodingType::FixedBitWidth,
           children.rowCount,
           Statistics<PhysicalType>::create(children.rightParts),
+          /*nestedEncodingReadFactors=*/{},
           this->options_);
   ASSERT_FALSE(children.exceptionPositions.empty());
   std::array<uint32_t, 2> projectedExceptionPositions{};
@@ -589,12 +580,14 @@ TYPED_TEST(ALPRDSelectionTest, projectedChildrenUseSafeSelectedEstimator) {
           EncodingType::FixedBitWidth,
           children.exceptionCount,
           Statistics<uint32_t>::create(exceptionPositionValues),
+          /*nestedEncodingReadFactors=*/{},
           this->options_);
   const auto exceptionHighPartsSize =
       detail::EncodingSizeEstimation<uint16_t>::estimateSize(
           EncodingType::FixedBitWidth,
           children.exceptionCount,
           Statistics<uint16_t>::create(children.exceptionHighParts),
+          /*nestedEncodingReadFactors=*/{},
           this->options_);
   ASSERT_TRUE(codesSize.has_value());
   ASSERT_TRUE(rightPartsSize.has_value());
@@ -692,6 +685,7 @@ TEST(
             encodingType,
             numericValues,
             numericStatistics,
+            /*nestedEncodingReadFactors=*/{},
             Encoding::Options{}));
   }
 
@@ -1792,7 +1786,12 @@ TEST(ALPRDSelectionConfigurationTest, optInAndFloatingPointEligibility) {
       {{EncodingType::ALPRD, 1}}, std::nullopt, std::nullopt};
   EXPECT_FALSE(
       detail::EncodingSizeEstimation<uint64_t>::estimateSize(
-          integerPolicy, EncodingType::ALPRD, values, statistics, {}));
+          integerPolicy,
+          EncodingType::ALPRD,
+          values,
+          statistics,
+          /*nestedEncodingReadFactors=*/{},
+          {}));
   ManualEncodingSelectionPolicy<double> floatingPointPolicy{
       {{EncodingType::ALPRD, 1}}, std::nullopt, std::nullopt};
   EXPECT_FALSE(
@@ -1801,6 +1800,7 @@ TEST(ALPRDSelectionConfigurationTest, optInAndFloatingPointEligibility) {
           EncodingType::ALPRD,
           std::span<const uint64_t>{},
           Statistics<uint64_t>::create({}),
+          /*nestedEncodingReadFactors=*/{},
           {}));
 }
 

@@ -24,7 +24,9 @@
 #include "velox/dwio/common/FileMetadata.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/dwio/parquet/writer/arrow/Metadata.h"
+#include "velox/dwio/parquet/writer/arrow/Schema.h"
 #include "velox/dwio/parquet/writer/arrow/Statistics.h"
+#include "velox/dwio/parquet/writer/arrow/Types.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox::connector::hive::iceberg {
@@ -32,7 +34,7 @@ namespace facebook::velox::connector::hive::iceberg {
 namespace {
 
 void addAllRecursive(
-    const parquet::ParquetFieldId& field,
+    const dwio::common::FieldId& field,
     const TypePtr& type,
     std::unordered_set<int32_t>& fieldIds) {
   fieldIds.insert(field.fieldId);
@@ -51,7 +53,7 @@ void addAllRecursive(
 // @param type The Velox type corresponding to this field.
 // @param fieldIds Output set to populate with field IDs to skip.
 void collectSkipBoundsFieldIds(
-    const parquet::ParquetFieldId& field,
+    const dwio::common::FieldId& field,
     const TypePtr& type,
     std::unordered_set<int32_t>& fieldIds) {
   VELOX_CHECK_NOT_NULL(type, "Input column type cannot be null.");
@@ -144,6 +146,12 @@ IcebergDataFileStatisticsPtr IcebergParquetStatsCollector::aggregate(
             }
           }
         }
+      } else if (metadata->schema()->column(j)->logicalType()->isNull()) {
+        // NullType columns have SortOrder::kUnknown so the Parquet writer
+        // never initialises a statistics object for them. All values are
+        // NULL by definition, so null_value_count equals the row count.
+        stats.nullValueCount =
+            stats.nullValueCount.value_or(0) + columnChunk->numValues();
       }
     }
   }

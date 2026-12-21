@@ -25,6 +25,17 @@
 
 namespace torch::wave {
 
+void WaveConfig::enableDeviceSetup() {
+  deviceAlloc = true;
+  deviceSizeCheck = true;
+  deviceSizing = true;
+  devicePlacement = true;
+  deviceGrid = true;
+  convergedSetup = true;
+  wideSetup = true;
+  hostFetch = 1;
+}
+
 std::string WaveConfig::toString() const {
   // Take the defaults from a default-constructed config rather than repeating
   // them here. A repeated default that drifts from the header still compiles
@@ -88,6 +99,36 @@ std::string WaveConfig::toString() const {
   addBool("kernelLineInfo", &WaveConfig::kernelLineInfo);
   addBool("debugSingleOps", &WaveConfig::debugSingleOps);
   addBool("autoAdjustCost", &WaveConfig::autoAdjustCost);
+  addBool("costCountsBarrierWait", &WaveConfig::costCountsBarrierWait);
+  addBool("concatResultSlots", &WaveConfig::concatResultSlots);
+  addBool("groupUnreleasedValues", &WaveConfig::groupUnreleasedValues);
+  addBool("groupViewedValues", &WaveConfig::groupViewedValues);
+  addBool("groupArena", &WaveConfig::groupArena);
+  addInt("groupArenaMaxBytes", &WaveConfig::groupArenaMaxBytes);
+  addBool("deviceSymbols", &WaveConfig::deviceSymbols);
+  addBool("checkGridDescriptor", &WaveConfig::checkGridDescriptor);
+  addBool("checkExports", &WaveConfig::checkExports);
+  addBool("gridEqualFinish", &WaveConfig::gridEqualFinish);
+  addBool("deviceGrid", &WaveConfig::deviceGrid);
+  addInt("gridSkipRefresh", &WaveConfig::gridSkipRefresh);
+  addFloat("gridSkipTolerance", &WaveConfig::gridSkipTolerance);
+  addBool("residentBlocks", &WaveConfig::residentBlocks);
+  addInt("testFailedStep", &WaveConfig::testFailedStep);
+  addBool("checkDemands", &WaveConfig::checkDemands);
+  addBool("deviceAlloc", &WaveConfig::deviceAlloc);
+  addInt("deviceAllocMarginPct", &WaveConfig::deviceAllocMarginPct);
+  addInt("hostFetch", &WaveConfig::hostFetch);
+  addBool("hostSizedGroups", &WaveConfig::hostSizedGroups);
+  addBool("setupStream", &WaveConfig::setupStream);
+  addBool("convergedSetup", &WaveConfig::convergedSetup);
+  addBool("deviceGridLearn", &WaveConfig::deviceGridLearn);
+  addBool("wideSetup", &WaveConfig::wideSetup);
+  addBool("checkSizeExprs", &WaveConfig::checkSizeExprs);
+  addBool("sizeExprsFromInputs", &WaveConfig::sizeExprsFromInputs);
+  addBool("deviceSizeCheck", &WaveConfig::deviceSizeCheck);
+  addBool("deviceSizing", &WaveConfig::deviceSizing);
+  addBool("deviceSizingPoison", &WaveConfig::deviceSizingPoison);
+  addBool("devicePlacement", &WaveConfig::devicePlacement);
   addBool("uniformCost", &WaveConfig::uniformCost);
   addBool("launchPerOp", &WaveConfig::launchPerOp);
   addBool("dedupProjectOps", &WaveConfig::dedupProjectOps);
@@ -95,6 +136,13 @@ std::string WaveConfig::toString() const {
   addBool("enableReuse", &WaveConfig::enableReuse);
   addBool("elideClones", &WaveConfig::elideClones);
   addBool("recognizeDisjointCopies", &WaveConfig::recognizeDisjointCopies);
+  addBool("reinplaceScatters", &WaveConfig::reinplaceScatters);
+  addBool("disjointWriteOrdering", &WaveConfig::disjointWriteOrdering);
+  addBool("staticLeafIndex", &WaveConfig::staticLeafIndex);
+  addBool("constantSizes", &WaveConfig::constantSizes);
+  addBool("verifyStaticSizes", &WaveConfig::verifyStaticSizes);
+  addBool("fuseThroughViews", &WaveConfig::fuseThroughViews);
+  addBool("fuseRowReductions", &WaveConfig::fuseRowReductions);
   addBool("skipRepeatedWaits", &WaveConfig::skipRepeatedWaits);
   addBool("completionCounters", &WaveConfig::completionCounters);
   addBool("scanOutputReturnBarrier", &WaveConfig::scanOutputReturnBarrier);
@@ -104,6 +152,9 @@ std::string WaveConfig::toString() const {
   addBool("cseViews", &WaveConfig::cseViews);
   addBool("decomposeLists", &WaveConfig::decomposeLists);
   addBool("twMad", &WaveConfig::twMad);
+  addBool("packInputs", &WaveConfig::packInputs);
+  addBool("packWindows", &WaveConfig::packWindows);
+  addBool("packAbsorbGetter", &WaveConfig::packAbsorbGetter);
   addBool("twFusedMad", &WaveConfig::twFusedMad);
   addBool("madChains", &WaveConfig::madChains);
   addInt("madInsertBlocksPerSm", &WaveConfig::madInsertBlocksPerSm);
@@ -120,11 +171,6 @@ std::string WaveConfig::toString() const {
   addBool("duplicateMetadata", &WaveConfig::duplicateMetadata);
   addBool("configPerOp", &WaveConfig::configPerOp);
   addBool("deferSizeOutputs", &WaveConfig::deferSizeOutputs);
-  addBool("donateBuffers", &WaveConfig::donateBuffers);
-  addInt("donationCarryBytes", &WaveConfig::donationCarryBytes);
-  addBool("enableAllocGroup", &WaveConfig::enableAllocGroup);
-  addBool("enableConcatAllocGroup", &WaveConfig::enableConcatAllocGroup);
-  addBool("enableLifetimeAllocGroup", &WaveConfig::enableLifetimeAllocGroup);
   addBool("orderBlocksByCost", &WaveConfig::orderBlocksByCost);
   addBool("partitionLaunches", &WaveConfig::partitionLaunches);
   addInt("maxLaunchWaves", &WaveConfig::maxLaunchWaves);

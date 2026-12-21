@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <functional>
+
 #include "velox/common/base/CountBits.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/CoreTypeSystem.h"
@@ -476,7 +478,7 @@ VectorPtr CastExpr::applyDecimalToFloatCast(
             unscaledValue, scale, rowSize, buffer.data());
         resultBuffer[row] =
             util::Converter<ToKind>::tryCast(StringView(buffer.data(), size))
-                .thenOrThrow(folly::identity, [&](const Status& status) {
+                .thenOrThrow(std::identity{}, [&](const Status& status) {
                   VELOX_USER_FAIL("{}", status.message());
                 });
       }
@@ -492,14 +494,14 @@ VectorPtr CastExpr::applyDecimalToFloatCast(
       if constexpr (ToKind == TypeKind::REAL) {
         const double output =
             util::Converter<TypeKind::DOUBLE>::tryCast(unscaledValue)
-                .thenOrThrow(folly::identity, [&](const Status& status) {
+                .thenOrThrow(std::identity{}, [&](const Status& status) {
                   VELOX_USER_FAIL("{}", status.message());
                 });
         resultBuffer[row] = static_cast<To>(output / scaleFactor);
       } else {
         const auto output =
             util::Converter<ToKind>::tryCast(unscaledValue)
-                .thenOrThrow(folly::identity, [&](const Status& status) {
+                .thenOrThrow(std::identity{}, [&](const Status& status) {
                   VELOX_USER_FAIL("{}", status.message());
                 });
         resultBuffer[row] = output / scaleFactor;
@@ -534,7 +536,7 @@ VectorPtr CastExpr::applyDecimalToIntegralCast(
     applyToSelectedNoThrowLocal(context, rows, result, [&](vector_size_t row) {
       auto value = simpleInput->valueAt(row);
       auto integralPart = value / scaleFactor;
-      if (hooks_->getPolicy() != SparkTryCastPolicy) {
+      if (hooks_->getPolicy() != SparkAnsiCastPolicy) {
         auto fractionPart = value % scaleFactor;
         auto sign = value >= 0 ? 1 : -1;
         bool needsRoundUp =
@@ -696,9 +698,9 @@ void CastExpr::applyCastPrimitives(
             row, context, inputSimpleVector, resultFlatVector);
       });
       break;
-    case SparkTryCastPolicy:
+    case SparkAnsiCastPolicy:
       applyToSelectedNoThrowLocal(context, rows, result, [&](int row) {
-        applyCastKernel<ToKind, FromKind, util::SparkTryCastPolicy>(
+        applyCastKernel<ToKind, FromKind, util::SparkAnsiCastPolicy>(
             row, context, inputSimpleVector, resultFlatVector);
       });
       break;

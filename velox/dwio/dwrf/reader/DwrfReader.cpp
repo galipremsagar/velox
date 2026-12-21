@@ -16,6 +16,7 @@
 
 #include "velox/dwio/dwrf/reader/DwrfReader.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 
@@ -128,7 +129,9 @@ void DwrfUnit::load() {
 }
 
 void DwrfUnit::unload() {
-  cachedIoSize_.reset();
+  // Keep cachedIoSize_: it depends only on the stripe and projection. Prefetch
+  // admission unloads rejected units and calls getIoSize() again on every
+  // retry; a cached size avoids repeating fetchStripe() on the reader thread.
   stripeStreams_.reset();
   columnReader_.reset();
   selectiveColumnReader_.reset();
@@ -172,7 +175,8 @@ void DwrfUnit::ensureDecoders() {
       stripeIndex_,
       splitStats_.get());
 
-  auto* scanSpec = options_.scanSpec().get();
+  auto* scanSpec =
+      stripeReaderBase_.getReader().readerOptions().scanSpec().get();
   const auto& fileType = stripeReaderBase_.getReader().schemaWithId();
   FlatMapContext flatMapContext;
   flatMapContext.keySelectionCallback = options_.keySelectionCallback();
@@ -262,7 +266,7 @@ DwrfRowReader::DwrfRowReader(
     : StripeReaderBase(reader),
       options_(opts),
       columnSelector_{
-          options_.scanSpec() != nullptr
+          reader->readerOptions().scanSpec() != nullptr
               ? nullptr
               : std::make_shared<ColumnSelector>(ColumnSelector::apply(
                     options_.selector(),
@@ -301,6 +305,8 @@ DwrfRowReader::DwrfRowReader(
   if (stripeCeiling_ == 0) {
     stripeCeiling_ = firstStripe_;
   }
+
+  initSplitRowRange();
 
   const auto stripeCountCallback = options_.stripeCountCallback();
   if (stripeCountCallback) {
@@ -388,12 +394,70 @@ std::unique_ptr<dwio::common::UnitLoader> DwrfRowReader::getUnitLoader() {
   return unitLoaderFactory->create(std::move(loadUnits), 0);
 }
 
+void DwrfRowReader::initSplitRowRange() {
+  const auto& splitRowRange = options_.splitRowRange();
+  if (!splitRowRange.has_value() || emptyFile()) {
+    return;
+  }
+  const auto& fileFooter = getReader().footer();
+  const uint64_t splitStartRow = firstRowOfStripe_[firstStripe_];
+  const uint64_t splitNumRows = firstRowOfStripe_[stripeCeiling_ - 1] +
+      fileFooter.stripes(stripeCeiling_ - 1).numberOfRows() - splitStartRow;
+  if (splitRowRange->firstRow >= splitNumRows || splitRowRange->numRows == 0) {
+    firstStripe_ = fileFooter.stripesSize();
+    currentStripe_ = firstStripe_;
+    stripeCeiling_ = firstStripe_;
+    return;
+  }
+
+  const uint64_t startRow = splitStartRow + splitRowRange->firstRow;
+  const uint64_t endRow = startRow +
+      std::min(splitRowRange->numRows, splitNumRows - splitRowRange->firstRow);
+  while (firstStripe_ + 1 < stripeCeiling_ &&
+         firstRowOfStripe_[firstStripe_ + 1] <= startRow) {
+    ++firstStripe_;
+  }
+  while (stripeCeiling_ - 1 > firstStripe_ &&
+         firstRowOfStripe_[stripeCeiling_ - 1] >= endRow) {
+    --stripeCeiling_;
+  }
+  currentStripe_ = firstStripe_;
+  firstStripeStartRow_ = startRow - firstRowOfStripe_[firstStripe_];
+  lastStripeNumRows_ = endRow - firstRowOfStripe_[stripeCeiling_ - 1];
+}
+
+void DwrfRowReader::seekToSplitRowRangeStart(uint64_t strideSize) {
+  auto& selectiveReader = getSelectiveColumnReader();
+  const bool useStrides = selectiveReader != nullptr && strideSize > 0;
+  // checkSkipStrides() computes the strides to skip only at row 0.
+  if (useStrides) {
+    computeStridesToSkip(strideSize);
+  }
+  currentRowInStripe_ = firstStripeStartRow_;
+  if (selectiveReader == nullptr) {
+    getColumnReader()->skip(firstStripeStartRow_);
+    return;
+  }
+  // Jump to the row group only if the stripe has a row index; a file can
+  // record a stride without writing one.
+  const auto startRowGroup = useStrides ? firstStripeStartRow_ / strideSize : 0;
+  if (startRowGroup > 0 && startRowGroup < stridesToSkipSize_) {
+    selectiveReader->seekToRowGroup(startRowGroup);
+  }
+  // Unlike skip(), seekTo() also advances the reader's own read offset.
+  selectiveReader->seekTo(firstStripeStartRow_, /*readsNullsOnly=*/false);
+}
+
 uint64_t DwrfRowReader::seekToRow(uint64_t rowNumber) {
+  VELOX_USER_CHECK(
+      !options_.splitRowRange().has_value(),
+      "Seeking is not supported with a split row range");
   // Empty file
   if (emptyFile()) {
     return 0;
   }
   nextRowNumber_.reset();
+  recomputeStridesToSkip_ = true;
 
   // If we are reading only a portion of the file (bounded by firstStripe_ and
   // stripeCeiling_), seeking before or after the portion of interest should
@@ -519,6 +583,19 @@ uint64_t DwrfRowReader::skipRows(uint64_t numberOfRowsToSkip) {
   return previousRow_ - initialRow;
 }
 
+void DwrfRowReader::computeStridesToSkip(uint64_t strideSize) {
+  StatsContext context(getReader().writerName(), getReader().writerVersion());
+  DwrfData::FilterRowGroupsResult res;
+  getSelectiveColumnReader()->filterRowGroups(strideSize, context, res);
+  if (auto& metadataFilter = options_.metadataFilter()) {
+    metadataFilter->eval(res.metadataFilterResults, res.filterResult);
+  }
+  stridesToSkip_ = res.filterResult.data();
+  stridesToSkipSize_ = res.totalCount;
+  stripeStridesToSkip_[currentStripe_] = std::move(res.filterResult);
+  recomputeStridesToSkip_ = false;
+}
+
 void DwrfRowReader::checkSkipStrides(uint64_t strideSize) {
   if (!getSelectiveColumnReader() || strideSize == 0 ||
       currentRowInStripe_ % strideSize != 0) {
@@ -526,21 +603,13 @@ void DwrfRowReader::checkSkipStrides(uint64_t strideSize) {
   }
 
   if (currentRowInStripe_ == 0 || recomputeStridesToSkip_) {
-    StatsContext context(getReader().writerName(), getReader().writerVersion());
-    DwrfData::FilterRowGroupsResult res;
-    getSelectiveColumnReader()->filterRowGroups(strideSize, context, res);
-    if (auto& metadataFilter = options_.metadataFilter()) {
-      metadataFilter->eval(res.metadataFilterResults, res.filterResult);
-    }
-    stridesToSkip_ = res.filterResult.data();
-    stridesToSkipSize_ = res.totalCount;
-    stripeStridesToSkip_[currentStripe_] = std::move(res.filterResult);
-    recomputeStridesToSkip_ = false;
+    computeStridesToSkip(strideSize);
   }
 
   bool foundStridesToSkip = false;
   auto currentStride = currentRowInStripe_ / strideSize;
-  while (currentStride < stridesToSkipSize_ &&
+  while (currentRowInStripe_ < rowsInCurrentStripe_ &&
+         currentStride < stridesToSkipSize_ &&
          bits::isBitSet(stridesToSkip_, currentStride)) {
     foundStridesToSkip = true;
     currentRowInStripe_ =
@@ -586,8 +655,9 @@ void DwrfRowReader::readNext(
 }
 
 uint64_t DwrfRowReader::skip(uint64_t numValues) {
-  if (getSelectiveColumnReader()) {
-    return getSelectiveColumnReader()->skip(numValues);
+  if (auto& reader = getSelectiveColumnReader()) {
+    reader->seekTo(reader->readOffset() + numValues, false);
+    return numValues;
   } else {
     return getColumnReader()->skip(numValues);
   }
@@ -602,8 +672,15 @@ int64_t DwrfRowReader::nextRowNumber() {
   while (currentStripe_ < stripeCeiling_) {
     if (currentRowInStripe_ == 0) {
       if (getReader().randomSkip()) {
-        const auto numStripeRows =
-            getReader().footer().stripes(currentStripe_).numberOfRows();
+        // Only the stripe's rows in the split row range count.
+        const bool isFirstStripe = currentStripe_ == firstStripe_;
+        const bool isLastStripe = lastStripeNumRows_.has_value() &&
+            currentStripe_ + 1 == stripeCeiling_;
+        const uint64_t endRow = isLastStripe
+            ? *lastStripeNumRows_
+            : getReader().footer().stripes(currentStripe_).numberOfRows();
+        const uint64_t startRow = isFirstStripe ? firstStripeStartRow_ : 0;
+        const auto numStripeRows = endRow - startRow;
         const auto skipRows = getReader().randomSkip()->nextSkip();
         if (skipRows >= numStripeRows) {
           getReader().randomSkip()->consume(numStripeRows);
@@ -616,6 +693,9 @@ int64_t DwrfRowReader::nextRowNumber() {
       }
       loadCurrentStripe();
       VELOX_CHECK_NOT_NULL(currentUnit_);
+      if (currentStripe_ == firstStripe_ && firstStripeStartRow_ > 0) {
+        seekToSplitRowRangeStart(strideSize);
+      }
     }
 
     checkSkipStrides(strideSize);
@@ -717,6 +797,9 @@ void DwrfRowReader::loadCurrentStripe() {
   const auto loadUnitIdx = currentStripe_ - firstStripe_;
   currentUnit_ = castDwrfUnit(&unitLoader_->getLoadedUnit(loadUnitIdx));
   rowsInCurrentStripe_ = currentUnit_->getNumRows();
+  if (lastStripeNumRows_.has_value() && currentStripe_ + 1 == stripeCeiling_) {
+    rowsInCurrentStripe_ = *lastStripeNumRows_;
+  }
 }
 
 size_t DwrfRowReader::estimatedReaderMemory() const {
@@ -929,22 +1012,25 @@ void DwrfReader::updateColumnNamesFromTableSchema() {
 
 namespace {
 
+// Key of the field-ID attributes Iceberg writes, which Iceberg reads without
+// setting ReaderOptions::fieldIdAttributeKey().
 constexpr std::string_view kIcebergFieldIdKey{"iceberg.id"};
 
 using AttributesByNode = std::
     unordered_map<uint32_t, std::vector<std::pair<std::string, std::string>>>;
 
-// Returns the Iceberg field id ("iceberg.id") attribute on the schema node with
-// the given pre-order id, if present and parseable.
-std::optional<int32_t> icebergFieldId(
+// Returns the field ID in the attribute 'key' of the schema node with the given
+// pre-order ID, if present and parseable.
+std::optional<int32_t> fieldIdOf(
     const AttributesByNode& attributesByNode,
-    uint32_t nodeId) {
+    uint32_t nodeId,
+    std::string_view key) {
   auto it = attributesByNode.find(nodeId);
   if (it == attributesByNode.end()) {
     return std::nullopt;
   }
-  for (const auto& [key, value] : it->second) {
-    if (key == kIcebergFieldIdKey) {
+  for (const auto& [attributeKey, value] : it->second) {
+    if (attributeKey == key) {
       int32_t parsed = 0;
       const auto* begin = value.data();
       const auto* end = begin + value.size();
@@ -957,92 +1043,6 @@ std::optional<int32_t> icebergFieldId(
   return std::nullopt;
 }
 
-// Recursively rebuilds the file node's type, renaming file columns to the
-// requested (table) names that share their Iceberg field id. 'tableType' is the
-// matched requested node and 'tableChildFieldIds' holds its children's field id
-// trees. File columns without a matching requested field id are renamed to a
-// non-colliding sentinel so a downstream name match cannot bind them (this is
-// what makes drop + re-add of a column with the same name resolve correctly).
-TypePtr renameByFieldId(
-    const dwio::common::TypeWithId& fileNode,
-    const AttributesByNode& attributesByNode,
-    const TypePtr& tableType,
-    const std::vector<dwio::common::ParquetFieldId>& tableChildFieldIds) {
-  const auto& fileType = fileNode.type();
-  if (fileType->kind() != tableType->kind()) {
-    return fileType;
-  }
-
-  if (fileType->isRow()) {
-    const auto& tableRow = tableType->asRow();
-    const auto numTableChildren =
-        std::min<size_t>(tableRow.size(), tableChildFieldIds.size());
-    std::unordered_map<int32_t, size_t> tableChildByFieldId;
-    tableChildByFieldId.reserve(numTableChildren);
-    for (size_t j = 0; j < numTableChildren; ++j) {
-      tableChildByFieldId.emplace(tableChildFieldIds[j].fieldId, j);
-    }
-
-    std::vector<std::string> names;
-    std::vector<TypePtr> types;
-    names.reserve(fileNode.size());
-    types.reserve(fileNode.size());
-    for (size_t i = 0; i < fileNode.size(); ++i) {
-      const auto& fileChild = *fileNode.childAt(static_cast<uint32_t>(i));
-      const auto fieldId = icebergFieldId(attributesByNode, fileChild.id());
-      std::optional<size_t> tableChildIdx;
-      if (fieldId.has_value()) {
-        auto match = tableChildByFieldId.find(*fieldId);
-        if (match != tableChildByFieldId.end()) {
-          tableChildIdx = match->second;
-        }
-      }
-      if (tableChildIdx.has_value()) {
-        names.push_back(tableRow.nameOf(static_cast<uint32_t>(*tableChildIdx)));
-        types.push_back(renameByFieldId(
-            fileChild,
-            attributesByNode,
-            tableRow.childAt(static_cast<uint32_t>(*tableChildIdx)),
-            tableChildFieldIds[*tableChildIdx].children));
-      } else {
-        names.push_back(fmt::format("$dwrf_unmatched_{}", fileChild.id()));
-        types.push_back(fileChild.type());
-      }
-    }
-    return ROW(std::move(names), std::move(types));
-  }
-
-  if (fileType->isArray()) {
-    if (tableChildFieldIds.empty() || fileNode.size() == 0) {
-      return fileType;
-    }
-    return ARRAY(renameByFieldId(
-        *fileNode.childAt(0),
-        attributesByNode,
-        tableType->asArray().elementType(),
-        tableChildFieldIds[0].children));
-  }
-
-  if (fileType->isMap()) {
-    if (tableChildFieldIds.size() < 2 || fileNode.size() < 2) {
-      return fileType;
-    }
-    auto keyType = renameByFieldId(
-        *fileNode.childAt(0),
-        attributesByNode,
-        tableType->asMap().keyType(),
-        tableChildFieldIds[0].children);
-    auto valueType = renameByFieldId(
-        *fileNode.childAt(1),
-        attributesByNode,
-        tableType->asMap().valueType(),
-        tableChildFieldIds[1].children);
-    return MAP(std::move(keyType), std::move(valueType));
-  }
-
-  return fileType;
-}
-
 } // namespace
 
 void DwrfReader::updateColumnNamesFromFieldIds() {
@@ -1050,15 +1050,25 @@ void DwrfReader::updateColumnNamesFromFieldIds() {
   const auto& tableSchema = options.fileSchema();
   const auto& fieldIds = options.fieldIds();
   const auto& footer = readerBase_->footer();
-  // Field ids are carried as "iceberg.id" attributes on the footer types, in
-  // either the DWRF or ORC proto variant (Iceberg manifest-tags DWRF as ORC).
+  // Field ids are carried as attributes on the footer types, in either the
+  // DWRF or ORC proto variant (Iceberg manifest-tags DWRF as ORC).
   const auto attributesByNode = ProtoUtils::readAttributes(footer);
-  if (attributesByNode.empty()) {
-    // The file carries no Iceberg field-id attributes (written before field-id
-    // support, by a non-Iceberg writer, or a Hive-migrated table). Field-id
-    // resolution is impossible, so fall back to position-based name mapping
-    // (rename file columns to the requested table names by position), matching
-    // the behavior used for non-field-id column mapping. This keeps
+  const std::string_view key = options.fieldIdAttributeKey().empty()
+      ? kIcebergFieldIdKey
+      : std::string_view(options.fieldIdAttributeKey());
+  // With required field IDs, the file fails below on its first column.
+  if (std::none_of(
+          attributesByNode.begin(),
+          attributesByNode.end(),
+          [&](const auto& node) {
+            return fieldIdOf(attributesByNode, node.first, key).has_value();
+          }) &&
+      !options.requireFieldIds()) {
+    // The file carries no field ids under 'key' (written before field-id
+    // support, by a writer without field ids, or a Hive-migrated table).
+    // Field-id resolution is impossible, so fall back to position-based name
+    // mapping (rename file columns to the requested table names by position),
+    // matching the behavior used for non-field-id column mapping. This keeps
     // physically-present columns bound to the file instead of being treated as
     // missing and wrongly filled with defaults/nulls.
     updateColumnNamesFromTableSchema();
@@ -1067,8 +1077,13 @@ void DwrfReader::updateColumnNamesFromFieldIds() {
 
   const auto fileWithId =
       dwio::common::TypeWithId::create(readerBase_->schema());
-  auto renamed =
-      renameByFieldId(*fileWithId, attributesByNode, tableSchema, fieldIds);
+  auto renamed = dwio::common::Reader::renameColumnsByFieldId(
+      *fileWithId,
+      [&](uint32_t nodeId) { return fieldIdOf(attributesByNode, nodeId, key); },
+      tableSchema,
+      fieldIds,
+      options.requireFieldIds(),
+      readerBase_->bufferedInput().getName());
   readerBase_->setSchema(std::dynamic_pointer_cast<const RowType>(renamed));
 }
 

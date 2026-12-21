@@ -24,7 +24,9 @@
 #include <string>
 
 #include <folly/Conv.h>
+#include <folly/container/F14Map.h>
 
+#include "velox/common/EnumDefine.h"
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/file/FileSystems.h"
@@ -34,7 +36,6 @@
 #include "velox/common/time/Timer.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/ExchangeTransportRegistry.h"
-#include "velox/exec/FixedPointLoop.h"
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/exec/InMemoryExchangeClient.h"
 #include "velox/exec/IndexLookupJoinBridge.h"
@@ -49,6 +50,8 @@
 #include "velox/exec/SpatialJoinBuild.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
+#include "velox/exec/VectorSearchJoinBridge.h"
+#include "velox/exec/fixedpoint/FixedPointLoop.h"
 
 using facebook::velox::common::testutil::TestValue;
 
@@ -246,13 +249,13 @@ class QueueSplitsStore : public SplitsStore {
   }
 
   bool nextSplit(
-      std::optional<uint32_t> driverId,
+      uint32_t driverId,
       int maxPreloadSplits,
       const ConnectorSplitPreloadFunc& preload,
       Split& split,
       ContinueFuture& future) override {
     if (!splits_.empty()) {
-      split = getSplit(maxPreloadSplits, preload);
+      split = getSplit(driverId, maxPreloadSplits, preload);
       return true;
     }
     if (tryGetBarrier(driverId, split)) {
@@ -264,11 +267,26 @@ class QueueSplitsStore : public SplitsStore {
     future = makeFuture();
     return false;
   }
-
-  bool allSplitsConsumed() const override {
-    return noMoreSplits_ && splits_.empty();
-  }
 };
+
+// Identifies the split sources consumed by a pipeline, including an index
+// lookup source that is managed by its join operator rather than a leaf driver.
+std::vector<core::PlanNodeId> splitSourceIds(const DriverFactory& factory) {
+  std::vector<core::PlanNodeId> ids;
+  for (const auto& node : factory.planNodes) {
+    if (node->sources().empty() && node->requiresSplits() &&
+        !node->is<core::FixedPointNode>()) {
+      ids.push_back(node->id());
+    } else if (isIndexLookupJoin(node.get())) {
+      const auto* join =
+          checkedPointerCast<const core::IndexLookupJoinNode>(node.get());
+      if (join->needsIndexSplit()) {
+        ids.push_back(join->lookupSource()->id());
+      }
+    }
+  }
+  return ids;
+}
 
 void noMoreSplitsForStore(
     SplitsStore* splitsStore,
@@ -289,19 +307,21 @@ void noMoreSplitsForStore(
 
 } // namespace
 
-std::string executionModeString(Task::ExecutionMode mode) {
-  switch (mode) {
-    case Task::ExecutionMode::kSerial:
-      return "Serial";
-    case Task::ExecutionMode::kParallel:
-      return "Parallel";
-    default:
-      return fmt::format("Unknown {}", static_cast<int>(mode));
-  }
+namespace {
+const auto& executionModeNames() {
+  static const folly::F14FastMap<Task::ExecutionMode, std::string_view> kNames =
+      {
+          {Task::ExecutionMode::kSerial, "Serial"},
+          {Task::ExecutionMode::kParallel, "Parallel"},
+      };
+  return kNames;
 }
+} // namespace
+
+VELOX_DEFINE_EMBEDDED_ENUM_NAME(Task, ExecutionMode, executionModeNames)
 
 std::ostream& operator<<(std::ostream& out, Task::ExecutionMode mode) {
-  return out << executionModeString(mode);
+  return out << Task::toName(mode);
 }
 
 std::string taskStateString(TaskState state) {
@@ -387,6 +407,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   return Task::create(
@@ -400,6 +421,7 @@ std::shared_ptr<Task> Task::create(
       memoryArbitrationPriority,
       std::move(spillDiskOpts),
       std::move(onError),
+      std::move(onObserved),
       fixedPointOptions,
       nested);
 }
@@ -415,6 +437,7 @@ std::shared_ptr<Task> Task::create(
     int32_t memoryArbitrationPriority,
     std::optional<common::SpillDiskOptions> spillDiskOpts,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     const FixedPointOptions* fixedPointOptions,
     const NestedFixedPoint* nested) {
   VELOX_CHECK_NOT_NULL(planFragment.planNode);
@@ -438,6 +461,12 @@ std::shared_ptr<Task> Task::create(
         }
         return false;
       });
+  if (onObserved == nullptr) {
+    VELOX_USER_CHECK_NULL(
+        core::PlanNode::findFirstNode<core::ObserveNode>(
+            planFragment.planNode.get()),
+        "A plan with an ObserveNode must be given an onObserved callback");
+  }
 
   auto task = std::shared_ptr<Task>(new Task(
       taskId,
@@ -448,11 +477,18 @@ std::shared_ptr<Task> Task::create(
       std::move(consumerSupplier),
       memoryArbitrationPriority,
       std::move(onError),
+      std::move(onObserved),
       nested != nullptr ? nested->state : std::weak_ptr<PersistentState>{},
-      nested != nullptr ? nested->statePool : nullptr));
+      nested != nullptr ? nested->statePool : nullptr,
+      nested != nullptr ? nested->ownerDeletionLatch : nullptr,
+      nested != nullptr ? nested->uniqueRowIdPool : nullptr));
   if (fixedPoint != nullptr) {
     task->fixedPoint_ = std::make_unique<FixedPointLoop>(
-        task.get(), *fixedPoint, fixedPointOptions, nested);
+        task.get(),
+        task->deletionLatch_,
+        *fixedPoint,
+        fixedPointOptions,
+        nested);
   }
   task->init(std::move(spillDiskOpts));
   task->addToTaskList();
@@ -468,8 +504,11 @@ Task::Task(
     ConsumerSupplier consumerSupplier,
     int32_t memoryArbitrationPriority,
     std::function<void(std::exception_ptr)> onError,
+    ObservedCallback onObserved,
     std::weak_ptr<PersistentState> fixedPointState,
-    std::shared_ptr<memory::MemoryPool> fixedPointStatePool)
+    std::shared_ptr<memory::MemoryPool> fixedPointStatePool,
+    std::shared_ptr<TaskDeletionLatch> ownerDeletionLatch,
+    std::shared_ptr<std::atomic_int64_t> uniqueRowIdPool)
     : uuid_{makeUuid()},
       taskId_(taskId),
       destination_(destination),
@@ -480,10 +519,17 @@ Task::Task(
       firstNodeNotSupportingBarrier_(
           planFragment_.firstNodeNotSupportingBarrier()),
       traceCtx_(maybeMakeTraceCtx()),
+      uniqueRowIdPool_(
+          uniqueRowIdPool != nullptr
+              ? std::move(uniqueRowIdPool)
+              : std::make_shared<std::atomic_int64_t>(0)),
       consumerSupplier_(std::move(consumerSupplier)),
       fixedPointState_(std::move(fixedPointState)),
       fixedPointStatePool_(std::move(fixedPointStatePool)),
+      deletionLatch_(
+          std::make_shared<TaskDeletionLatch>(std::move(ownerDeletionLatch))),
       onError_(std::move(onError)),
+      onObserved_(std::move(onObserved)),
       splitsStates_(buildSplitStates(planFragment_.planNode)) {
   ++numCreatedTasks_;
   // NOTE: the executor must not be folly::InlineLikeExecutor for parallel
@@ -541,6 +587,7 @@ Task::~Task() {
   CLEAR(taskStats_ = TaskStats());
   CLEAR(stateChangePromises_.clear());
   CLEAR(taskCompletionPromises_.clear());
+  CLEAR(allDriversClosedPromises_.clear());
   CLEAR(splitsStates_.clear());
   CLEAR(drivers_.clear());
   CLEAR(driverFactories_.clear());
@@ -560,9 +607,14 @@ Task::~Task() {
   CLEAR(queryCtx_.reset());
   clearStage = "exiting ~Task()";
 
-  // Ful-fill the task deletion promises at the end.
-  auto taskDeletionPromises = std::move(taskDeletionPromises_);
-  for (auto& promise : taskDeletionPromises) {
+  // Hand the deletion promises to the latch, which runs them now or, if a
+  // fixed-point sub-task of this task is still alive, once the last one goes.
+  deletionLatch_->promises = std::move(taskDeletionPromises_);
+  deletionLatch_.reset();
+}
+
+TaskDeletionLatch::~TaskDeletionLatch() {
+  for (auto& promise : promises) {
     promise.setValue();
   }
 }
@@ -706,7 +758,7 @@ uint64_t Task::timeSinceStartMsLocked() const {
 SplitsState& Task::getPlanNodeSplitsStateLocked(
     const core::PlanNodeId& planNodeId) {
   auto it = splitsStates_.find(planNodeId);
-  if (FOLLY_LIKELY(it != splitsStates_.end())) {
+  if (it != splitsStates_.end()) [[likely]] {
     return it->second;
   }
 
@@ -1225,6 +1277,25 @@ void Task::start(uint32_t maxDrivers, uint32_t concurrentSplitGroups) {
           maxDrivers, [self = shared_from_this()](std::exception_ptr error) {
             self->setError(error);
           });
+      // The drivers can all finish before the loop does, as when a probe over
+      // the loop's output has an empty build side.  The loop then finishes the
+      // task.
+      fixedPoint_->finishedFuture()
+          .via(&folly::InlineExecutor::instance())
+          .thenValue(
+              [self = shared_from_this()](auto&&) { self->finishIfDone(); });
+    }
+
+    // A task with no split groups has no grouped driver to trigger completion.
+    // Recheck split notifications received before driver factories were
+    // created.
+    bool allFinished{false};
+    {
+      std::lock_guard<std::timed_mutex> lock(mutex_);
+      allFinished = isRunningLocked() && checkNoMoreSplitGroupsLocked();
+    }
+    if (allFinished) {
+      terminate(TaskState::kFinished);
     }
   } catch (const std::exception&) {
     if (isRunning()) {
@@ -1250,6 +1321,9 @@ void Task::finishUnstartedDrivers() {
 std::shared_ptr<Driver> Task::getDriver(uint32_t driverId) const {
   VELOX_CHECK_LT(driverId, drivers_.size());
   std::unique_lock<std::timed_mutex> l(mutex_);
+  if (drivers_[driverId] != nullptr && drivers_[driverId]->isTerminated()) {
+    return nullptr;
+  }
   return drivers_[driverId];
 }
 
@@ -1488,7 +1562,7 @@ bool Task::initializePartitionOutput() {
           partitionedOutputNode->kind(),
           partitionedOutputNode->numPartitions(),
           numOutputDrivers,
-          partitionedOutputNode->transportOptions());
+          planFragment_.outputTransportOptions);
     } catch (...) {
       initializeError = std::current_exception();
     }
@@ -1512,10 +1586,7 @@ void Task::resume(std::shared_ptr<Task> self) {
   SCOPE_EXIT {
     // Get the stats and free the resources of Drivers that were not on
     // thread.
-    for (auto& driver : offThreadDrivers) {
-      self->driversClosedByTask_.emplace_back(driver);
-      driver->closeByTask();
-    }
+    self->closeDriversByTask(offThreadDrivers);
     // Fulfill resume futures.
     for (auto& promise : resumePromises) {
       promise.setValue();
@@ -1577,8 +1648,7 @@ void Task::resume(std::shared_ptr<Task> self) {
       }
       driver->state().isTerminated = true;
       driver->state().setThread();
-      self->driverClosedLocked();
-      offThreadDrivers.push_back(std::move(driver));
+      offThreadDrivers.push_back(driver);
     }
   }
   resumePromises.swap(self->resumePromises_);
@@ -1648,12 +1718,15 @@ void Task::createSplitGroupStateLocked(uint32_t splitGroupId) {
       createLocalExchangeQueuesLocked(
           splitGroupId, partitionNode, factory->numDrivers);
     }
-    addHashJoinBridgesLocked(splitGroupId, factory->needsHashJoinBridges());
-    addNestedLoopJoinBridgesLocked(
+    addJoinBridgesLocked<HashJoinBridge>(
+        splitGroupId, factory->needsHashJoinBridges());
+    addJoinBridgesLocked<NestedLoopJoinBridge>(
         splitGroupId, factory->needsNestedLoopJoinBridges());
-    addSpatialJoinBridgesLocked(
+    addJoinBridgesLocked<SpatialJoinBridge>(
         splitGroupId, factory->needsSpatialJoinBridges());
-    addIndexLookupJoinBridgesLocked(
+    addJoinBridgesLocked<VectorSearchJoinBridge>(
+        splitGroupId, factory->needsVectorSearchJoinBridges());
+    addJoinBridgesLocked<IndexLookupJoinBridge>(
         splitGroupId, factory->needsIndexLookupJoinBridges());
     addCustomJoinBridgesLocked(splitGroupId, factory->needsCustomJoinBridges());
 
@@ -1748,6 +1821,7 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
   bool foundDriver = false;
   bool allFinished = true;
   EventCompletionNotifier stateChangeNotifier;
+  EventCompletionNotifier allDriversClosedNotifier;
   {
     std::lock_guard<std::timed_mutex> taskLock(self->mutex_);
     for (auto& driverPtr : self->drivers_) {
@@ -1770,8 +1844,10 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
       // Release the driver, note that after this 'driver' is invalid.
       driverPtr = nullptr;
       self->driverClosedLocked();
-
-      allFinished = self->checkIfFinishedLocked();
+      if (self->allDriversClosedLocked()) {
+        allDriversClosedNotifier.activate(
+            std::move(self->allDriversClosedPromises_));
+      }
 
       // Check if a split group is finished.
       if (splitGroupState.numRunningDrivers == 0) {
@@ -1785,6 +1861,7 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
           splitGroupState.clear();
         }
       }
+      allFinished = self->checkIfFinishedLocked();
       foundDriver = true;
       break;
     }
@@ -1797,6 +1874,7 @@ void Task::removeDriver(std::shared_ptr<Task> self, Driver* driver) {
     }
   }
   stateChangeNotifier.notify();
+  allDriversClosedNotifier.notify();
 
   if (!foundDriver) {
     LOG(WARNING) << "Trying to remove a Driver twice from its Task";
@@ -1893,6 +1971,9 @@ bool Task::addSplitWithSequence(
     const core::PlanNodeId& planNodeId,
     exec::Split&& split,
     long sequenceId) {
+  VELOX_CHECK(
+      split.hasConnectorSplit() || split.isBarrier(),
+      "Cannot add an empty split. Use noMoreSplits() to signal completion.");
   RECORD_METRIC_VALUE(kMetricTaskSplitsCount, 1);
   if (fixedPoint_ != nullptr && fixedPoint_->takesSplits(planNodeId)) {
     // A split sent again is ignored, as for the task's own nodes below.
@@ -1921,9 +2002,8 @@ bool Task::addSplitWithSequence(
       // duplicate splits would be ignored.
       auto& splitsState = getPlanNodeSplitsStateLocked(planNodeId);
       if (sequenceId > splitsState.maxSequenceId) {
-        shouldLogSplit = true;
-        addSplitLocked(splitsState, split, promises);
-        added = true;
+        added = addSplitLocked(splitsState, split, promises);
+        shouldLogSplit = added;
         exchangeClient = splitsState.exchangeClient;
       }
     }
@@ -1953,6 +2033,9 @@ bool Task::addSplitWithSequence(
 }
 
 void Task::addSplit(const core::PlanNodeId& planNodeId, exec::Split&& split) {
+  VELOX_CHECK(
+      split.hasConnectorSplit() || split.isBarrier(),
+      "Cannot add an empty split. Use noMoreSplits() to signal completion.");
   RECORD_METRIC_VALUE(kMetricTaskSplitsCount, 1);
   if (fixedPoint_ != nullptr && fixedPoint_->takesSplits(planNodeId)) {
     // The loop routes the split to whichever of its sub-tasks consumes it.
@@ -1968,9 +2051,8 @@ void Task::addSplit(const core::PlanNodeId& planNodeId, exec::Split&& split) {
     std::lock_guard<std::timed_mutex> l(mutex_);
     isTaskRunning = isRunningLocked();
     if (isTaskRunning) {
-      shouldLogSplit = true;
       auto& splitsState = getPlanNodeSplitsStateLocked(planNodeId);
-      addSplitLocked(splitsState, split, promises);
+      shouldLogSplit = addSplitLocked(splitsState, split, promises);
       exchangeClient = splitsState.exchangeClient;
     }
   }
@@ -2007,16 +2089,22 @@ void Task::addRemoteSplit(
   }
 }
 
-void Task::addSplitLocked(
+bool Task::addSplitLocked(
     SplitsState& splitsState,
     const exec::Split& split,
     std::vector<ContinuePromise>& promises) {
+  const auto groupId = split.hasGroup() ? split.groupId : kUngroupedGroupId;
+  const auto it = splitsState.groupSplitsStores.find(groupId);
+  if (it != splitsState.groupSplitsStores.end() && it->second &&
+      it->second->allConsumersFinished()) {
+    return false;
+  }
   if (split.isBarrier()) {
     ensureBarrierSupport();
     VELOX_CHECK(splitsState.sourceIsTableScan);
     VELOX_CHECK(!splitsState.noMoreSplits);
     addSplitToStoreLocked(splitsState, kUngroupedGroupId, split, promises);
-    return;
+    return true;
   }
   VELOX_CHECK(
       !barrierRequested_, "Can't add new split under barrier processing");
@@ -2035,7 +2123,7 @@ void Task::addSplitLocked(
 
   if (!split.hasGroup()) {
     addSplitToStoreLocked(splitsState, kUngroupedGroupId, split, promises);
-    return;
+    return true;
   }
 
   const auto splitGroupId = split.groupId;
@@ -2048,6 +2136,7 @@ void Task::addSplitLocked(
     ensureSplitGroupsAreBeingProcessedLocked();
   }
   addSplitToStoreLocked(splitsState, splitGroupId, split, promises);
+  return true;
 }
 
 void Task::addSplitToStoreLocked(
@@ -2464,26 +2553,65 @@ void Task::addScaledScanControllerLocked(
           queryCtx_->queryConfig().tableScanScaleUpMemoryUsageRatio()));
 }
 
-void Task::splitFinished(bool fromTableScan, int64_t splitWeight) {
+void Task::splitsFinished(
+    const core::PlanNodeId& planNodeId,
+    const DriverCtx& driverCtx) {
   std::lock_guard<std::timed_mutex> l(mutex_);
-  ++taskStats_.numFinishedSplits;
-  --taskStats_.numRunningSplits;
-  if (fromTableScan) {
-    --taskStats_.numRunningTableScanSplits;
-    taskStats_.runningTableScanSplitWeights -= splitWeight;
-  }
+  auto& state = getPlanNodeSplitsStateLocked(planNodeId);
+  getOrCreateSplitsStoreLocked(state, driverCtx.splitGroupId)
+      ->finishSplits(driverCtx.driverId);
 }
 
-void Task::multipleSplitsFinished(
-    bool fromTableScan,
-    int32_t numSplits,
-    int64_t splitsWeight) {
-  std::lock_guard<std::timed_mutex> l(mutex_);
-  taskStats_.numFinishedSplits += numSplits;
-  taskStats_.numRunningSplits -= numSplits;
-  if (fromTableScan) {
-    taskStats_.numRunningTableScanSplits -= numSplits;
-    taskStats_.runningTableScanSplitWeights -= splitsWeight;
+namespace {
+// Closes preloads from discarded splits. Call without holding the task lock.
+template <typename Splits>
+void closePreloadedSplits(const Splits& splits) {
+  for (const auto& split : splits) {
+    if (split.hasConnectorSplit() && split.connectorSplit->dataSource) {
+      split.connectorSplit->dataSource->close();
+    }
+  }
+}
+} // namespace
+
+void Task::splitConsumerFinished(const DriverCtx& driverCtx) {
+  std::vector<std::pair<core::PlanNodeId, std::deque<Split>>> abandoned;
+  std::vector<ContinuePromise> promises;
+  EventCompletionNotifier stateChangeNotifier;
+  {
+    std::lock_guard<std::timed_mutex> l(mutex_);
+    const auto& factory = *driverFactories_.at(driverCtx.pipelineId);
+    const auto numAbandonedBefore = taskStats_.numAbandonedSplits;
+    bool sourceFinished{false};
+    for (const auto& id : splitSourceIds(factory)) {
+      auto& state = getPlanNodeSplitsStateLocked(id);
+      auto* store = getOrCreateSplitsStoreLocked(state, driverCtx.splitGroupId);
+      auto splits = store->finishConsumer(
+          driverCtx.driverId, factory.numDrivers, promises);
+      sourceFinished |= store->allConsumersFinished();
+      for (const auto& split : splits) {
+        preloadingSplits_.erase(split.connectorSplit);
+      }
+      if (!splits.empty()) {
+        abandoned.emplace_back(id, std::move(splits));
+      }
+    }
+    if (sourceFinished || taskStats_.numAbandonedSplits != numAbandonedBefore) {
+      stateChangeNotifier.activate(std::move(stateChangePromises_));
+    }
+  }
+  stateChangeNotifier.notify();
+  for (auto& promise : promises) {
+    promise.setValue();
+  }
+  for (const auto& [id, splits] : abandoned) {
+    for (const auto& split : splits) {
+      // Register remote producers with the closed Exchange client so it closes
+      // their sources and releases upstream output buffers, including those
+      // whose splits were never acquired by a consumer.
+      addRemoteSplit(id, split);
+    }
+    closePreloadedSplits(splits);
   }
 }
 
@@ -2526,31 +2654,6 @@ bool Task::hasMixedExecutionGroupJoin(
           }) == nullptr;
 
   return probeAnyGroupedLeaf != buildAnyGroupedLeaf;
-}
-
-bool Task::allSplitsConsumedHelper(const core::PlanNode* planNode) const {
-  if (planNode->sources().empty()) {
-    const auto& planNodeId = planNode->id();
-    VELOX_CHECK_NE(splitsStates_.count(planNodeId), 0);
-    for (const auto& [_, splitsStore] :
-         splitsStates_.at(planNodeId).groupSplitsStores) {
-      if (splitsStore && !splitsStore->allSplitsConsumed()) {
-        return false;
-      }
-    }
-    return splitsStates_.at(planNodeId).noMoreSplits;
-  }
-  for (const auto& upstreamNode : planNode->sources()) {
-    if (!allSplitsConsumedHelper(upstreamNode.get())) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool Task::allSplitsConsumed(const core::PlanNode* planNode) const {
-  std::lock_guard<std::timed_mutex> l(mutex_);
-  return allSplitsConsumedHelper(planNode);
 }
 
 bool Task::isRunning() const {
@@ -2599,10 +2702,17 @@ int Task::getOutputPipelineId() const {
 }
 
 void Task::setAllOutputConsumed() {
-  bool allFinished;
   {
     std::lock_guard<std::timed_mutex> l(mutex_);
     partitionedOutputConsumed_ = true;
+  }
+  finishIfDone();
+}
+
+void Task::finishIfDone() {
+  bool allFinished;
+  {
+    std::lock_guard<std::timed_mutex> l(mutex_);
     allFinished = checkIfFinishedLocked();
   }
 
@@ -2618,12 +2728,42 @@ void Task::driverClosedLocked() {
   ++numFinishedDrivers_;
 }
 
+bool Task::allDriversClosedLocked() const {
+  return !isRunningLocked() &&
+      std::ranges::none_of(
+          drivers_, [](const auto& driver) { return driver != nullptr; });
+}
+
+void Task::closeDriversByTask(
+    const std::vector<std::shared_ptr<Driver>>& drivers) {
+  for (const auto& driver : drivers) {
+    driver->closeByTask();
+    EventCompletionNotifier allDriversClosedNotifier;
+    {
+      std::lock_guard<std::timed_mutex> l(mutex_);
+      auto driverSlot = std::ranges::find(drivers_, driver);
+      VELOX_DCHECK(driverSlot != drivers_.end());
+      *driverSlot = nullptr;
+      driverClosedLocked();
+      driversClosedByTask_.emplace_back(driver);
+      if (allDriversClosedLocked()) {
+        allDriversClosedNotifier.activate(std::move(allDriversClosedPromises_));
+      }
+    }
+    allDriversClosedNotifier.notify();
+  }
+}
+
 bool Task::checkIfFinishedLocked() {
   if (!isRunningLocked()) {
     return false;
   }
+  // Peers read the loop until it ends, so the task must outlive it even when
+  // its pipeline is done first.
+  if (fixedPoint_ != nullptr && !fixedPoint_->finished()) {
+    return false;
+  }
 
-  // TODO Add support for terminating processing early in grouped execution.
   bool allFinished = numFinishedDrivers_ == numTotalDrivers_;
   if (!allFinished && isUngroupedExecution()) {
     const auto outputPipelineId = getOutputPipelineId();
@@ -2631,6 +2771,15 @@ bool Task::checkIfFinishedLocked() {
         numDrivers(outputPipelineId)) {
       allFinished = true;
     }
+  } else if (
+      !allFinished && isGroupedExecution() && numDriversPerSplitGroup_ != 0 &&
+      driverFactories_[getOutputPipelineId()]->groupedExecution &&
+      numRunningSplitGroups_ == 0 && queuedSplitGroups_.empty() &&
+      allNodesReceivedNoMoreSplitsMessageLocked()) {
+    // Task termination releases shared build pipelines that outlive the final
+    // probe group. Partitioned output delays termination until downstream
+    // consumers drain it, so those pipelines can retain resources meanwhile.
+    allFinished = true;
   }
 
   if (allFinished) {
@@ -2805,14 +2954,14 @@ void Task::finishPeerFromBarrier(
   ++numFinishedPeers;
 }
 
-void Task::addHashJoinBridgesLocked(
+template <typename TBridge>
+void Task::addJoinBridgesLocked(
     uint32_t splitGroupId,
     const std::vector<core::PlanNodeId>& planNodeIds) {
   auto& splitGroupState = splitGroupStates_[splitGroupId];
   for (const auto& planNodeId : planNodeIds) {
     auto const inserted =
-        splitGroupState.bridges
-            .emplace(planNodeId, std::make_shared<HashJoinBridge>())
+        splitGroupState.bridges.emplace(planNodeId, std::make_shared<TBridge>())
             .second;
     VELOX_CHECK(
         inserted, "Join bridge for node {} is already present", planNodeId);
@@ -2858,48 +3007,6 @@ std::shared_ptr<JoinBridge> Task::getCustomJoinBridge(
   return getCustomJoinBridgeInternal(splitGroupId, planNodeId);
 }
 
-void Task::addNestedLoopJoinBridgesLocked(
-    uint32_t splitGroupId,
-    const std::vector<core::PlanNodeId>& planNodeIds) {
-  auto& splitGroupState = splitGroupStates_[splitGroupId];
-  for (const auto& planNodeId : planNodeIds) {
-    auto const inserted =
-        splitGroupState.bridges
-            .emplace(planNodeId, std::make_shared<NestedLoopJoinBridge>())
-            .second;
-    VELOX_CHECK(
-        inserted, "Join bridge for node {} is already present", planNodeId);
-  }
-}
-
-void Task::addSpatialJoinBridgesLocked(
-    uint32_t splitGroupId,
-    const std::vector<core::PlanNodeId>& planNodeIds) {
-  auto& splitGroupState = splitGroupStates_[splitGroupId];
-  for (const auto& planNodeId : planNodeIds) {
-    auto const inserted =
-        splitGroupState.bridges
-            .emplace(planNodeId, std::make_shared<SpatialJoinBridge>())
-            .second;
-    VELOX_CHECK(
-        inserted, "Join bridge for node {} is already present", planNodeId);
-  }
-}
-
-void Task::addIndexLookupJoinBridgesLocked(
-    uint32_t splitGroupId,
-    const std::vector<core::PlanNodeId>& planNodeIds) {
-  auto& splitGroupState = splitGroupStates_[splitGroupId];
-  for (const auto& planNodeId : planNodeIds) {
-    auto const inserted =
-        splitGroupState.bridges
-            .emplace(planNodeId, std::make_shared<IndexLookupJoinBridge>())
-            .second;
-    VELOX_CHECK(
-        inserted, "Join bridge for node {} is already present", planNodeId);
-  }
-}
-
 std::shared_ptr<IndexLookupJoinBridge> Task::getIndexLookupJoinBridge(
     uint32_t splitGroupId,
     const core::PlanNodeId& planNodeId) {
@@ -2929,6 +3036,13 @@ std::shared_ptr<SpatialJoinBridge> Task::getSpatialJoinBridge(
     uint32_t splitGroupId,
     const core::PlanNodeId& planNodeId) {
   return getJoinBridgeInternal<SpatialJoinBridge>(splitGroupId, planNodeId);
+}
+
+std::shared_ptr<VectorSearchJoinBridge> Task::getVectorSearchJoinBridge(
+    uint32_t splitGroupId,
+    const core::PlanNodeId& planNodeId) {
+  return getJoinBridgeInternal<VectorSearchJoinBridge>(
+      splitGroupId, planNodeId);
 }
 
 template <class TBridgeType>
@@ -2997,6 +3111,7 @@ ContinueFuture Task::terminate(TaskState terminalState) {
   std::vector<std::shared_ptr<Driver>> offThreadDrivers;
   EventCompletionNotifier taskCompletionNotifier;
   EventCompletionNotifier stateChangeNotifier;
+  EventCompletionNotifier allDriversClosedNotifier;
   std::vector<ContinuePromise> barrierPromises;
   std::vector<std::shared_ptr<ExchangeClient>> exchangeClients;
   bool removeFromOutputBufferManager{false};
@@ -3043,6 +3158,11 @@ ContinueFuture Task::terminate(TaskState terminalState) {
     taskCompletionNotifier.activate(
         std::move(taskCompletionPromises_), [&]() { onTaskCompletion(); });
     stateChangeNotifier.activate(std::move(stateChangePromises_));
+    // If a driver is still open, the last driver to close realizes
+    // allDriversClosedFuture().
+    if (allDriversClosedLocked()) {
+      allDriversClosedNotifier.activate(std::move(allDriversClosedPromises_));
+    }
 
     // Update the total number of drivers if we were cancelled.
     numTotalDrivers_ = seenSplitGroups_.size() * numDriversPerSplitGroup_ +
@@ -3058,8 +3178,7 @@ ContinueFuture Task::terminate(TaskState terminalState) {
       if (driver) {
         if (enterForTerminateLocked(driver->state()) ==
             StopReason::kTerminate) {
-          offThreadDrivers.push_back(std::move(driver));
-          driverClosedLocked();
+          offThreadDrivers.push_back(driver);
         }
       }
     }
@@ -3075,13 +3194,11 @@ ContinueFuture Task::terminate(TaskState terminalState) {
 
   taskCompletionNotifier.notify();
   stateChangeNotifier.notify();
+  allDriversClosedNotifier.notify();
 
   // Get the stats and free the resources of Drivers that were not on
   // thread.
-  for (auto& driver : offThreadDrivers) {
-    driversClosedByTask_.emplace_back(driver);
-    driver->closeByTask();
-  }
+  closeDriversByTask(offThreadDrivers);
 
   // We continue all Drivers waiting for promises known to the
   // Task. The Drivers are now detached from Task and therefore will
@@ -3104,6 +3221,7 @@ ContinueFuture Task::terminate(TaskState terminalState) {
   std::vector<ContinuePromise> splitPromises;
   std::vector<std::shared_ptr<JoinBridge>> oldBridges;
   std::vector<SplitGroupState> splitGroupStates;
+  std::vector<Split> abandonedSplits;
   std::
       unordered_map<core::PlanNodeId, std::pair<std::vector<exec::Split>, bool>>
           remainingRemoteSplits;
@@ -3127,30 +3245,25 @@ ContinueFuture Task::terminate(TaskState terminalState) {
     // Collect all outstanding split promises from all splits state structures.
     for (auto& [nodeId, state] : splitsStates_) {
       for (auto& [_, store] : state.groupSplitsStores) {
-        noMoreSplitsForStore(store.get(), splitPromises);
-      }
-
-      // Process remaining remote splits.
-      if (getExchangeClientLocked(nodeId) != nullptr) {
-        std::vector<exec::Split> splits;
-        for (auto& [groupId, store] : state.groupSplitsStores) {
-          if (!store) {
-            continue;
-          }
-          while (!store->allSplitsConsumed()) {
-            auto future = ContinueFuture::makeEmpty();
-            const auto hasNextSplit = store->nextSplit(
-                /*driverId=*/std::nullopt,
-                /*maxPreloadSplits=*/0,
-                /*preload=*/nullptr,
-                splits.emplace_back(),
-                future);
-            VELOX_CHECK(hasNextSplit);
-          }
+        if (!store) {
+          continue;
         }
-        if (!splits.empty()) {
-          remainingRemoteSplits.emplace(
-              nodeId, std::make_pair(std::move(splits), state.noMoreSplits));
+        auto splits = store->discardQueuedSplits(splitPromises);
+        for (const auto& split : splits) {
+          preloadingSplits.erase(split.connectorSplit);
+        }
+        if (getExchangeClientLocked(nodeId) != nullptr && !splits.empty()) {
+          auto& remaining = remainingRemoteSplits[nodeId];
+          remaining.second = state.noMoreSplits;
+          std::move(
+              splits.begin(),
+              splits.end(),
+              std::back_inserter(remaining.first));
+        } else {
+          std::move(
+              splits.begin(),
+              splits.end(),
+              std::back_inserter(abandonedSplits));
         }
       }
     }
@@ -3185,6 +3298,8 @@ ContinueFuture Task::terminate(TaskState terminalState) {
   for (auto& bridge : oldBridges) {
     bridge->cancel();
   }
+
+  closePreloadedSplits(abandonedSplits);
 
   for (const auto& split : preloadingSplits) {
     split->dataSource->close();
@@ -3241,8 +3356,23 @@ ContinueFuture Task::makeFinishFutureLocked(const char* comment) {
   return std::move(future);
 }
 
-void Task::addOperatorStats(OperatorStats& stats) {
+void Task::addOperatorStats(Operator& op) {
+  // Takes the operator's stats under 'mutex_' so that taskStats() counts them
+  // exactly once: in the operator or in 'taskStats_'.
   std::lock_guard<std::timed_mutex> l(mutex_);
+  auto stats = op.stats(true);
+  stats.numDrivers = 1;
+
+  // This driver's CPU time for the operator. Aggregated across drivers, the
+  // max is the CPU time of the longest running driver.
+  const uint64_t operatorCpuNanos = stats.addInputTiming.cpuNanos +
+      stats.getOutputTiming.cpuNanos + stats.finishTiming.cpuNanos +
+      stats.isBlockedTiming.cpuNanos;
+  if (operatorCpuNanos > 0) {
+    stats.runtimeStats[std::string(OperatorStats::kDriverCpuTime)] =
+        RuntimeMetric(operatorCpuNanos, RuntimeCounter::Unit::kNanos);
+  }
+
   VELOX_CHECK(
       stats.pipelineId >= 0 &&
       stats.pipelineId < taskStats_.pipelineStats.size());
@@ -3393,14 +3523,10 @@ TaskStats Task::taskStats() const {
       taskStats.outputBufferStats = manager->stats(taskId_);
     }
   }
-  return taskStats;
-}
-
-std::optional<FixedPointExecutionStats> Task::fixedPointExecutionStats() const {
-  if (fixedPoint_ == nullptr) {
-    return std::nullopt;
+  if (fixedPoint_ != nullptr) {
+    fixedPoint_->addStats(taskStats);
   }
-  return fixedPoint_->executionStats();
+  return taskStats;
 }
 
 bool Task::getLongRunningOpCalls(
@@ -3553,9 +3679,20 @@ ContinueFuture Task::taskDeletionFuture() {
   return std::move(future);
 }
 
+ContinueFuture Task::allDriversClosedFuture() {
+  std::lock_guard<std::timed_mutex> l(mutex_);
+  if (allDriversClosedLocked()) {
+    return ContinueFuture();
+  }
+  auto [promise, future] = makeVeloxContinuePromiseContract(
+      fmt::format("Task::allDriversClosedFuture {}", taskId_));
+  allDriversClosedPromises_.emplace_back(std::move(promise));
+  return std::move(future);
+}
+
 std::string Task::printPlanWithStats(bool includeCustomStats) const {
   return exec::printPlanWithStats(
-      *planFragment_.planNode, taskStats_, includeCustomStats);
+      *planFragment_.planNode, taskStats(), includeCustomStats);
 }
 
 std::string Task::toString() const {
@@ -3851,6 +3988,16 @@ void Task::setError(const std::exception_ptr& exception) {
   }
 }
 
+void Task::publishObserved(
+    const core::PlanNodeId& planNodeId,
+    const RowVector& partial) const {
+  VELOX_CHECK_NOT_NULL(
+      onObserved_,
+      "Task has no onObserved callback for ObserveNode: {}",
+      planNodeId);
+  onObserved_(planNodeId, partial);
+}
+
 void Task::setError(const std::string& message) {
   // The only way to acquire an std::exception_ptr is via throw and
   // std::current_exception().
@@ -4099,7 +4246,7 @@ ContinueFuture Task::requestPause() {
 }
 
 bool Task::pauseRequested(ContinueFuture* future) {
-  if (FOLLY_LIKELY(future == nullptr)) {
+  if (future == nullptr) [[likely]] {
     // It is ok to return 'pauseRequested_' without a mutex lock if user doesn't
     // want to wait for task to resume.
     return pauseRequested_;
@@ -4264,7 +4411,7 @@ uint64_t Task::MemoryReclaimer::reclaim(
     uint64_t maxWaitMs,
     memory::MemoryReclaimer::Stats& stats) {
   auto task = ensureTask();
-  if (FOLLY_UNLIKELY(task == nullptr)) {
+  if (task == nullptr) [[unlikely]] {
     return 0;
   }
   VELOX_CHECK_EQ(task->pool()->name(), pool->name());
@@ -4348,7 +4495,7 @@ void Task::MemoryReclaimer::abort(
     memory::MemoryPool* pool,
     const std::exception_ptr& error) {
   auto task = ensureTask();
-  if (FOLLY_UNLIKELY(task == nullptr)) {
+  if (task == nullptr) [[unlikely]] {
     return;
   }
   VELOX_CHECK_EQ(task->pool()->name(), pool->name());

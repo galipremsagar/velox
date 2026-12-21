@@ -134,6 +134,58 @@ String Functions
         SELECT empty2null(''); -- NULL
         SELECT empty2null('abc'); -- 'abc'
 
+.. spark:function:: encode(string, charset) -> varbinary
+
+    Encodes the first argument into a binary using the provided ``charset``.
+    Returns NULL if either argument is NULL.
+    Supported charsets (case-insensitive) are ``US-ASCII``, ``ISO-8859-1``,
+    ``UTF-8``, ``UTF-16BE``, ``UTF-16LE``, ``UTF-16``, and ``UTF-32``. Throws
+    an exception when ``charset`` is not supported or a character cannot be
+    represented by the selected charset, following Spark 4.0's default behavior.
+    Other charset names and aliases require the opt-in setting below.
+
+    With ``spark.legacy_java_charsets`` enabled, also accepts JDK 17 names and
+    aliases for these standard charsets and the following single-byte encoders:
+    ``IBM037``, ``IBM437``, ``ISO-8859-2`` through ``ISO-8859-9``,
+    ``x-iso-8859-11``, ``ISO-8859-13``, ``ISO-8859-15``, ``ISO-8859-16``,
+    ``KOI8-R``, ``KOI8-U``, and ``windows-1250`` through ``windows-1258``.
+    This setting corresponds to Spark's ``spark.sql.legacy.javaCharsets``.
+    Spark accepts any JDK charset when enabled; Velox raises an error for names
+    outside the subset above.
+    Names match ASCII case-insensitively and accept the Kelvin sign (U+212A),
+    following Spark's locale-independent lowercasing. Unlike Spark on JDK 17,
+    Velox rejects variants containing dotless i (U+0131) or long s (U+017F),
+    even for ``IBM037``, ``windows-1255``, ``windows-1256``, and ``windows-1258``,
+    where JDK 17 accepts such spellings. Names must otherwise match exactly.
+    The allowlist and encoder mappings are generated from JDK 17, including
+    encoder-only mappings. The initial subset covers the ISO-8859 and
+    Windows-125x families above, KOI8-R/U, IBM437 for DOS, and IBM037 for EBCDIC.
+    This is an explicit coverage choice, not every encoder that passes the
+    generator's single-byte checks. Other eligible encoders, including
+    ``IBM850``, ``IBM852``, ``IBM866``, and ``x-IBM737``, remain outside this
+    initial subset.
+    Unlisted multibyte and stateful encodings, such as ``Shift_JIS``, ``Big5``,
+    ``GBK``, ``EUC-JP``, ``EUC-KR``, and ``ISO-2022-JP``, and decode-only
+    charsets remain unsupported.
+
+    ``spark.legacy_coding_error_action`` corresponds to Spark 4.0's
+    ``spark.sql.legacy.codingErrorAction``. When enabled, unmappable characters
+    in the single-byte encoders are replaced with their JDK replacement byte,
+    ``3F`` in hexadecimal. Spark 3.x always replaces unmappable characters; set
+    ``spark.legacy_coding_error_action=true`` to match that behavior for the
+    supported charsets. This does not enable additional JDK charset names or
+    aliases. Unsupported charsets remain errors in either mode.
+    ``UTF-16`` prepends a big-endian byte-order mark; ``UTF-32`` emits big-endian
+    data without a byte-order mark. Empty input returns empty output without a
+    byte-order mark.
+    Malformed UTF-8 in ``string`` is normalized to the replacement character
+    ``U+FFFD`` before encoding. ::
+
+        SELECT encode('Spark SQL', 'UTF-8'); -- [53 70 61 72 6B 20 53 51 4C]
+        SELECT encode('A', 'UTF-16BE'); -- [00 41]
+        SELECT encode('A', 'UTF-16LE'); -- [41 00]
+        SELECT encode('A', 'UTF-32'); -- [00 00 00 41]
+
 .. spark:function:: endswith(left, right) -> boolean
 
     Returns true if 'left' ends with 'right'. Otherwise, returns false. ::
@@ -165,12 +217,17 @@ String Functions
 
    Unlike ``CAST(number AS VARCHAR)``, this adds thousands separators and
    fixed decimal places. Supports tinyint, smallint, integer, bigint, float,
-   and double. ::
+   and double. Like Java's ``DecimalFormat``, a floating-point ``number`` is
+   formatted from the decimal digits Java derives for it rather than from its
+   exact binary value, so any further decimal places are zeros. Spark on Java
+   before 25.0.3 rounds ``format_number(5E-5D, 4)`` and similar values down to
+   '0.0000' (JDK-8369050). Velox returns '0.0001'. ::
 
         SELECT format_number(12345.678, 2); -- '12,345.68'
         SELECT format_number(12345, 0); -- '12,345'
         SELECT format_number(-1234567.89, 1); -- '-1,234,567.9'
         SELECT format_number(2.5, 0); -- '2' (HALF_EVEN rounds to even)
+        SELECT format_number(1D / 3, 20); -- '0.33333333333333330000'
         SELECT format_number(123, -1); -- NULL
 
 .. spark:function:: format_string(format, arguments...) -> varchar
@@ -196,9 +253,11 @@ String Functions
 
 .. spark:function:: initcap(string) -> varchar
 
-   The ``initcap`` function converts the first character of each word to uppercase
+   The ``initcap`` function converts the first character of each word to titlecase
    and all other characters in the word to lowercase. It supports UTF-8 multibyte
-   characters, up to four bytes per character.
+   characters, up to four bytes per character. The titlecase conversion uses Unicode
+   full case mapping, where one character can become several, as Spark does with
+   ``spark.sql.icu.caseMappings.enabled`` set to true, its default since Spark 4.0.
 
    A *word* is defined as a sequence of characters separated by whitespace. ::
 
@@ -271,11 +330,15 @@ String Functions
     Returns ``string``, left-padded with pad to a length of ``len``. If ``string`` is
     longer than ``len``, the return value is shortened to ``len`` characters or bytes.
     If ``pad`` is not specified, ``string`` will be padded to the left with space characters
-    if it is a character string, and with zeros if it is a byte sequence. ::
+    if it is a character string, and with zeros if it is a byte sequence.
+    If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
+    characters. If ``len`` is negative, the result is an empty string. A byte that
+    does not start a valid UTF-8 character counts as one character. ::
 
         SELECT lpad('hi', 5, '??'); -- ???hi
         SELECT lpad('hi', 1, '??'); -- h
-        SELECT lpad('hi', 4); --   hi
+        SELECT lpad('hi', 4); -- '  hi'
+        SELECT lpad('hi', 5, ''); -- hi
 
 .. spark:function:: ltrim(string) -> varchar
 
@@ -429,16 +492,25 @@ String Functions
 
     Returns input string with characters in reverse order.
 
+.. spark:function:: right(string, length) -> string
+
+    Returns the rightmost ``length`` characters from ``string``.
+    If ``length`` is less than or equal to 0, the result is an empty string.
+
 .. spark:function:: rpad(string, len, pad) -> string
 
     Returns ``string``, right-padded with ``pad`` to a length of ``len``.
     If ``string`` is longer than ``len``, the return value is shortened to ``len`` characters.
     If ``pad`` is not specified, ``string`` will be padded to the right with space characters
-    if it is a character string, and with zeros if it is a binary string. ::
+    if it is a character string, and with zeros if it is a binary string.
+    If ``pad`` is empty, no padding is added and ``string`` is only shortened to ``len``
+    characters. If ``len`` is negative, the result is an empty string. A byte that
+    does not start a valid UTF-8 character counts as one character. ::
 
-        SELECT lpad('hi', 5, '??'); -- ???hi
-        SELECT lpad('hi', 1, '??'); -- h
-        SELECT lpad('hi', 4); -- hi
+        SELECT rpad('hi', 5, '??'); -- hi???
+        SELECT rpad('hi', 1, '??'); -- h
+        SELECT rpad('hi', 4); -- 'hi  '
+        SELECT rpad('hi', 5, ''); -- hi
 
 .. spark:function:: rtrim(string) -> varchar
 
@@ -481,9 +553,20 @@ String Functions
     Note that ``delimiter`` is always interpreted as a regular expression if it contains regex metacharacters.
     An example pitfall is ``split(path, '.')`` splits on any character rather than literal dots.
 
+    Velox matches ``delimiter`` with RE2, while Spark uses Java regular expressions, so some results differ.
+    See :doc:`regexp`. For example, RE2 ends a line only at ``\n``, while Java also ends a line at ``\r``,
+    ``\r\n``, U+0085, U+2028 and U+2029, which changes the matches of ``(?m)^`` and ``(?m)$``. RE2's ``\b``
+    and ``\B`` count only ASCII letters, digits and ``_`` as word characters. Spark also counts some
+    non-spacing marks, e.g., U+0301 after ``a``, and on Java 18 and earlier also other Unicode letters and
+    digits.
+
     For ``delimiter`` without regex metacharacters, Velox uses literal-matching fast paths. In this case, regex
     compilation is skipped and these delimiters do not count toward the ``expression.max_compiled_regexes`` cache
     limit.
+
+    As in Spark, an empty match of ``delimiter`` at the start of ``string`` adds no empty leading element.
+    After an empty match, the search resumes at the next character. Spark works on UTF-16 code units
+    instead, so it can split a character outside the Basic Multilingual Plane, such as an emoji.
 
     ::
 
@@ -491,6 +574,11 @@ String Functions
         SELECT split('abcd', ''); -- ["a","b","c","d"]
         SELECT split('abcd', '', 3); -- ["a","b","c"]
         SELECT split('abcd', '', 5); -- ["a","b","c","d"]
+        SELECT split('aa0,', '^'); -- ["aa0,"]
+        SELECT split('aa0,', 'a*'); -- ["","","0",",",""]
+        SELECT split('😀', 'x*'); -- ["😀",""] (Spark returns ["?","?",""])
+        SELECT split('a\rb', '(?m)$'); -- ["a\rb",""] (Spark returns ["a","\rb",""])
+        SELECT split('éa', '\\B'); -- ["éa"] (Spark on Java 18 and earlier returns ["é","a"])
 
 .. spark:function:: startswith(left, right) -> boolean
 
@@ -542,14 +630,15 @@ String Functions
         SELECT substring('Spark SQL', -10, 3); -- "Sp"
         SELECT substring('Spark SQL', -20, 3); -- ""
 
-.. spark:function:: substring_index(string, delim, count) -> [same as string]
+.. spark:function:: substring_index(string, delim, count) -> varchar
 
     Returns the substring from ``string`` before ``count`` occurrences of the delimiter ``delim``.
-    Here the ``string`` can be VARCHAR or VARBINARY and return type matches type of ``string``.
     If ``count`` is positive, returns everything to the left of the final delimiter
     (counting from the left). If ``count`` is negative, returns everything to the right
-    of the final delimiter (counting from the right). If ``count`` is 0, returns empty string.
+    of the final delimiter (counting from the right). If ``count`` is 0 or ``delim`` is empty,
+    returns empty string.
     If ``delim`` is not found or found fewer times than ``count``, returns the original input string.
+    Spark 3.5 to 4.2 throw ``NegativeArraySizeException`` instead when ``count`` is -2147483648.
     ``delim`` is case-sensitive. It also takes into account overlapping strings. ::
 
         SELECT substring_index('Spark.SQL', '.', 1); -- "Spark"
@@ -557,6 +646,7 @@ String Functions
         SELECT substring_index('Spark.SQL', '.', -1); -- "SQL"
         SELECT substring_index('TEST.Spark.SQL', '.',2); -- "TEST.Spark"
         SELECT substring_index('TEST.Spark.SQL', '', 0); -- ""
+        SELECT substring_index('TEST.Spark.SQL', '', -1); -- ""
         SELECT substring_index('TEST.Spark.SQL', '.', -2); -- "Spark.SQL"
         SELECT substring_index('TEST.Spark.SQL', '.', 10); -- "TEST.Spark.SQL"
         SELECT substring_index('TEST.Spark.SQL', '.', -12); -- "TEST.Spark.SQL"
@@ -626,9 +716,11 @@ String Functions
 
 .. spark:function:: upper(string) -> string
 
-    Returns string with all characters changed to uppercase. ::
+    Returns string with all characters changed to uppercase. Uses Unicode full
+    case mapping, where one character can become several. ::
 
         SELECT upper('SparkSql'); -- SPARKSQL
+        SELECT upper('straße'); -- STRASSE
 
 .. spark:function:: varchar_type_write_side_check(string, limit) -> varchar
 

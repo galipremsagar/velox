@@ -77,11 +77,14 @@ class SliceFunction : public exec::VectorFunction {
         args[2]->typeKind(),
         "Function slice() requires start and length to be the same type");
 
-    // If the 2nd and 3rd parameters are not constants, we need to ensure that
-    // the 1st parameter is not a constant, so slice() doesn't generate
-    // overlapping ranges. To prevent this, we flatten the first parameter in
-    // these cases.
-    if (!args[1]->isConstantEncoding() || !args[2]->isConstantEncoding()) {
+    // With non-constant start or length, a constant or dictionary-encoded 1st
+    // parameter maps several rows to the same input range, so slice() would
+    // generate overlapping output ranges. Flatten it into a new ArrayVector in
+    // that case. An ArrayVector input is left as is: its output ranges are
+    // sub-ranges of its own rows, and flattening it would rewrite its
+    // elements in place while other threads may be reading the same input.
+    if ((!args[1]->isConstantEncoding() || !args[2]->isConstantEncoding()) &&
+        args[0]->loadedVector()->encoding() != VectorEncoding::Simple::ARRAY) {
       BaseVector::flattenVector(args[0]);
     }
 
@@ -119,7 +122,7 @@ class SliceFunction : public exec::VectorFunction {
     auto decodedLength = decodedArgs.at(2);
 
     const auto fillResultVectorFunc = [&](vector_size_t row,
-                                          vector_size_t adjustedStart) {
+                                          int64_t adjustedStart) {
       auto length = decodedLength->valueAt<T>(row);
       if (length < 0) {
         VELOX_USER_FAIL(
@@ -144,8 +147,7 @@ class SliceFunction : public exec::VectorFunction {
       // The save here is that if the constant is invalid, no need to perform
       // computation over and over again.
       try {
-        vector_size_t adjustedStart = adjustIndex(
-            static_cast<vector_size_t>(decodedStart->valueAt<T>(0)));
+        auto adjustedStart = adjustIndex(decodedStart->valueAt<T>(0));
         context.applyToSelectedNoThrow(
             rows, [&](auto row) { fillResultVectorFunc(row, adjustedStart); });
       } catch (const std::exception& /*e*/) {
@@ -153,8 +155,7 @@ class SliceFunction : public exec::VectorFunction {
       }
     } else {
       context.applyToSelectedNoThrow(rows, [&](auto row) {
-        auto adjustedStart = adjustIndex(
-            static_cast<vector_size_t>(decodedStart->valueAt<T>(row)));
+        auto adjustedStart = adjustIndex(decodedStart->valueAt<T>(row));
         fillResultVectorFunc(row, adjustedStart);
       });
     }
@@ -170,7 +171,7 @@ class SliceFunction : public exec::VectorFunction {
 
   // Presto has the semantics of starting index from one, need to add a minus
   // one offset here.
-  vector_size_t adjustIndex(vector_size_t index) const {
+  int64_t adjustIndex(int64_t index) const {
     // If it's zero, throw.
     if (UNLIKELY(index == 0)) {
       VELOX_USER_FAIL("SQL array indices start at 1");
@@ -183,7 +184,7 @@ class SliceFunction : public exec::VectorFunction {
     return index;
   }
 
-  vector_size_t getIndex(vector_size_t start, vector_size_t size) const {
+  vector_size_t getIndex(int64_t start, vector_size_t size) const {
     if (start < 0) {
       // If we see negative start, we wrap it around by size amount.
       start += size;

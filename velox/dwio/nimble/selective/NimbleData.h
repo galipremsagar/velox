@@ -27,6 +27,7 @@
 namespace facebook::nimble {
 
 class ChunkedDecoder;
+class FlatMapKeyNodePool;
 
 class NimbleData : public velox::dwio::common::FormatData {
  public:
@@ -36,8 +37,7 @@ class NimbleData : public velox::dwio::common::FormatData {
       velox::memory::MemoryPool& memoryPool,
       ChunkedDecoder* inMapDecoder,
       const EncodingFactory& encodingFactory,
-      bool stringDecoderZeroCopy,
-      bool nimblePreserveDictionaryEncoding = false,
+      bool preserveDictionaryEncoding = false,
       bool lazyColumnIo = false,
       velox::dwio::common::DecodingStats* decodingStats = nullptr,
       bool dictionaryAwareReads = false,
@@ -45,7 +45,8 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   /// Read internal node nulls. For leaf nodes, we only copy `incomingNulls' if
   /// it exists. A nulls-only read of a scalar column reads its nulls from the
-  /// value stream instead.
+  /// value stream instead. With an in-map stream, the rows without the key come
+  /// out null.
   void readNulls(
       velox::vector_size_t numValues,
       const uint64_t* incomingNulls,
@@ -53,8 +54,16 @@ class NimbleData : public velox::dwio::common::FormatData {
       bool nullsOnly) override;
 
   /// With nulls-only reads enabled, a nulls-only skip skips the value stream,
-  /// which holds the nulls, and returns 0.
+  /// which holds the nulls, and returns 0. With an in-map stream, it skips the
+  /// in-map stream too, and only the values of the rows with the key.
   uint64_t skipNulls(uint64_t numValues, bool nullsOnly) override;
+
+  /// Decodes the nulls of the next 'numValues' rows, as readNulls() does, into
+  /// a buffer that this object reuses across calls. Returns null if the column
+  /// has no nulls. The result is valid until the next call. For a list or map,
+  /// getPreloadedValues() then holds the lengths of these rows, so its skip
+  /// sums the lengths of the non-null rows without decoding anything else.
+  const uint64_t* readSkippedNulls(velox::vector_size_t numValues);
 
   uint64_t skip(uint64_t numValues) final {
     return skipNulls(numValues, false);
@@ -83,13 +92,46 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   ChunkedDecoder makeScalarDecoder();
 
+  /// Rebinds the decoder that this column owns for its nulls, lengths or
+  /// offsets stream to the stripe that its StripeStreams now reads. Makes the
+  /// decoder if only the new stripe has the stream, and drops it if only the
+  /// earlier stripe had it, as a column made for the new stripe would. Scalar
+  /// columns decode their nulls with their values and own no such decoder. The
+  /// columns of a reader tree share one StripeStreams. The caller moves it to
+  /// the new stripe once for all of them with StripeStreams::setStripe()
+  /// before this call, and loads the streams enqueued with
+  /// StripeStreams::load() after it (see rebindColumnReader()).
+  void rebindNullsDecoder();
+
+  /// Drops the stream of the decoder that rebindNullsDecoder() rebinds, and
+  /// keeps the decoder and its buffers for a later stripe (see
+  /// SelectiveColumnReader::unbind()).
+  void unbindNullsDecoder();
+
+  /// Points 'decoder', which makeScalarDecoder() made for an earlier stripe, at
+  /// this column's scalar stream in the current stripe. Call it between
+  /// StripeStreams::setStripe() and StripeStreams::load(), like
+  /// rebindNullsDecoder(). Returns false, having enqueued no stream, if the
+  /// current stripe has no such stream.
+  bool rebindScalarDecoder(ChunkedDecoder& decoder);
+
+  /// Returns the StripeStreams that this column reads its streams from, which
+  /// the columns of a reader tree share.
+  const StripeStreams& streams() const {
+    return *streams_;
+  }
+
   /// Enables nulls-only reads through 'decoder', which decodes this scalar
   /// column's value stream. Takes effect only when:
   ///
   /// - scanFastPath is on.
   /// - The encodings are non-legacy.
-  /// - The column has no in-map stream, which also holds nulls.
   void setNullsOnlyDecoder(ChunkedDecoder* decoder);
+
+  /// Sets the in-map decoder of the current stripe. The caller binds it to the
+  /// stripe's in-map stream first. Null if the stripe has no in-map stream,
+  /// which means every row has the key. inMapBuffer() then returns null.
+  void setInMapDecoder(ChunkedDecoder* inMapDecoder);
 
   /// Returns true if nulls-only reads are enabled and 'scanSpec' needs only the
   /// column's nulls:
@@ -120,10 +162,22 @@ class NimbleData : public velox::dwio::common::FormatData {
     return inMapDecoder_;
   }
 
+  /// Makes a decoder for the lengths stream of an ArrayWithOffsets,
+  /// SlidingWindowArray or MapWithOffsets column. Their nulls stream is their
+  /// offsets stream, so getPreloadedValues() returns offsets, and the lengths
+  /// come from this separate non-nullable stream. An Array or Map column needs
+  /// none: its nulls stream is its lengths stream, so getPreloadedValues()
+  /// already returns the lengths.
   std::unique_ptr<ChunkedDecoder> makeLengthDecoder();
 
+  /// Makes a decoder of a non-nullable metadata stream of this Hybrid FlatMap
+  /// column, such as a group's key-presence or in-map stream, or returns null
+  /// when the stripe lacks the stream.
+  std::unique_ptr<ChunkedDecoder> makeMetadataDecoder(
+      const StreamDescriptor& descriptor);
+
   bool nimblePreserveDictionaryEncoding() const {
-    return nimblePreserveDictionaryEncoding_;
+    return preserveDictionaryEncoding_;
   }
 
   /// Loads the deferred lazy clone of this column's streams. Called from the
@@ -137,27 +191,53 @@ class NimbleData : public velox::dwio::common::FormatData {
       const StreamDescriptor& descriptor,
       bool decodeValuesWithNulls);
 
+  // Makes the decoder of the stream of 'nullsDescriptor_' in the current
+  // stripe. Returns nullptr if this column has no such stream, or the current
+  // stripe lacks it.
+  std::unique_ptr<ChunkedDecoder> makeNullsDecoder();
+
+  // Points 'decoder' at stream 'streamId' of the current stripe. Returns false
+  // if the current stripe has no such stream.
+  bool rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId);
+
   const std::shared_ptr<const Type> nimbleType_;
+
+  // Descriptor of the stream that 'nullsDecoder_' decodes: the nulls of a row,
+  // flat map or Hybrid FlatMap, or the lengths or offsets, with their nulls, of
+  // the other kinds. Null for the kinds that decode their nulls with their
+  // values.
+  const StreamDescriptor* const nullsDescriptor_;
+
   StripeStreams* const streams_;
   velox::memory::MemoryPool* const pool_;
-  ChunkedDecoder* const inMapDecoder_;
-  // Decoder of a scalar column's value stream (which holds its nulls), owned by
-  // the column reader. Null when nulls-only reads are disabled.
-  ChunkedDecoder* nullsOnlyDecoder_{nullptr};
-  std::unique_ptr<ChunkedDecoder> nullsDecoder_;
-  velox::BufferPtr inMap_;
   const EncodingFactory* const encodingFactory_;
-  bool nimblePreserveDictionaryEncoding_{false};
-  bool lazyColumnIo_{false};
+  const bool lazyColumnIo_{false};
+  const bool preserveDictionaryEncoding_{false};
   // Per-column decoding statistics. May be nullptr if column stats collection
   // is disabled.
   velox::dwio::common::DecodingStats* const decodingStats_{nullptr};
   const bool dictionaryAwareReads_{false};
   const bool scanFastPath_{false};
+
+  // In-map decoder of the current stripe. Null if the stripe has no in-map
+  // stream, which means every row has the key.
+  ChunkedDecoder* inMapDecoder_{nullptr};
+
+  // Decoder of a scalar column's value stream (which holds its nulls), owned by
+  // the column reader. Null without scanFastPath.
+  ChunkedDecoder* nullsOnlyDecoder_{nullptr};
+  std::unique_ptr<ChunkedDecoder> nullsDecoder_;
+
+  // In-map bits of the last readNulls() call. Null if the current stripe has no
+  // in-map stream.
+  velox::BufferPtr inMap_;
+  // Nulls that readSkippedNulls() decodes, kept to reuse the buffer.
+  velox::BufferPtr skippedNulls_;
 };
 
 class NimbleParams : public velox::dwio::common::FormatParams {
  public:
+  /// 'nimbleType' must outlive the params, as a type of the file schema does.
   NimbleParams(
       velox::memory::MemoryPool& pool,
       velox::dwio::common::SplitStats& stats,
@@ -165,13 +245,14 @@ class NimbleParams : public velox::dwio::common::FormatParams {
       StripeStreams& streams,
       RowSizeTracker* rowSizeTracker,
       const EncodingFactory& encodingFactory,
-      bool stringDecoderZeroCopy = false,
       bool preserveFlatMapsInMemory = false,
       bool nimblePreserveDictionaryEncoding = false,
       const folly::F14FastSet<std::string>* lazyIoColumns = nullptr,
       bool lazyColumnIo = false,
       bool dictionaryAwareReads = false,
-      bool scanFastPath = false)
+      bool scanFastPath = false,
+      FlatMapKeyNodePool* flatMapKeyNodePool = nullptr,
+      bool generateLazyChildren = true)
       : FormatParams(pool, stats),
         nimbleType_(nimbleType),
         streams_(&streams),
@@ -179,32 +260,50 @@ class NimbleParams : public velox::dwio::common::FormatParams {
         preserveFlatMapsInMemory_(preserveFlatMapsInMemory),
         lazyIoColumns_(lazyIoColumns),
         encodingFactory_(&encodingFactory),
-        lazyColumnIo_(lazyColumnIo),
-        stringDecoderZeroCopy_{stringDecoderZeroCopy},
         nimblePreserveDictionaryEncoding_{nimblePreserveDictionaryEncoding},
         dictionaryAwareReads_{dictionaryAwareReads},
-        scanFastPath_{scanFastPath} {}
+        scanFastPath_{scanFastPath},
+        flatMapKeyNodePool_{flatMapKeyNodePool},
+        generateLazyChildren_{generateLazyChildren},
+        lazyColumnIo_(lazyColumnIo) {}
+
+  /// Rejects a temporary 'nimbleType', which the params would refer to after
+  /// it is destroyed.
+  template <typename... Args>
+  NimbleParams(
+      velox::memory::MemoryPool& pool,
+      velox::dwio::common::SplitStats& stats,
+      std::shared_ptr<const Type>&& nimbleType,
+      Args&&... args) = delete;
 
   std::unique_ptr<velox::dwio::common::FormatData> toFormatData(
       const std::shared_ptr<const velox::dwio::common::TypeWithId>& /*type*/,
       const velox::common::ScanSpec& /*scanSpec*/) override;
 
+  /// Returns the params of a child column of type 'type', which must outlive
+  /// them, as a type of the file schema does.
   NimbleParams makeChildParams(const std::shared_ptr<const Type>& type) {
-    return NimbleParams(
+    NimbleParams childParams(
         pool(),
         splitStats(),
         type,
         *streams_,
         rowSizeTracker_,
         *encodingFactory_,
-        stringDecoderZeroCopy_,
         preserveFlatMapsInMemory_,
         nimblePreserveDictionaryEncoding_,
         /*lazyIoColumns=*/nullptr,
         lazyColumnIo_,
         dictionaryAwareReads_,
-        scanFastPath_);
+        scanFastPath_,
+        flatMapKeyNodePool_,
+        generateLazyChildren_);
+    return childParams;
   }
+
+  /// Rejects a temporary 'type', which the params would refer to after it is
+  /// destroyed.
+  NimbleParams makeChildParams(std::shared_ptr<const Type>&& type) = delete;
 
   const std::shared_ptr<const Type>& nimbleType() const {
     return nimbleType_;
@@ -228,6 +327,14 @@ class NimbleParams : public velox::dwio::common::FormatParams {
 
   void setInMapDecoder(ChunkedDecoder* decoder) {
     inMapDecoder_ = decoder;
+  }
+
+  ChunkedDecoder* inMapDecoder() const {
+    return inMapDecoder_;
+  }
+
+  FlatMapKeyNodePool* flatMapKeyNodePool() const {
+    return flatMapKeyNodePool_;
   }
 
   bool preserveFlatMapsInMemory() const {
@@ -260,22 +367,42 @@ class NimbleParams : public velox::dwio::common::FormatParams {
     return scanFastPath_;
   }
 
+  /// Returns true if the struct readers built with these params return the
+  /// fields that they read as top level as lazy vectors, as DWRF's struct
+  /// reader does unless it is built without lazy children.
+  bool generateLazyChildren() const {
+    return generateLazyChildren_;
+  }
+
  private:
-  const std::shared_ptr<const Type> nimbleType_;
+  // Refers to a type of the file schema, which outlives the params like
+  // 'streams_' and 'encodingFactory_' do. Holds no reference count, because
+  // the readers make and drop child params for each FlatMap key of each stripe.
+  const std::shared_ptr<const Type>& nimbleType_;
   StripeStreams* const streams_{nullptr};
   RowSizeTracker* const rowSizeTracker_{nullptr};
   const bool preserveFlatMapsInMemory_{false};
   const folly::F14FastSet<std::string>* const lazyIoColumns_{nullptr};
   const EncodingFactory* const encodingFactory_;
+  const bool nimblePreserveDictionaryEncoding_{false};
+  const bool dictionaryAwareReads_{false};
+  const bool scanFastPath_{false};
+
+  // Lets the FlatMap readers built with these params, or with params derived
+  // from them, rebind the key readers kept in it, and keeps theirs when they
+  // are destroyed. Null builds every key reader anew.
+  FlatMapKeyNodePool* const flatMapKeyNodePool_{nullptr};
+
+  // When false, the struct readers built with these params, or with params
+  // derived from them, read their top-level fields eagerly, which suits a
+  // reader that copies every row that it reads right away.
+  const bool generateLazyChildren_{true};
+
   // When true, enqueue() routes to the lazy input clone instead of the
   // main eager input. Set for lazy columns; propagated to children via
   // makeChildParams() so nested streams inherit the parent's routing.
   bool lazyColumnIo_{false};
   ChunkedDecoder* inMapDecoder_{nullptr};
-  bool stringDecoderZeroCopy_{false};
-  bool nimblePreserveDictionaryEncoding_{false};
-  bool dictionaryAwareReads_{false};
-  bool scanFastPath_{false};
 };
 
 } // namespace facebook::nimble

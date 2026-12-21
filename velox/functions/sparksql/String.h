@@ -17,7 +17,10 @@
 
 #include "folly/ssl/OpenSSLHash.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include "velox/expression/StringWriter.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/Macros.h"
@@ -38,14 +41,14 @@ struct PadFunctionBase {
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size,
       const arg_type<Varchar>& padString) {
-    stringImpl::pad<lpad, false /*isAscii*/>(result, string, size, padString);
+    padOrTruncate<false /*isAscii*/>(result, string, size, padString);
   }
 
   FOLLY_ALWAYS_INLINE void call(
       out_type<Varchar>& result,
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size) {
-    stringImpl::pad<lpad, false /*isAscii*/>(result, string, size, {" "});
+    padOrTruncate<false /*isAscii*/>(result, string, size, {" "});
   }
 
   FOLLY_ALWAYS_INLINE void callAscii(
@@ -53,14 +56,104 @@ struct PadFunctionBase {
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size,
       const arg_type<Varchar>& padString) {
-    stringImpl::pad<lpad, true /*isAscii*/>(result, string, size, padString);
+    padOrTruncate<true /*isAscii*/>(result, string, size, padString);
   }
 
   FOLLY_ALWAYS_INLINE void callAscii(
       out_type<Varchar>& result,
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size) {
-    stringImpl::pad<lpad, true /*isAscii*/>(result, string, size, {" "});
+    padOrTruncate<true /*isAscii*/>(result, string, size, {" "});
+  }
+
+ private:
+  static constexpr int64_t kMaxPaddedSize = 1024 * 1024;
+
+  // Pads or truncates `string` to `size` characters, the way Spark's
+  // UTF8String.lpad and rpad do. A negative size gives an empty string, and an
+  // empty pad string only truncates. Characters are counted as in Spark, so an
+  // invalid byte is one character.
+  template <bool isAscii>
+  FOLLY_ALWAYS_INLINE void padOrTruncate(
+      out_type<Varchar>& result,
+      const arg_type<Varchar>& string,
+      const arg_type<int64_t>& size,
+      const arg_type<Varchar>& padString) {
+    if (size < 0) {
+      return;
+    }
+    const int64_t stringChars = numChars<isAscii>(string);
+    if (size <= stringChars || padString.empty()) {
+      result.append(prefix<isAscii>(string, size));
+      return;
+    }
+    VELOX_USER_CHECK_LE(size, kMaxPaddedSize, "pad size is too large");
+
+    const int64_t padChars = numChars<isAscii>(padString);
+    const int64_t paddingChars = size - stringChars;
+    const int64_t fullCopies = paddingChars / padChars;
+    const std::string_view partialPad =
+        prefix<isAscii>(padString, paddingChars - fullCopies * padChars);
+    result.reserve(
+        string.size() + fullCopies * padString.size() + partialPad.size());
+    if constexpr (!lpad) {
+      result.append(string);
+    }
+    for (int64_t i = 0; i < fullCopies; ++i) {
+      result.append(padString);
+    }
+    result.append(partialPad);
+    if constexpr (lpad) {
+      result.append(string);
+    }
+  }
+
+  // The byte length of a character that starts with `firstByte`, as in Spark's
+  // UTF8String.numBytesForFirstByte: a valid lead byte gives the length of its
+  // sequence, and any other byte is a character of one byte.
+  static FOLLY_ALWAYS_INLINE int32_t charByteLength(uint8_t firstByte) {
+    if (firstByte >= 0xC2 && firstByte <= 0xDF) {
+      return 2;
+    }
+    if (firstByte >= 0xE0 && firstByte <= 0xEF) {
+      return 3;
+    }
+    if (firstByte >= 0xF0 && firstByte <= 0xF4) {
+      return 4;
+    }
+    return 1;
+  }
+
+  template <bool isAscii>
+  static FOLLY_ALWAYS_INLINE int64_t numChars(const StringView& input) {
+    if constexpr (isAscii) {
+      return input.size();
+    } else {
+      int64_t count = 0;
+      for (size_t i = 0; i < input.size();
+           i += charByteLength(static_cast<uint8_t>(input.data()[i]))) {
+        ++count;
+      }
+      return count;
+    }
+  }
+
+  // The first `count` characters of `input`, or all of it if it is shorter. A
+  // character cut off by the end of `input` keeps only the bytes it has.
+  template <bool isAscii>
+  static FOLLY_ALWAYS_INLINE std::string_view prefix(
+      const StringView& input,
+      int64_t count) {
+    size_t bytes = 0;
+    if constexpr (isAscii) {
+      bytes = std::min<size_t>(count, input.size());
+    } else {
+      for (int64_t i = 0; i < count && bytes < input.size(); ++i) {
+        bytes += charByteLength(static_cast<uint8_t>(input.data()[bytes]));
+      }
+      bytes = std::min(bytes, static_cast<size_t>(input.size()));
+    }
+    return std::string_view(input.data(), bytes);
   }
 };
 
@@ -415,7 +508,7 @@ struct SubstringIndexFunction {
       const arg_type<Varchar>& str,
       const arg_type<Varchar>& delim,
       const int32_t& count) {
-    if (count == 0) {
+    if (count == 0 || delim.empty()) {
       result.setEmpty();
       return;
     }
@@ -427,10 +520,11 @@ struct SubstringIndexFunction {
           std::string_view(delim.data(), delim.size()),
           count);
     } else {
+      // Widen 'count' first, because negating INT32_MIN overflows.
       index = stringImpl::stringPosition<true, false>(
           std::string_view(str.data(), str.size()),
           std::string_view(delim.data(), delim.size()),
-          -count);
+          -static_cast<int64_t>(count));
     }
 
     // If 'delim' is not found or found fewer than 'count' times,
@@ -875,6 +969,83 @@ struct LeftFunction {
   }
 };
 
+/// Returns the rightmost characters from a string.
+template <typename T>
+struct RightFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  // Results refer to strings in the first argument.
+  static constexpr int32_t reuse_strings_from_arg = 0;
+
+  // ASCII input always produces ASCII result.
+  static constexpr bool is_default_ascii_behavior = true;
+
+  FOLLY_ALWAYS_INLINE void call(
+      out_type<Varchar>& result,
+      const arg_type<Varchar>& input,
+      int32_t length) {
+    doCall<false>(result, input, length);
+  }
+
+  FOLLY_ALWAYS_INLINE void callAscii(
+      out_type<Varchar>& result,
+      const arg_type<Varchar>& input,
+      int32_t length) {
+    doCall<true>(result, input, length);
+  }
+
+  /// Extracts the suffix using Spark's UTF-8 character-stepping semantics.
+  template <bool isAscii>
+  FOLLY_ALWAYS_INLINE void doCall(
+      out_type<Varchar>& result,
+      const arg_type<Varchar>& input,
+      int32_t length) {
+    if (length <= 0 || input.empty()) {
+      result.setEmpty();
+      return;
+    }
+
+    const auto requestedLength = static_cast<size_t>(length);
+    size_t start = input.size();
+    if constexpr (isAscii) {
+      start -= std::min(input.size(), requestedLength);
+    } else {
+      const auto characterSize = [&](size_t position) {
+        const auto firstByte = static_cast<uint8_t>(input.data()[position]);
+        size_t size{1};
+        // Spark treats disallowed first bytes as single-byte characters.
+        if (firstByte >= 0xC2 && firstByte <= 0xDF) {
+          size = 2;
+        } else if (firstByte >= 0xE0 && firstByte <= 0xEF) {
+          size = 3;
+        } else if (firstByte >= 0xF0 && firstByte <= 0xF4) {
+          size = 4;
+        }
+        return std::min(size, input.size() - position);
+      };
+
+      size_t numCharacters{0};
+      for (size_t position = 0; position < input.size();
+           position += characterSize(position)) {
+        ++numCharacters;
+      }
+
+      if (requestedLength >= numCharacters) {
+        start = 0;
+      } else {
+        start = 0;
+        for (size_t numSkippedCharacters = numCharacters - requestedLength;
+             numSkippedCharacters > 0;
+             --numSkippedCharacters) {
+          start += characterSize(start);
+        }
+      }
+    }
+
+    result.setNoCopy(StringView(input.data() + start, input.size() - start));
+  }
+};
+
 /// translate(string, match, replace) -> varchar
 ///
 ///   Returns a new translated string. It translates the character in ``string``
@@ -959,11 +1130,8 @@ struct TranslateFunction {
       if (it == asciiDictionary_->end()) {
         std::memcpy(result.data() + i, &inputChar, 1);
         ++i;
-      } else {
-        if (it->second != '\0') {
-          std::memcpy(result.data() + i, &(it->second), 1);
-          ++i;
-        }
+      } else if (it->second.has_value()) {
+        result.data()[i++] = it->second.value();
       }
     }
     result.resize(i);
@@ -1003,10 +1171,10 @@ struct TranslateFunction {
     return dictionary;
   }
 
-  folly::F14FastMap<char, char> buildAsciiDictionary(
+  folly::F14FastMap<char, std::optional<char>> buildAsciiDictionary(
       const arg_type<Varchar>& match,
       const arg_type<Varchar>& replace) {
-    folly::F14FastMap<char, char> dictionary;
+    folly::F14FastMap<char, std::optional<char>> dictionary;
     int i = 0;
     for (; i < std::min(match.size(), replace.size()); i++) {
       char matchChar = *(match.data() + i);
@@ -1016,13 +1184,13 @@ struct TranslateFunction {
     }
     for (; i < match.size(); i++) {
       char matchChar = *(match.data() + i);
-      dictionary.emplace(matchChar, '\0');
+      dictionary.emplace(matchChar, std::nullopt);
     }
     return dictionary;
   }
 
   std::optional<folly::F14FastMap<std::string, std::string>> unicodeDictionary_;
-  std::optional<folly::F14FastMap<char, char>> asciiDictionary_;
+  std::optional<folly::F14FastMap<char, std::optional<char>>> asciiDictionary_;
 
   bool isConstantDictionary_ = false;
 };
@@ -1036,6 +1204,8 @@ struct ConvFunction {
   static const uint64_t kMaxUnsignedInt64_ = 0xFFFFFFFFFFFFFFFF;
   static const int kMinBase = 2;
   static const int kMaxBase = 36;
+  // Fits 64 binary digits of a 64-bit value plus the negative symbol.
+  static constexpr int32_t kMaxResultSize = 65;
 
   static bool checkInput(StringView input, int32_t fromBase, int32_t toBase) {
     if (input.empty()) {
@@ -1043,8 +1213,8 @@ struct ConvFunction {
     }
     // Consistent with spark, only supports fromBase belonging to [2, 36]
     // and toBase belonging to [2, 36] or [-36, -2].
-    if (fromBase < kMinBase || fromBase > kMaxBase ||
-        std::abs(toBase) < kMinBase || std::abs(toBase) > kMaxBase) {
+    if (fromBase < kMinBase || fromBase > kMaxBase || toBase < -kMaxBase ||
+        toBase > kMaxBase || (toBase > -kMinBase && toBase < kMinBase)) {
       return false;
     }
     return true;
@@ -1084,77 +1254,42 @@ struct ConvFunction {
     }
   }
 
-  static std::pair<int64_t, int32_t> getSignedValueAndResultSize(
-      uint64_t unsignedValue,
-      bool isNegativeInput,
-      int32_t toBase) {
-    // This flag is used to make sure when we calculate the resultSize in
-    // `toChars` we always get a positive number. It is due to the
-    // `std::abs(min_int64)` would return a negative number.
-    auto isMinInt64Num =
-        unsignedValue == (uint64_t)std::numeric_limits<int64_t>::min();
-    int64_t signedValue;
-    int64_t absValue;
-    if (isMinInt64Num) {
-      signedValue = (int64_t)unsignedValue;
-      // `std::abs(min_int64)` return a negative number, so here we set
-      // absValue to max_int64 manually.
-      absValue = std::numeric_limits<int64_t>::max();
-    } else if (!isNegativeInput) {
-      signedValue = (int64_t)unsignedValue;
-      absValue = std::abs(signedValue);
-    } else {
-      signedValue = -std::abs((int64_t)unsignedValue);
-      absValue = std::abs(signedValue);
+  // Returns the value printed for a negative toBase.
+  static int64_t getSignedValue(uint64_t unsignedValue, bool isNegativeInput) {
+    // `std::abs(min_int64)` is undefined, so min_int64 is returned as is.
+    if (!isNegativeInput ||
+        unsignedValue == (uint64_t)std::numeric_limits<int64_t>::min()) {
+      return (int64_t)unsignedValue;
     }
-    int32_t resultSize =
-        (int32_t)std::floor(std::log(absValue) / std::log(-toBase)) + 1;
-    // Negative symbol is considered.
-    if (signedValue < 0) {
-      ++resultSize;
-    }
-    return std::make_pair(signedValue, resultSize);
+    return -std::abs((int64_t)unsignedValue);
   }
 
-  static std::pair<uint64_t, int32_t> getUnsignedValueAndResultSize(
+  // Returns the value printed for a positive toBase. A negative input wraps
+  // around to an unsigned value.
+  static uint64_t getUnsignedValue(
       uint64_t unsignedInput,
-      bool isNegativeInput,
-      int32_t toBase) {
-    uint64_t unsignedValue = unsignedInput;
+      bool isNegativeInput) {
     if (isNegativeInput) {
-      int64_t negativeInput = -std::abs((int64_t)unsignedValue);
-      unsignedValue = (uint64_t)negativeInput;
-    } // Here directly use unsignedValue if isNegativeInput = false.
-    int32_t resultSize =
-        (int32_t)std::floor(std::log(unsignedValue) / std::log(toBase)) + 1;
-    return std::make_pair(unsignedValue, resultSize);
+      if (unsignedInput >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return kMaxUnsignedInt64_;
+      }
+      return uint64_t{0} - unsignedInput;
+    }
+    return unsignedInput;
   }
 
-  // For signed value, toBase is negative.
-  static void toChars(
-      out_type<Varchar>& result,
-      int64_t signedValue,
-      int32_t toBase,
-      int32_t resultSize) {
-    result.resize(resultSize);
-    auto toStatus = std::to_chars(
-        result.data(), result.data() + result.size(), signedValue, -toBase);
-    result.resize(toStatus.ptr - result.data());
-  }
-
-  // For unsigned value, toBase is positive.
-  static void toChars(
-      out_type<Varchar>& result,
-      uint64_t unsignedValue,
-      int32_t toBase,
-      int32_t resultSize) {
-    result.resize(resultSize);
-    auto toStatus = std::to_chars(
-        result.data(),
-        result.data() + result.size(),
-        unsignedValue,
-        std::abs(toBase));
-    result.resize(toStatus.ptr - result.data());
+  // Writes 'value' in 'base' to 'result'.
+  template <typename TValue>
+  static void toChars(out_type<Varchar>& result, TValue value, int32_t base) {
+    char buffer[kMaxResultSize];
+    const auto [end, error] =
+        std::to_chars(buffer, buffer + kMaxResultSize, value, base);
+    VELOX_CHECK(
+        error == std::errc(),
+        "Result of conv() exceeds the maximum length: {}",
+        kMaxResultSize);
+    result.copy_from(std::string_view(buffer, end - buffer));
   }
 
   bool call(
@@ -1186,13 +1321,9 @@ struct ConvFunction {
     // When toBase is negative, converts to signed value. Otherwise, converts to
     // unsigned value. Overflow is allowed, consistent with Spark.
     if (toBase < 0) {
-      auto [signedValue, resultSize] =
-          getSignedValueAndResultSize(unsignedInput, isNegativeInput, toBase);
-      toChars(result, signedValue, toBase, resultSize);
+      toChars(result, getSignedValue(unsignedInput, isNegativeInput), -toBase);
     } else {
-      auto [unsignedValue, resultSize] =
-          getUnsignedValueAndResultSize(unsignedInput, isNegativeInput, toBase);
-      toChars(result, unsignedValue, toBase, resultSize);
+      toChars(result, getUnsignedValue(unsignedInput, isNegativeInput), toBase);
     }
 
     // Converts to upper case, consistent with Spark.

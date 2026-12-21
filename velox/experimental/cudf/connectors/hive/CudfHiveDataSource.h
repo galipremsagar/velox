@@ -18,6 +18,7 @@
 
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
+#include "velox/experimental/cudf/connectors/hive/CudfRowGroupPruning.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
@@ -34,6 +35,8 @@
 #include <cudf/ast/expressions.hpp>
 
 #include <mutex>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_set>
 
@@ -43,9 +46,42 @@ using namespace facebook::velox::connector;
 
 class CudfHiveDataSource : public DataSource, public NvtxHelper {
  public:
+  /// Runtime stat: the number of row groups cuDF's statistics pass tested,
+  /// which the host row-group test spares when it decides every filter.
+  static constexpr std::string_view kCudfStatsTestedStrides{
+      "cudfStatsTestedStrides"};
+
   /// DWIO bytes read, preserved separately from ReadFile bytes.
   static constexpr std::string_view kDwioStorageReadBytes{
       "dwio.storageReadBytes"};
+
+  /// Returns std::nullopt when a cuDF connector reads 'tableHandle' with
+  /// 'outputType' on the GPU for the query behind 'connectorQueryCtx', and
+  /// otherwise why it does not, so that a caller reporting the fallback names
+  /// the cause and not just the scan. It reads on the GPU when:
+  ///  - cuDF is registered and the catalog's 'cudf.enabled' session property
+  ///    does not turn it off (an absent one means the process-wide default),
+  ///  - 'outputType' is representable in cuDF,
+  ///  - 'tableHandle' is a Hive table handle,
+  ///  - no rows are sampled,
+  ///  - every subfield filter is on a top-level column the cuDF AST converts,
+  ///  - the remaining filter folds to a constant or references a column, and
+  ///  - cuDF evaluates the remaining filter.
+  /// The filters are split and folded with 'connectorQueryCtx', and the
+  /// constructor fails for a scan whose filters this rejects.
+  ///
+  /// Callers that predict which data source a cuDF connector creates must ask
+  /// this rather than re-derive its conditions. A check that needs the query
+  /// config, such as for legacy_cast, cannot be part of it.
+  /// NOTE: A remaining filter that casts from VARCHAR, or from TIMESTAMP to
+  /// VARCHAR, is not supported, since such a cast depends on session settings
+  /// a connector does not see.
+  /// NOTE: Partition key filters are checked too, although the Hive data source
+  /// tests them per split instead of compiling them.
+  static std::optional<std::string> cannotReadReason(
+      const RowTypePtr& outputType,
+      const ConnectorTableHandlePtr& tableHandle,
+      const ConnectorQueryCtx& connectorQueryCtx);
 
   CudfHiveDataSource(
       const RowTypePtr& outputType,
@@ -149,6 +185,10 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Whether any subfield filter targets a decimal column. If so, addSplit()
   // rebuilds the pushdown AST against each split's Parquet decimal types.
   bool hasDecimalSubfieldFilter_{false};
+  // Whether any subfield filter compares a timestamp column to a value. If so,
+  // addSplit() rebuilds the subfield AST for each split, since each file's
+  // timestamps can be read at a different unit.
+  bool hasTimestampSubfieldFilter_{false};
 
  private:
   // A partition key the data source resolves from the split.
@@ -201,6 +241,14 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   size_t completedBytes_{0};
 
   dwio::common::RuntimeStats runtimeStats_;
+
+  // The row groups cuDF's statistics pass tested over the splits prepared so
+  // far, reported as 'kCudfStatsTestedStrides'.
+  int64_t cudfStatsTestedStrides_{0};
+
+  // The subfield filters prepared for the host row-group test of the splits
+  // this data source opens; unset until the first of them.
+  std::optional<HostRowGroupPruningFilters> hostRowGroupPruningFilters_;
 
   std::unique_ptr<CudfSplitReader> cudfSplitReader_;
 

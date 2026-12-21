@@ -19,9 +19,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <fmt/ranges.h> // IWYU pragma: keep
 #include <array>
+#include <atomic>
+#include <latch>
 #include <limits>
 #include <span>
+#include <thread>
 
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
@@ -102,8 +106,19 @@ class ChunkStatsWriterTest : public ::testing::Test {
     auto inputBuffer =
         velox::AlignedBuffer::allocate<char>(data.size(), pool_.get());
     std::memcpy(inputBuffer->asMutable<char>(), data.data(), data.size());
-    return std::make_unique<MetadataBuffer>(MetadataBuffer::decompress(
-        std::move(inputBuffer), CompressionType::Uncompressed, pool_.get()));
+    return std::make_unique<MetadataBuffer>(toPinnedBuffer(
+        MetadataBuffer::decompress(
+            std::move(inputBuffer),
+            CompressionType::Uncompressed,
+            pool_.get())));
+  }
+
+  // Overwrites the scalar at 'position', which points into 'data'.
+  template <typename T>
+  static void
+  overwriteScalar(std::string& data, const void* position, T value) {
+    const auto offset = static_cast<const char*>(position) - data.data();
+    std::memcpy(data.data() + offset, &value, sizeof(T));
   }
 
   static std::vector<uint8_t> encodeTrivial(std::span<const uint32_t> values) {
@@ -333,12 +348,14 @@ class ChunkStatsWriterTest : public ::testing::Test {
 
   ChunkStatsWriter& createWriter(
       ChunkStatsVersion version,
-      float minAvgChunksPerStream = 2) {
+      float minAvgChunksPerStream = 2,
+      bool recordChunkBoundaryOrder = false) {
     writer_ = ChunkStatsWriter::create(
         *pool_,
         {
             .version = version,
             .minAvgChunksPerStream = minAvgChunksPerStream,
+            .recordChunkBoundaryOrder = recordChunkBoundaryOrder,
         });
     return *writer_;
   }
@@ -1066,17 +1083,173 @@ TEST_F(ChunkStatsWriterTest, v2BoundViewsKeepTheirOffsets) {
       /*stripeCount=*/1,
       copyMetadata(fileIndex.groupMetadataSections.front()),
       *viewPool);
-  // A cached Trivial string view keeps one uint32 offset per row, for the min
-  // array and for the max array. An uncached view keeps its lengths stream
-  // instead and builds no offsets, so this pool stays empty. That is how the
-  // test notices a group that no longer sets cacheEncodingView.
-  EXPECT_GE(viewPool->usedBytes(), 2ULL * kNumChunks * sizeof(uint32_t));
+  // Creation builds the shared views but no bounds views.
+  const auto usedBytesAfterCreate = viewPool->usedBytes();
 
   // The cached views return the written bounds.
   const auto stream = chunkStats->createStreamIndex(0, 0, kNumChunks);
   ASSERT_NE(stream, nullptr);
   EXPECT_EQ(std::get<std::string>(*stream->chunkMinValue(7)), "a7");
   EXPECT_EQ(std::get<std::string>(*stream->chunkMaxValue(7)), "b7");
+
+  // Cached Trivial string views keep one uint32 offset per row for the min and
+  // max arrays. Uncached views build no offsets, so this catches a group that
+  // stops setting cacheEncodingView.
+  EXPECT_GE(
+      viewPool->usedBytes() - usedBytesAfterCreate,
+      2ULL * kNumChunks * sizeof(uint32_t));
+}
+
+TEST_F(ChunkStatsWriterTest, v2BuildsStreamBoundsOnFirstUse) {
+  auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  writer.newStripe(2);
+  for (uint32_t streamId = 0; streamId < 2; ++streamId) {
+    auto chunks = createChunks(buffer, {{10, 4}, {20, 6}});
+    chunks[0].minValue = int64_t{1};
+    chunks[0].maxValue = int64_t{2};
+    chunks[1].minValue = int64_t{3};
+    chunks[1].maxValue = int64_t{4};
+    writer.addStream(streamId, chunks);
+  }
+  writer.writeGroup(2, 1, createMetadataSectionCallback(fileIndex));
+
+  // Corrupt the data type of stream 1's min values.
+  auto& groupData = fileIndex.groupMetadataSections.front();
+  const auto* group =
+      flatbuffers::GetRoot<serialization::StripeChunkStatsV2>(groupData.data());
+  auto* encodedMin = const_cast<flatbuffers::Vector<uint8_t>*>(
+      group->chunk_min_values()->Get(1)->data());
+  encodedMin->Mutate(
+      EncodingPrefix::kDataTypeOffset,
+      static_cast<uint8_t>(DataType::Undefined));
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2, 0, 1, copyMetadata(groupData), *pool_);
+  auto firstStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/0, /*streamSize=*/10);
+  auto secondStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/1, /*streamSize=*/10);
+  ASSERT_NE(firstStream, nullptr);
+  ASSERT_NE(secondStream, nullptr);
+
+  // Reading stream 0's bounds does not build stream 1's.
+  const auto bounds = firstStream->chunkBounds(/*chunkIndex=*/1);
+  ASSERT_TRUE(bounds.has_value());
+  EXPECT_EQ(bounds->first, ChunkStatValue{int64_t{3}});
+  EXPECT_EQ(bounds->second, ChunkStatValue{int64_t{4}});
+
+  // A failed build is not kept, so every read of stream 1 fails.
+  NIMBLE_ASSERT_FILE_THROW(
+      secondStream->chunkBounds(/*chunkIndex=*/2),
+      "Unsupported V2 chunk bounds data type");
+  NIMBLE_ASSERT_FILE_THROW(
+      secondStream->chunkMinValue(/*chunkIndex=*/3),
+      "Unsupported V2 chunk bounds data type");
+}
+
+// A corrupt min or max table fails only the bounds reads of its stream.
+TEST_F(ChunkStatsWriterTest, v2VerifiesStreamBoundsTablesOnFirstUse) {
+  auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  writer.newStripe(2);
+  for (uint32_t streamId = 0; streamId < 2; ++streamId) {
+    auto chunks = createChunks(buffer, {{10, 4}, {20, 6}});
+    chunks[0].minValue = int64_t{1};
+    chunks[0].maxValue = int64_t{2};
+    chunks[1].minValue = int64_t{3};
+    chunks[1].maxValue = int64_t{4};
+    writer.addStream(streamId, chunks);
+  }
+  writer.writeGroup(2, 1, createMetadataSectionCallback(fileIndex));
+
+  // Point stream 1's min table at a vtable outside the buffer.
+  auto& groupData = fileIndex.groupMetadataSections.front();
+  const auto* group =
+      flatbuffers::GetRoot<serialization::StripeChunkStatsV2>(groupData.data());
+  overwriteScalar(
+      groupData,
+      group->chunk_min_values()->Get(1),
+      std::numeric_limits<flatbuffers::soffset_t>::max());
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2, 0, 1, copyMetadata(groupData), *pool_);
+  auto firstStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/0, /*streamSize=*/10);
+  auto secondStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/1, /*streamSize=*/10);
+  ASSERT_NE(firstStream, nullptr);
+  ASSERT_NE(secondStream, nullptr);
+
+  const auto bounds = firstStream->chunkBounds(/*chunkIndex=*/1);
+  ASSERT_TRUE(bounds.has_value());
+  EXPECT_EQ(bounds->first, ChunkStatValue{int64_t{3}});
+  EXPECT_EQ(bounds->second, ChunkStatValue{int64_t{4}});
+  NIMBLE_ASSERT_FILE_THROW(
+      secondStream->chunkBounds(/*chunkIndex=*/2),
+      "Invalid V2 chunk min values metadata");
+}
+
+// Threads racing to build the bounds views all read the written values.
+TEST_F(ChunkStatsWriterTest, v2ConcurrentReads) {
+  constexpr uint32_t kNumStreams{4};
+  auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  writer.newStripe(kNumStreams);
+  for (uint32_t streamId = 0; streamId < kNumStreams; ++streamId) {
+    auto chunks = createChunks(buffer, {{10, 4, 1}, {20, 6, 2}});
+    chunks[0].minValue = int64_t{streamId};
+    chunks[0].maxValue = int64_t{streamId + 10};
+    writer.addStream(streamId, chunks);
+  }
+  writer.writeGroup(kNumStreams, 1, createMetadataSectionCallback(fileIndex));
+  const auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2,
+      /*firstStripe=*/0,
+      /*stripeCount=*/1,
+      copyMetadata(fileIndex.groupMetadataSections.front()),
+      *pool_);
+
+  constexpr int kNumThreads{8};
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  std::atomic<int> numMismatches{0};
+
+  // Start the threads together so they race to build each view.
+  std::latch start{kNumThreads};
+  for (int i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&]() {
+      start.arrive_and_wait();
+      for (uint32_t streamId = 0; streamId < kNumStreams; ++streamId) {
+        const auto stream = chunkStats->createStreamIndex(
+            /*stripe=*/0, streamId, /*streamSize=*/10);
+        if (stream == nullptr) {
+          ++numMismatches;
+          continue;
+        }
+        const auto firstChunk = 2 * streamId;
+        const auto bounds = stream->chunkBounds(firstChunk);
+        if (stream->rowCount() != 30 ||
+            stream->lookupChunk(15).chunkIndex != firstChunk + 1 ||
+            stream->chunkNullCount(firstChunk + 1) != 2U ||
+            !bounds.has_value() ||
+            bounds->second != ChunkStatValue{int64_t{streamId + 10}} ||
+            stream->chunkBounds(firstChunk + 1).has_value()) {
+          ++numMismatches;
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(numMismatches.load(), 0);
 }
 
 TEST_F(ChunkStatsWriterTest, v2StreamIndexExtendedApis) {
@@ -1124,6 +1297,310 @@ TEST_F(ChunkStatsWriterTest, v2StreamIndexExtendedApis) {
       stream->chunkBounds(3), "Chunk index is beyond this stream's range");
 }
 
+// A large stream's chunk row totals pass 2^26, e.g. a list element stream of
+// 126,746,624 values in one stripe. Its stream index must report the total of
+// all its chunks, the end row of each chunk, and the chunk of the last row.
+TEST_F(ChunkStatsWriterTest, v2ReadsChunkRowTotalsPastTwoToThe26) {
+  constexpr uint32_t kChunkRows{29'184};
+  constexpr uint32_t kNumChunks{4'344};
+  constexpr uint32_t kTotalRows{kChunkRows * kNumChunks};
+  static_assert(kTotalRows > (1U << 26));
+  auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  // Stream 0 has small totals, so the group's chunk rows range from 1 to
+  // stream 1's total, as in a file with many small streams.
+  writer.newStripe(2);
+  writer.addStream(0, createChunks(buffer, {{1, 1}, {2, 1}}));
+  writer.addStream(
+      1,
+      createChunks(
+          buffer,
+          std::vector<ChunkSpec>(
+              kNumChunks, ChunkSpec{.rowCount = kChunkRows, .size = 1})));
+  writer.writeGroup(
+      /*streamCount=*/2,
+      /*stripeCount=*/1,
+      createMetadataSectionCallback(fileIndex));
+  ASSERT_EQ(fileIndex.groupMetadataSections.size(), 1);
+
+  const auto* group = flatbuffers::GetRoot<serialization::StripeChunkStatsV2>(
+      fileIndex.groupMetadataSections.front().data());
+  ASSERT_NE(group->stream_chunk_rows(), nullptr);
+  EXPECT_EQ(decode(*group->stream_chunk_rows()).back(), kTotalRows);
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2,
+      /*firstStripe=*/0,
+      /*stripeCount=*/1,
+      copyMetadata(fileIndex.groupMetadataSections.front()),
+      *pool_);
+  auto stream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/1, /*streamSize=*/kNumChunks);
+  ASSERT_NE(stream, nullptr);
+
+  EXPECT_EQ(stream->rowCount(), kTotalRows);
+  const auto [beginChunk, endChunk] = stream->chunkRange();
+  ASSERT_EQ(endChunk - beginChunk, kNumChunks);
+  for (uint32_t i = 0; i < kNumChunks; ++i) {
+    ASSERT_EQ(stream->chunkEndRow(beginChunk + i), kChunkRows * (i + 1))
+        << "chunk " << i;
+  }
+  const auto lastChunk = stream->lookupChunk(kTotalRows - 1);
+  EXPECT_EQ(lastChunk.chunkIndex, endChunk - 1);
+  EXPECT_EQ(lastChunk.rowOffset, kTotalRows - kChunkRows);
+}
+
+TEST_F(ChunkStatsWriterTest, v2RecordsChunkBoundaryOrder) {
+  auto& writer = createWriter(
+      ChunkStatsVersion::kV2, 0, /*recordChunkBoundaryOrder=*/true);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  // Writes one 10-row, 4-byte chunk per element of 'bounds'. An element without
+  // a value writes a chunk without bounds.
+  using Bounds = std::optional<std::pair<int64_t, int64_t>>;
+  const auto addStream = [&](uint32_t streamId,
+                             const std::vector<Bounds>& bounds) {
+    auto chunks = createChunks(
+        buffer, std::vector<ChunkSpec>(bounds.size(), ChunkSpec{10, 4}));
+    for (size_t chunk = 0; chunk < bounds.size(); ++chunk) {
+      if (bounds[chunk].has_value()) {
+        chunks[chunk].minValue = bounds[chunk]->first;
+        chunks[chunk].maxValue = bounds[chunk]->second;
+      }
+    }
+    writer.addStream(streamId, chunks);
+  };
+
+  writer.newStripe(6);
+  addStream(0, {{{1, 3}}, {{4, 6}}, {{7, 9}}});
+  addStream(1, {{{7, 9}}, {{4, 6}}, {{1, 3}}});
+  addStream(2, {{{1, 3}}, {{7, 9}}, {{4, 6}}});
+  // The chunk without bounds does not count.
+  addStream(3, {{{1, 3}}, std::nullopt, {{4, 6}}});
+  // The mins rise but the maxes fall.
+  addStream(4, {{{1, 9}}, {{2, 8}}});
+  addStream(5, {{{5, 5}}, {{5, 5}}});
+
+  writer.newStripe(1);
+  addStream(0, {{{7, 9}}, {{1, 3}}});
+  writer.writeGroup(6, 2, createMetadataSectionCallback(fileIndex));
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2,
+      /*firstStripe=*/0,
+      /*stripeCount=*/2,
+      copyMetadata(fileIndex.groupMetadataSections.front()),
+      *pool_);
+  const auto chunkBoundaryOrder = [&](uint32_t stripe, uint32_t streamId) {
+    const auto stream =
+        chunkStats->createStreamIndex(stripe, streamId, /*streamSize=*/12);
+    NIMBLE_CHECK_NOT_NULL(stream);
+    return stream->chunkBoundaryOrder();
+  };
+  const std::vector<std::optional<index::ChunkBoundaryOrder>> orders{
+      chunkBoundaryOrder(0, 0),
+      chunkBoundaryOrder(0, 1),
+      chunkBoundaryOrder(0, 2),
+      chunkBoundaryOrder(0, 3),
+      chunkBoundaryOrder(0, 4),
+      chunkBoundaryOrder(0, 5),
+      chunkBoundaryOrder(1, 0),
+  };
+  EXPECT_THAT(
+      orders,
+      testing::ElementsAre(
+          index::ChunkBoundaryOrder::kAscending,
+          index::ChunkBoundaryOrder::kDescending,
+          index::ChunkBoundaryOrder::kUnordered,
+          index::ChunkBoundaryOrder::kAscending,
+          index::ChunkBoundaryOrder::kUnordered,
+          index::ChunkBoundaryOrder::kAscending,
+          index::ChunkBoundaryOrder::kDescending));
+}
+
+TEST_F(ChunkStatsWriterTest, v2ChunkBoundaryOrderIsUnknownWhenNotRecorded) {
+  {
+    // A group written before the writer recorded boundary orders.
+    const std::array<uint32_t, 1> chunkCounts{2};
+    const std::array<uint32_t, 2> rows{10, 20};
+    const std::array<uint32_t, 2> offsets{0, 4};
+    const std::array<uint32_t, 2> nullCounts{0, 0};
+    auto chunkStats = index::ChunkStatsGroup::create(
+        ChunkStatsVersion::kV2,
+        /*firstStripe=*/0,
+        /*stripeCount=*/1,
+        copyMetadata(createV2GroupData(chunkCounts, rows, offsets, nullCounts)),
+        *pool_);
+    const auto stream = chunkStats->createStreamIndex(
+        /*stripe=*/0, /*streamId=*/0, /*streamSize=*/8);
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(stream->chunkBoundaryOrder(), std::nullopt);
+  }
+
+  {
+    // A group without bounds records no orders.
+    auto& writer = createWriter(
+        ChunkStatsVersion::kV2, 0, /*recordChunkBoundaryOrder=*/true);
+    Buffer buffer{*pool_};
+    TestChunkFileIndex fileIndex;
+    writer.newStripe(1);
+    writer.addStream(0, createChunks(buffer, {{10, 4}, {10, 4}}));
+    writer.writeGroup(1, 1, createMetadataSectionCallback(fileIndex));
+    auto chunkStats = index::ChunkStatsGroup::create(
+        ChunkStatsVersion::kV2,
+        /*firstStripe=*/0,
+        /*stripeCount=*/1,
+        copyMetadata(fileIndex.groupMetadataSections.front()),
+        *pool_);
+    const auto stream = chunkStats->createStreamIndex(
+        /*stripe=*/0, /*streamId=*/0, /*streamSize=*/8);
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(stream->chunkBoundaryOrder(), std::nullopt);
+  }
+
+  {
+    // A writer that does not record boundary orders writes none, even for
+    // chunks with bounds.
+    auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
+    Buffer buffer{*pool_};
+    TestChunkFileIndex fileIndex;
+    writer.newStripe(1);
+    auto chunks = createChunks(buffer, {{10, 4}, {10, 4}});
+    chunks[0].minValue = int64_t{1};
+    chunks[0].maxValue = int64_t{3};
+    chunks[1].minValue = int64_t{4};
+    chunks[1].maxValue = int64_t{6};
+    writer.addStream(0, chunks);
+    writer.writeGroup(1, 1, createMetadataSectionCallback(fileIndex));
+    auto chunkStats = index::ChunkStatsGroup::create(
+        ChunkStatsVersion::kV2,
+        /*firstStripe=*/0,
+        /*stripeCount=*/1,
+        copyMetadata(fileIndex.groupMetadataSections.front()),
+        *pool_);
+    const auto stream = chunkStats->createStreamIndex(
+        /*stripe=*/0, /*streamId=*/0, /*streamSize=*/8);
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(stream->chunkBoundaryOrder(), std::nullopt);
+  }
+}
+
+TEST_F(ChunkStatsWriterTest, v2ReadsUnknownChunkBoundaryOrderAsUnordered) {
+  auto& writer = createWriter(
+      ChunkStatsVersion::kV2, 0, /*recordChunkBoundaryOrder=*/true);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+  writer.newStripe(1);
+  auto chunks = createChunks(buffer, {{10, 4}, {10, 4}});
+  chunks[0].minValue = int64_t{1};
+  chunks[0].maxValue = int64_t{3};
+  chunks[1].minValue = int64_t{4};
+  chunks[1].maxValue = int64_t{6};
+  writer.addStream(0, chunks);
+  writer.writeGroup(1, 1, createMetadataSectionCallback(fileIndex));
+
+  // Stands for an order that a newer writer may add.
+  auto& groupData = fileIndex.groupMetadataSections.front();
+  const auto* group =
+      flatbuffers::GetRoot<serialization::StripeChunkStatsV2>(groupData.data());
+  ASSERT_NE(group->stream_chunk_boundary_orders(), nullptr);
+  const_cast<flatbuffers::Vector<uint8_t>*>(
+      group->stream_chunk_boundary_orders())
+      ->Mutate(0, 7);
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2,
+      /*firstStripe=*/0,
+      /*stripeCount=*/1,
+      copyMetadata(groupData),
+      *pool_);
+  const auto stream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/0, /*streamSize=*/8);
+  ASSERT_NE(stream, nullptr);
+  EXPECT_EQ(
+      stream->chunkBoundaryOrder(), index::ChunkBoundaryOrder::kUnordered);
+}
+
+TEST_F(ChunkStatsWriterTest, v2RejectsMismatchedChunkBoundaryOrderCount) {
+  const std::array<uint32_t, 1> chunkCounts{1};
+  const std::array<uint32_t, 1> rows{10};
+  const std::array<uint32_t, 1> zeros{0};
+  flatbuffers::FlatBufferBuilder builder;
+  const auto createEncodedStream = [&](std::span<const uint32_t> values) {
+    const auto encoded = encodeTrivial(values);
+    return serialization::CreateEncodedStream(
+        builder, builder.CreateVector(encoded.data(), encoded.size()));
+  };
+  const std::vector<uint8_t> chunkBoundaryOrders(
+      2, serialization::ChunkBoundaryOrder_Ascending);
+  builder.Finish(
+      serialization::CreateStripeChunkStatsV2(
+          builder,
+          /*stream_count=*/1,
+          builder.CreateVector(chunkCounts.data(), chunkCounts.size()),
+          createEncodedStream(rows),
+          createEncodedStream(zeros),
+          createEncodedStream(zeros),
+          /*chunk_min_values=*/0,
+          /*chunk_max_values=*/0,
+          /*chunk_min_max_present=*/0,
+          builder.CreateVector(chunkBoundaryOrders)));
+  const std::string groupData{
+      reinterpret_cast<const char*>(builder.GetBufferPointer()),
+      builder.GetSize()};
+
+  NIMBLE_ASSERT_FILE_THROW(
+      index::ChunkStatsGroup::create(
+          ChunkStatsVersion::kV2,
+          /*firstStripe=*/0,
+          /*stripeCount=*/1,
+          copyMetadata(groupData),
+          *pool_),
+      "V2 stream chunk boundary order count does not match stream and "
+      "stripe counts");
+}
+
+// A V2 group with bounds holds a min and a max table per stream, so a group of
+// more than 500k streams (e.g. a flat map with many keys) has more than the
+// 1M tables a default flatbuffers verifier accepts. The reader must still
+// accept it.
+TEST_F(ChunkStatsWriterTest, v2ReadsGroupWithMoreThanOneMillionTables) {
+  constexpr uint32_t kNumStreams{500'001};
+  auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  writer.newStripe(kNumStreams);
+  auto boundedChunks = createChunks(buffer, {{10, 4}, {20, 6}});
+  boundedChunks[0].minValue = int64_t{-7};
+  boundedChunks[0].maxValue = int64_t{11};
+  writer.addStream(0, boundedChunks);
+  const auto unboundedChunks = createChunks(buffer, {{30, 2}});
+  for (uint32_t streamId = 1; streamId < kNumStreams; ++streamId) {
+    writer.addStream(streamId, unboundedChunks);
+  }
+  writer.writeGroup(
+      kNumStreams, /*stripeCount=*/1, createMetadataSectionCallback(fileIndex));
+  ASSERT_EQ(fileIndex.groupMetadataSections.size(), 1);
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      ChunkStatsVersion::kV2,
+      /*firstStripe=*/0,
+      /*stripeCount=*/1,
+      copyMetadata(fileIndex.groupMetadataSections.front()),
+      *pool_);
+  auto stream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/0, /*streamSize=*/10);
+  ASSERT_NE(stream, nullptr);
+  const auto bounds = stream->chunkBounds(0);
+  ASSERT_TRUE(bounds.has_value());
+  EXPECT_EQ(bounds->first, ChunkStatValue{int64_t{-7}});
+  EXPECT_EQ(bounds->second, ChunkStatValue{int64_t{11}});
+}
+
 TEST_F(ChunkStatsWriterTest, v2RejectsInvalidChunkRows) {
   {
     const std::array<uint32_t, 1> chunkCounts{
@@ -1169,7 +1646,8 @@ TEST_F(ChunkStatsWriterTest, v2RejectsInvalidChunkRows) {
   }
 }
 
-TEST_F(ChunkStatsWriterTest, v2UsesRleForChunkBoundPresence) {
+TEST_F(ChunkStatsWriterTest, v2UsesBitmapForChunkBoundPresence) {
+  // Metadata defaults have no RLE, so even long runs get a Trivial bitmap.
   auto& writer = createWriter(ChunkStatsVersion::kV2, 0);
   Buffer buffer{*pool_};
   TestChunkFileIndex fileIndex;
@@ -1194,7 +1672,7 @@ TEST_F(ChunkStatsWriterTest, v2UsesRleForChunkBoundPresence) {
   const std::string_view presenceData{
       reinterpret_cast<const char*>(encoded->data()), encoded->size()};
   EXPECT_EQ(EncodingPrefix::dataType(presenceData), DataType::Bool);
-  EXPECT_EQ(EncodingPrefix::encodingType(presenceData), EncodingType::RLE);
+  EXPECT_EQ(EncodingPrefix::encodingType(presenceData), EncodingType::Trivial);
 }
 
 TEST_F(ChunkStatsWriterTest, v2RoundTripsConstantStringBounds) {
@@ -1578,6 +2056,41 @@ TEST_F(ChunkStatsWriterTest, v2RejectsInvalidRootShape) {
             ChunkStatsVersion::kV2, 0, 2, copyMetadata(groupData), *pool_),
         "stream chunk count size does not match");
   }
+
+  {
+    // Creation verifies the bounds vectors, though not the tables in them.
+    auto groupData = createV2BoundsData(
+        encodeConstant<int8_t>(1, /*rowCount=*/1),
+        encodeConstant<int8_t>(2, /*rowCount=*/1),
+        encodeConstant<bool>(true, /*rowCount=*/1));
+    const auto* group = flatbuffers::GetRoot<serialization::StripeChunkStatsV2>(
+        groupData.data());
+    overwriteScalar(
+        groupData,
+        group->chunk_max_values(),
+        std::numeric_limits<flatbuffers::uoffset_t>::max());
+    NIMBLE_ASSERT_FILE_THROW(
+        index::ChunkStatsGroup::create(
+            ChunkStatsVersion::kV2, 0, 1, copyMetadata(groupData), *pool_),
+        "Invalid V2 chunk stats metadata");
+  }
+
+  {
+    // Creation verifies the tables that all streams share.
+    const std::array<uint32_t, 1> chunkCounts{2};
+    const std::array<uint32_t, 2> values{10, 20};
+    auto groupData = createV2GroupData(chunkCounts, values, values, values);
+    const auto* group = flatbuffers::GetRoot<serialization::StripeChunkStatsV2>(
+        groupData.data());
+    overwriteScalar(
+        groupData,
+        group->stream_chunk_rows(),
+        std::numeric_limits<flatbuffers::soffset_t>::max());
+    NIMBLE_ASSERT_FILE_THROW(
+        index::ChunkStatsGroup::create(
+            ChunkStatsVersion::kV2, 0, 1, copyMetadata(groupData), *pool_),
+        "Invalid V2 chunk stats metadata");
+  }
 }
 
 TEST_F(ChunkStatsWriterTest, v2RequiresEncodedStreams) {
@@ -1672,9 +2185,13 @@ TEST_F(ChunkStatsWriterTest, v2RejectsInvalidChunkBoundsMetadata) {
     const std::array<uint8_t, 1> invalidMin{0};
     const auto max = encodeConstant<int8_t>(1, /*rowCount=*/1);
     const auto groupData = createV2BoundsData(invalidMin, max, presence);
+    auto chunkStats = index::ChunkStatsGroup::create(
+        ChunkStatsVersion::kV2, 0, 1, copyMetadata(groupData), *pool_);
+    auto stream = chunkStats->createStreamIndex(
+        /*stripe=*/0, /*streamId=*/0, /*streamSize=*/1);
+    ASSERT_NE(stream, nullptr);
     NIMBLE_ASSERT_THROW(
-        index::ChunkStatsGroup::create(
-            ChunkStatsVersion::kV2, 0, 1, copyMetadata(groupData), *pool_),
+        stream->chunkBounds(/*chunkIndex=*/0),
         "Encoded chunk min values array is too small");
   }
 
@@ -2060,6 +2577,101 @@ TEST_P(ChunkStatsReaderVersionTest, minAvgChunksPerStream) {
   }
 }
 
+// Chunk row totals are stored as uint32. A stream with more rows than that in
+// one stripe, e.g. a nested child stream of 4.4B values (T304613580), gets no
+// index rather than a wrapped one. Other streams, a stream at exactly the
+// maximum, and the same stream in other stripes keep their indexes.
+TEST_P(ChunkStatsReaderVersionTest, skipsStreamWhoseRowsOverflowUint32) {
+  constexpr uint32_t kMaxRows = std::numeric_limits<uint32_t>::max();
+  auto& writer = createWriter(GetParam(), /*minAvgChunksPerStream=*/0);
+  Buffer buffer{*pool_};
+  TestChunkFileIndex fileIndex;
+
+  writer.newStripe(3);
+  writer.addStream(0, createChunks(buffer, {{10, 4}, {20, 6}}));
+  writer.addStream(1, createChunks(buffer, {{kMaxRows, 8}, {1, 2}}));
+  writer.addStream(2, createChunks(buffer, {{kMaxRows - 1, 8}, {1, 2}}));
+  writer.newStripe(3);
+  writer.addStream(1, createChunks(buffer, {{10, 2}, {20, 3}}));
+
+  writer.writeGroup(
+      /*streamCount=*/3,
+      /*stripeCount=*/2,
+      createMetadataSectionCallback(fileIndex));
+  ASSERT_EQ(fileIndex.groupMetadataSections.size(), 1);
+
+  auto chunkStats = index::ChunkStatsGroup::create(
+      GetParam(),
+      /*firstStripe=*/0,
+      /*stripeCount=*/2,
+      copyMetadata(fileIndex.groupMetadataSections.front()),
+      *pool_);
+
+  EXPECT_EQ(
+      chunkStats->createStreamIndex(
+          /*stripe=*/0, /*streamId=*/1, /*streamSize=*/10),
+      nullptr);
+
+  auto smallStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/0, /*streamSize=*/10);
+  ASSERT_NE(smallStream, nullptr);
+  EXPECT_EQ(smallStream->rowCount(), 30);
+
+  auto maxStream = chunkStats->createStreamIndex(
+      /*stripe=*/0, /*streamId=*/2, /*streamSize=*/10);
+  ASSERT_NE(maxStream, nullptr);
+  EXPECT_EQ(maxStream->rowCount(), kMaxRows);
+  EXPECT_EQ(maxStream->lookupChunk(kMaxRows - 1).rowOffset, kMaxRows - 1);
+
+  auto nextStripe = chunkStats->createStreamIndex(
+      /*stripe=*/1, /*streamId=*/1, /*streamSize=*/5);
+  ASSERT_NE(nextStripe, nullptr);
+  EXPECT_EQ(nextStripe->rowCount(), 30);
+}
+
+TEST_P(ChunkStatsReaderVersionTest, groupWithoutStreams) {
+  // A stripe writes no streams when, e.g., every column is a scalar that is
+  // null in every row. A group of such stripes has a stream count of 0.
+  {
+    auto& writer = createWriter(GetParam(), /*minAvgChunksPerStream=*/0);
+    Buffer buffer{*pool_};
+    TestChunkFileIndex fileIndex;
+
+    writer.newStripe(2);
+    writer.addStream(0, createChunks(buffer, {{30, 6}, {70, 9}}));
+    writer.addStream(1, createChunks(buffer, {{100, 30}}));
+    writer.writeGroup(2, 1, createMetadataSectionCallback(fileIndex));
+
+    writer.newStripe(0);
+    writer.newStripe(0);
+    writer.writeGroup(0, 2, createMetadataSectionCallback(fileIndex));
+
+    writer.writeRoot(writeRootCallback(fileIndex, sectionName(GetParam())));
+
+    ASSERT_EQ(fileIndex.groupMetadataSections.size(), 1);
+    auto* rootChunkStats = flatbuffers::GetRoot<serialization::ChunkStats>(
+        fileIndex.rootIndexData.data());
+    ASSERT_NE(rootChunkStats, nullptr);
+    ASSERT_NE(rootChunkStats->stripe_indexes(), nullptr);
+    ASSERT_EQ(rootChunkStats->stripe_indexes()->size(), 2);
+    EXPECT_GT(rootChunkStats->stripe_indexes()->Get(0)->size(), 0);
+    EXPECT_EQ(rootChunkStats->stripe_indexes()->Get(1)->size(), 0);
+  }
+
+  // When no group of the file has streams, no chunk stats section is written.
+  {
+    auto& writer = createWriter(GetParam(), /*minAvgChunksPerStream=*/0);
+    TestChunkFileIndex fileIndex;
+
+    writer.newStripe(0);
+    writer.writeGroup(0, 1, createMetadataSectionCallback(fileIndex));
+    writer.writeRoot(writeRootCallback(fileIndex, sectionName(GetParam())));
+
+    EXPECT_TRUE(fileIndex.groupMetadataSections.empty());
+    EXPECT_TRUE(fileIndex.rootIndexData.empty());
+  }
+}
+
 TEST_P(ChunkStatsReaderVersionTest, uncompressedSizeRoundtrip) {
   auto& writer = createWriter(GetParam(), /*minAvgChunksPerStream=*/0);
   Buffer buffer{*pool_};
@@ -2112,9 +2724,9 @@ TEST_P(ChunkStatsReaderVersionTest, uncompressedSizeRoundtrip) {
       rootBuffer->asMutable<char>(),
       fileIndex.rootIndexData.data(),
       fileIndex.rootIndexData.size());
-  Section rootSection{MetadataBuffer(
+  Section rootSection{MetadataBuffer(toPinnedBuffer(
       MetadataBuffer::decompress(
-          std::move(rootBuffer), CompressionType::Uncompressed, pool_.get()))};
+          std::move(rootBuffer), CompressionType::Uncompressed, pool_.get())))};
 
   auto chunkStats =
       index::ChunkStats::create(GetParam(), std::move(rootSection));
@@ -2164,9 +2776,9 @@ TEST_F(ChunkStatsWriterTest, missingUncompressedSizeBackwardCompat) {
       rootBuffer->asMutable<char>(),
       builder.GetBufferPointer(),
       builder.GetSize());
-  Section rootSection{MetadataBuffer(
+  Section rootSection{MetadataBuffer(toPinnedBuffer(
       MetadataBuffer::decompress(
-          std::move(rootBuffer), CompressionType::Uncompressed, pool_.get()))};
+          std::move(rootBuffer), CompressionType::Uncompressed, pool_.get())))};
 
   auto chunkStats =
       index::ChunkStats::create(ChunkStatsVersion::kV1, std::move(rootSection));
@@ -2219,9 +2831,9 @@ TEST_P(ChunkStatsReaderVersionTest, uncompressedSizeForUncompressedSections) {
       rootBuffer->asMutable<char>(),
       fileIndex.rootIndexData.data(),
       fileIndex.rootIndexData.size());
-  Section rootSection{MetadataBuffer(
+  Section rootSection{MetadataBuffer(toPinnedBuffer(
       MetadataBuffer::decompress(
-          std::move(rootBuffer), CompressionType::Uncompressed, pool_.get()))};
+          std::move(rootBuffer), CompressionType::Uncompressed, pool_.get())))};
 
   auto chunkStats =
       index::ChunkStats::create(GetParam(), std::move(rootSection));

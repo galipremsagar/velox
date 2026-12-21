@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <glog/logging.h>
+
 #include "velox/dwio/common/ColumnLoader.h"
 #include "velox/dwio/common/SelectiveStructColumnReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
@@ -64,7 +66,9 @@ class TrackedColumnLoader : public velox::dwio::common::ColumnLoader {
       case velox::TypeKind::DOUBLE:
       case velox::TypeKind::VARCHAR:
       case velox::TypeKind::VARBINARY:
-      case velox::TypeKind::TIMESTAMP: {
+      case velox::TypeKind::TIMESTAMP:
+      // Columns read encoded: one OPAQUE cell per row.
+      case velox::TypeKind::OPAQUE: {
         return true;
       }
       case velox::TypeKind::ARRAY: {
@@ -124,7 +128,9 @@ class TrackedColumnLoader : public velox::dwio::common::ColumnLoader {
       case velox::TypeKind::DOUBLE:
       case velox::TypeKind::VARCHAR:
       case velox::TypeKind::VARBINARY:
-      case velox::TypeKind::TIMESTAMP: {
+      case velox::TypeKind::TIMESTAMP:
+      // Columns read encoded: one OPAQUE cell per row.
+      case velox::TypeKind::OPAQUE: {
         VLOG(1) << fmt::format(
             "updating primitive type, node id {}, vector size {}, row count {}",
             localTypeWithId.id(),
@@ -181,13 +187,23 @@ class TrackedColumnLoader : public velox::dwio::common::ColumnLoader {
         rowSizeTracker_->update(localTypeWithId.id(), 0, resultSize);
         auto rowVector = vector->as<velox::RowVector>();
 
-        // Deal with schema evolution..
-        const auto childrenCount = std::min(
-            rowVector->childrenSize(),
-            static_cast<uint64_t>(localTypeWithId.size()));
-        for (auto i = 0; i < childrenCount; i++) {
+        // Projection can remove or reorder fields relative to the file schema.
+        const auto& fileRowType = localTypeWithId.type()->asRow();
+        const auto& rowType = rowVector->type()->asRow();
+        for (auto i = 0; i < rowVector->childrenSize(); ++i) {
+          const auto fileIndex =
+              fileRowType.getChildIdxIfExists(rowType.nameOf(i));
+          if (!fileIndex.has_value()) {
+            LOG_EVERY_N(WARNING, 1'000)
+                << "Nimble row-size tracking skipped a field absent from the "
+                   "file schema; row size may be underestimated. Field: "
+                << rowType.nameOf(i);
+            continue;
+          }
           updateRowSize(
-              *localTypeWithId.childAt(i), resultSize, rowVector->childAt(i));
+              *localTypeWithId.childAt(*fileIndex),
+              resultSize,
+              rowVector->childAt(i));
         }
         break;
       }

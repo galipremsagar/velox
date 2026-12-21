@@ -87,6 +87,17 @@ void aggregateStats(
       aggregateStats(arrayWithOffsets.elements(), columnStats, offset);
       break;
     }
+    case Kind::SlidingWindowArray: {
+      // Rows share elements, so the stored size is deduplicated like that of
+      // ArrayWithOffsets.
+      const auto& array = builder.asSlidingWindowArray();
+      offset = array.lengthsDescriptor().offset();
+      columnStats[offset.value()].dedupedLogicalSize =
+          columnStats[offset.value()].nullCount * kNullSize;
+      updateStats(array.offsetsDescriptor().offset(), offset.value());
+      aggregateStats(array.elements(), columnStats, offset);
+      break;
+    }
     case Kind::Map: {
       const auto& map = builder.asMap();
       offset = map.lengthsDescriptor().offset();
@@ -104,15 +115,14 @@ void aggregateStats(
       }
       break;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& slidingWindowMap = builder.asSlidingWindowMap();
-      offset = slidingWindowMap.lengthsDescriptor().offset();
+    case Kind::MapWithOffsets: {
+      const auto& mapWithOffsets = builder.asMapWithOffsets();
+      offset = mapWithOffsets.lengthsDescriptor().offset();
       columnStats[offset.value()].dedupedLogicalSize =
           columnStats[offset.value()].nullCount * kNullSize;
-      updateStats(
-          slidingWindowMap.offsetsDescriptor().offset(), offset.value());
-      aggregateStats(slidingWindowMap.keys(), columnStats, offset);
-      aggregateStats(slidingWindowMap.values(), columnStats, offset);
+      updateStats(mapWithOffsets.offsetsDescriptor().offset(), offset.value());
+      aggregateStats(mapWithOffsets.keys(), columnStats, offset);
+      aggregateStats(mapWithOffsets.values(), columnStats, offset);
       break;
     }
     case Kind::Scalar: {

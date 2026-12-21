@@ -39,7 +39,7 @@ class ALPRDEncodingView final : public TypedEncodingView<T>,
       std::string_view data,
       velox::memory::MemoryPool* pool,
       const Encoding::Options& options)
-      : ALPRDEncodingView(data, pool, options, readMetadata(data, options)) {}
+      : ALPRDEncodingView(data, pool, readMetadata(data, options), options) {}
 
  private:
   // Requires views for the main children. Exception children use decoders so
@@ -47,8 +47,8 @@ class ALPRDEncodingView final : public TypedEncodingView<T>,
   ALPRDEncodingView(
       std::string_view data,
       velox::memory::MemoryPool* pool,
-      const Encoding::Options& options,
-      const Metadata& metadata)
+      const Metadata& metadata,
+      const Encoding::Options& options)
       : TypedEncodingView<T>{data, pool, options},
         parameters_{metadata.parameters},
         exceptionPositions_{0, pool, options.bufferPool},
@@ -104,9 +104,7 @@ class ALPRDEncodingView final : public TypedEncodingView<T>,
     codes.resize(length);
     codes_->read(offset, length, codes.data());
     rightParts_->read(offset, length, output);
-    for (uint32_t i = 0; i < length; ++i) {
-      output[i] = decode(codes[i], output[i]);
-    }
+    combineParts(parameters_, codes.data(), length, output);
     while (exceptionIndex < exceptionPositions_.size() &&
            exceptionPositions_[exceptionIndex] < offset + length) {
       const auto index = exceptionPositions_[exceptionIndex] - offset;

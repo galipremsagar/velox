@@ -19,7 +19,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <optional>
+#include <typeinfo>
 #include <utility>
 
 #include "folly/ScopeGuard.h"
@@ -52,6 +54,22 @@ bool hasProjectedHybridFlatMaps(const NimbleTypeProjection& projection) {
   return false;
 }
 
+// Returns the streams that a co-load locates in each stripe: the projected
+// streams of 'projection', then the key stream of 'clusterIndex', which holds
+// the key chunk of the stripe.
+std::vector<uint32_t> coLoadStreamIds(
+    const NimbleTypeProjection& projection,
+    const index::ClusterIndexBase& clusterIndex) {
+  std::vector<uint32_t> streamIds;
+  streamIds.reserve(projection.streamOffsets.size() + 1);
+  streamIds.insert(
+      streamIds.end(),
+      projection.streamOffsets.begin(),
+      projection.streamOffsets.end());
+  streamIds.emplace_back(clusterIndex.keyStreamId());
+  return streamIds;
+}
+
 void validateReaderOptions(const velox::dwio::common::ReaderOptions& options) {
   NIMBLE_CHECK_NOT_NULL(
       options.dataIoStats(),
@@ -68,12 +86,15 @@ void validateReaderOptions(const velox::dwio::common::ReaderOptions& options) {
 
 std::string NimbleIndexProjector::Stats::toString() const {
   return fmt::format(
-      "Stats(numReadStripes={}, numSlicedStripes={}, "
-      "slicedStripePct={:.2f}%, numReadRows={}, numProjectedRows={}, "
-      "numOutputBytes={}, numPlannedBytes={}, numMaxBytesTruncations={}, "
-      "lookupTiming=[{}], prepareTiming=[{}], scanTiming=[{}], "
-      "projectionTiming=[{}])",
+      "Stats(numReadStripes={}, numLoadedStripes={}, numStreamLoads={}, "
+      "numSlicedStripes={}, slicedStripePct={:.2f}%, numReadRows={}, "
+      "numProjectedRows={}, numOutputBytes={}, numPlannedBytes={}, "
+      "numMaxBytesTruncations={}, numKeyStreamCoLoads={}, "
+      "numReusedFlatMapKeyNodes={}, lookupTiming=[{}], prepareTiming=[{}], "
+      "scanTiming=[{}], projectionTiming=[{}])",
       numReadStripes,
+      numLoadedStripes,
+      numStreamLoads,
       numSlicedStripes,
       numReadStripes == 0
           ? 0.0
@@ -83,6 +104,8 @@ std::string NimbleIndexProjector::Stats::toString() const {
       velox::succinctBytes(numOutputBytes),
       velox::succinctBytes(numPlannedBytes),
       numMaxBytesTruncations,
+      numKeyStreamCoLoads,
+      numReusedFlatMapKeyNodes,
       lookupTiming.toString(),
       prepareTiming.toString(),
       scanTiming.toString(),
@@ -105,9 +128,28 @@ void NimbleIndexProjector::setTimingEnabled(bool enabled) {
   timingEnabled_ = enabled;
 }
 
+void NimbleIndexProjector::setVerifyStreamChecksums(
+    bool verifyStreamChecksums) {
+  if (verifyStreamChecksums == (streamChecksum_ != nullptr)) {
+    return;
+  }
+  streamChecksum_.reset();
+  streamTrailerSize_ = 0;
+  streamTrailerChecksumOffset_ = 0;
+  initStreamChecksum(verifyStreamChecksums);
+}
+
 NimbleIndexProjector::Stats NimbleIndexProjector::stats() const {
   velox::tsan_lock_guard<std::mutex> lock(statsLock_);
-  return stats_;
+  auto stats = stats_;
+
+  // The stream reader counts the key nodes that it reuses, so a report reads
+  // its count instead of each projection adding to stats_.
+  if (streamReader_ != nullptr) {
+    stats.numReusedFlatMapKeyNodes =
+        streamReader_->stats().numReusedFlatMapKeyNodes();
+  }
+  return stats;
 }
 
 namespace {
@@ -180,11 +222,11 @@ std::unique_ptr<DataInput> createDataInput(
     BlockCache* blockCache) {
   if (blockCache != nullptr) {
     return std::make_unique<CachedDataInput>(
-        fileHandle.file.get(),
+        fileHandle.file,
         CachedDataInput::Options{
             .pool = &options.memoryPool(),
             .cache = blockCache,
-            .fileId = fileHandle.uuid.id(),
+            .fileId = fileHandle.uuid,
             .ioStats = options.dataIoStats(),
         });
   }
@@ -194,8 +236,7 @@ std::unique_ptr<DataInput> createDataInput(
   dataInputOptions.ioStats = options.dataIoStats();
   dataInputOptions.maxCoalesceDistance = options.maxCoalesceDistance();
   dataInputOptions.maxCoalesceBytes = options.maxCoalesceBytes();
-  return std::make_unique<DirectDataInput>(
-      fileHandle.file.get(), dataInputOptions);
+  return std::make_unique<DirectDataInput>(fileHandle.file, dataInputOptions);
 }
 
 void freeDataHandle(void* /*buf*/, void* userData) {
@@ -208,6 +249,7 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
     TabletReaderCache& tabletReaderCache,
     const velox::FileHandle& fileHandle,
     const std::vector<Subfield>& projectedSubfields,
+    folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
     BlockCache* blockCache,
     const velox::dwio::common::ReaderOptions& options) {
   validateReaderOptions(options);
@@ -215,7 +257,9 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
       fileHandle.file, TabletReader::configureOptions(options));
   auto projection =
       std::make_shared<NimbleTypeProjection>(buildProjectedNimbleType(
-          cached->nimbleSchema().get(), projectedSubfields));
+          cached->nimbleSchema().get(),
+          projectedSubfields,
+          &options.memoryPool()));
   // Aliased onto `cached` so the projector owns the cache entry, not just the
   // tablet. The entry holds the IoStatistics the tablet writes its metadata and
   // index reads into, and retiring it hands those totals off and stops watching
@@ -226,6 +270,7 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
       std::move(tablet),
       fileHandle,
       std::move(projection),
+      std::move(readFlatMapFieldAsStruct),
       blockCache,
       options);
 }
@@ -234,49 +279,68 @@ std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
     std::shared_ptr<TabletReader> tablet,
     const velox::FileHandle& fileHandle,
     std::shared_ptr<const NimbleTypeProjection> projection,
+    folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
     BlockCache* blockCache,
     const velox::dwio::common::ReaderOptions& options) {
-  validateReaderOptions(options);
-  NIMBLE_CHECK_NOT_NULL(tablet);
-  NIMBLE_CHECK_NOT_NULL(projection);
-  return std::unique_ptr<NimbleIndexProjector>(new NimbleIndexProjector(
+  return create(
       std::move(tablet),
       fileHandle.file,
       createDataInput(fileHandle, options, blockCache),
       std::move(projection),
-      &options.memoryPool(),
-      options.dataIoStats(),
-      options.verifyStreamChecksums()));
+      std::move(readFlatMapFieldAsStruct),
+      options);
 }
 
-NimbleIndexProjector::NimbleIndexProjector(
-    std::shared_ptr<TabletReader> tablet,
+std::unique_ptr<NimbleIndexProjector> NimbleIndexProjector::create(
+    std::shared_ptr<const TabletReader> tablet,
     std::shared_ptr<velox::ReadFile> file,
     std::unique_ptr<DataInput> dataInput,
     std::shared_ptr<const NimbleTypeProjection> projection,
+    folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
+    const velox::dwio::common::ReaderOptions& options) {
+  validateReaderOptions(options);
+  NIMBLE_CHECK_NOT_NULL(tablet);
+  NIMBLE_CHECK_NOT_NULL(file);
+  NIMBLE_CHECK_NOT_NULL(dataInput);
+  NIMBLE_CHECK_NOT_NULL(projection);
+  return std::unique_ptr<NimbleIndexProjector>(new NimbleIndexProjector(
+      std::move(tablet),
+      std::move(file),
+      std::move(dataInput),
+      std::move(projection),
+      std::move(readFlatMapFieldAsStruct),
+      &options.memoryPool(),
+      options.dataIoStats(),
+      options.verifyStreamChecksums(),
+      options.coLoadKeyStreams()));
+}
+
+NimbleIndexProjector::NimbleIndexProjector(
+    std::shared_ptr<const TabletReader> tablet,
+    std::shared_ptr<velox::ReadFile> file,
+    std::unique_ptr<DataInput> dataInput,
+    std::shared_ptr<const NimbleTypeProjection> projection,
+    folly::F14FastSet<std::string> readFlatMapFieldAsStruct,
     velox::memory::MemoryPool* pool,
     std::shared_ptr<velox::io::IoStatistics> ioStats,
-    bool verifyStreamChecksums)
+    bool verifyStreamChecksums,
+    bool coLoadKeyStreams)
     : file_{std::move(file)},
       tablet_{std::move(tablet)},
       ioStats_{std::move(ioStats)},
       pool_{pool},
-      clusterIndex_{tablet_->clusterIndex()},
+      clusterIndex_{velox::checkedNotNull(tablet_->clusterIndex())},
       numStripes_{tablet_->stripeCount()},
+      coLoadKeyStreams_{
+          coLoadKeyStreams &&
+          clusterIndex_->keyStreamLayout() == index::KeyStreamLayout::kStripe},
       projection_{std::move(projection)},
       hasProjectedHybridFlatMaps_{hasProjectedHybridFlatMaps(*projection_)},
-      streamSlicer_{std::make_unique<serde::StreamSlicer>(
-          projection_->nimbleType,
-          pool_,
-          serde::StreamSlicer::Options{
-              .streamVersion = SerializationVersion::kTablet,
-              .streamHasChunkHeader = true,
-              .streamsUseVarintRowCount =
-                  tablet_->properties().compactRowCountEncoding(),
-          })},
+      coLoadStreamIds_{
+          coLoadKeyStreams_ ? coLoadStreamIds(*projection_, *clusterIndex_)
+                            : std::vector<uint32_t>{}},
+      readFlatMapFieldAsStruct_{std::move(readFlatMapFieldAsStruct)},
       dataInput_{std::move(dataInput)} {
-  NIMBLE_CHECK_NOT_NULL(
-      clusterIndex_, "NimbleIndexProjector requires a tablet with an index");
   NIMBLE_CHECK(
       !tablet_->properties().hasTopLevelNulls(),
       "NimbleIndexProjector does not support top-level null rows");
@@ -300,46 +364,63 @@ NimbleIndexProjector::NimbleIndexProjector(
 
   NIMBLE_CHECK_EQ(
       projection_->streamOffsets.size(),
-      projection_->rowOrFlatMapNullStreams.size(),
-      "Projected stream offsets and Row/FlatMap null stream mask must align");
+      projection_->barrierStreams.size(),
+      "Projected stream offsets and barrier stream mask must align");
 }
 
 NimbleIndexProjector::~NimbleIndexProjector() = default;
 
 void NimbleIndexProjector::initStreamChecksum(bool verifyStreamChecksums) {
-  // A file that records no checksums is read unverified. Per-stream checksums
-  // use the file's ChecksumType, the same one the postscript records for the
-  // whole-file checksum, so when verifying, a type this binary cannot build is
-  // rejected outright by ChecksumFactory. Current files keep each checksum in
-  // the stream's trailer; legacy files keep them in stripe-group arrays
-  // instead. FileProperties rejects a file that claims both, so at most one
-  // branch applies.
-  const auto& properties = tablet_->properties();
-  const auto streamTrailerChecksumOffset =
-      properties.streamTrailerLayout().checksumOffset();
+  // A file whose stream trailers carry no checksum is read unverified. Each
+  // stream's checksum uses the file's ChecksumType, the same one the postscript
+  // records for the whole-file checksum, so when verifying, a type this binary
+  // cannot build is rejected outright by ChecksumFactory.
+  const auto& streamTrailerLayout = tablet_->properties().streamTrailerLayout();
   if (!verifyStreamChecksums ||
-      (!streamTrailerChecksumOffset.has_value() &&
-       !properties.hasStreamChecksums())) {
+      !streamTrailerLayout.checksumOffset().has_value()) {
     return;
   }
   streamChecksum_ = ChecksumFactory::create(tablet_->checksumType());
-  if (streamTrailerChecksumOffset.has_value()) {
-    streamTrailerSize_ = properties.streamTrailerLayout().size();
-    streamTrailerChecksumOffset_ = *streamTrailerChecksumOffset;
-  }
+  streamTrailerSize_ = streamTrailerLayout.size();
+  streamTrailerChecksumOffset_ = *streamTrailerLayout.checksumOffset();
 }
 
 void NimbleIndexProjector::loadStripes(
-    const Request& request,
+    const index::IndexLookup::LookupRequest& request,
+    const Options& options) {
+  if (!planStripes(request, options)) {
+    loadStripeBatch(0, ctx_.plan.stripeIndices.size());
+  }
+}
+
+bool NimbleIndexProjector::planStripes(
+    const index::IndexLookup::LookupRequest& request,
     const Options& options) {
   initRequest(request, options);
-  lookupStripes();
+
+  // A co-load resolves only range scans in the key streams that it reads. A
+  // point lookup resolves its keys through the index lookup, and a pinned index
+  // keeps the key chunks that it decodes for later lookups.
+  // TODO: Co-load the key streams of point lookups.
+  if (!coLoadKeyStreams_ || request.options().rowRange.has_value() ||
+      typeid(request) != typeid(index::IndexLookup::LookupRequest) ||
+      request.mode() == index::IndexLookup::LookupRequest::Mode::PointLookup) {
+    lookupRows();
+    prepareStripes();
+    return false;
+  }
+
+  // The lookup and the resume keys read the key chunks of a co-load, so
+  // ctx_.coLoadedKeyChunks keeps them until the request ends.
+  coLoadStripes();
+  lookupRows();
   prepareStripes();
-  loadStripeStreams();
+  assignCoLoadedStreams();
+  return true;
 }
 
 NimbleIndexProjector::SerializedResult NimbleIndexProjector::projectStreams(
-    const Request& request,
+    const index::IndexLookup::LookupRequest& request,
     const Options& options) {
   SCOPE_EXIT {
     clearRequest();
@@ -350,16 +431,22 @@ NimbleIndexProjector::SerializedResult NimbleIndexProjector::projectStreams(
 
 folly::coro::Task<NimbleIndexProjector::RowProjectionResult>
 NimbleIndexProjector::co_projectRows(
-    const Request& request,
+    const index::IndexLookup::LookupRequest& request,
     const Options& options) {
   ensureStreamReader();
   SCOPE_EXIT {
     clearRequest();
   };
-  loadStripes(request, options);
+  const bool coLoaded = planStripes(request, options);
   NIMBLE_CHECK_NOT_NULL(streamReader_);
+
+  // The stripe batches load inside the projection below, and scanTiming counts
+  // their loads, so the projection timing leaves them out.
+  velox::CpuWallTiming batchLoadTiming;
   OptionalCpuWallTimer timer{
-      timingEnabled_, [this](const velox::CpuWallTiming& timing) {
+      timingEnabled_, [this, &batchLoadTiming](velox::CpuWallTiming timing) {
+        timing.wallNanos -= batchLoadTiming.wallNanos;
+        timing.cpuNanos -= batchLoadTiming.cpuNanos;
         recordStatsTiming(&Stats::projectionTiming, timing);
       }};
   RowProjectionResult result;
@@ -381,7 +468,7 @@ NimbleIndexProjector::co_projectRows(
   }
 
   const auto outputType = velox::checkedPointerCast<const velox::RowType>(
-      convertToVeloxType(*projection_->nimbleType));
+      streamReader_->outputType());
   result.values =
       velox::checkedPointerCast<velox::RowVector>(velox::BaseVector::create(
           outputType, static_cast<velox::vector_size_t>(totalRows), pool_));
@@ -389,8 +476,29 @@ NimbleIndexProjector::co_projectRows(
   ScopedVector<velox::vector_size_t> stripeOutputRows{
       ctx_.numRequests, pool_, &encodingBufferPool_};
   std::fill(stripeOutputRows.begin(), stripeOutputRows.end(), 0);
+
+  auto& requestRanges = ctx_.requestRanges;
+  auto& deferredRanges = ctx_.deferredRanges;
+  auto& sourceRanges = ctx_.sourceRanges;
+  auto& outputRanges = ctx_.outputRanges;
+  const auto decodingOptions = encodingOptions(options.cacheEncodingView);
+  // The planned stripes at offsets [batchBegin, batchEnd) are loaded. A co-load
+  // has loaded every planned stripe while planning.
+  size_t batchBegin{0};
+  size_t batchEnd{coLoaded ? ctx_.plan.stripeIndices.size() : 0};
   for (size_t stripeOffset{0}; stripeOffset < ctx_.plan.stripeIndices.size();
        ++stripeOffset) {
+    if (stripeOffset == batchEnd) {
+      releaseStripeBatch(batchBegin, batchEnd);
+      batchBegin = stripeOffset;
+      batchEnd = stripeBatchEnd(stripeOffset, options.maxLoadBytes);
+      OptionalCpuWallTimer loadTimer{
+          timingEnabled_,
+          [&batchLoadTiming](const velox::CpuWallTiming& timing) {
+            batchLoadTiming.add(timing);
+          }};
+      loadStripeBatch(batchBegin, batchEnd);
+    }
     updateStats([numRows = ctx_.plan.numRows[stripeOffset]](Stats& stats) {
       ++stats.numReadStripes;
       stats.numReadRows += numRows;
@@ -402,7 +510,12 @@ NimbleIndexProjector::co_projectRows(
                               stripeOffset,
                               /*resolveCanonicalStreams=*/false)
                               .streams;
-    streamReader_->setStreams(streams);
+    const auto streamBufferHolders = options.zeroCopyStrings
+        ? makeStreamBufferHolders(
+              streams, streamReader_->stringStreams(), ctx_.dataHandle)
+        : std::vector<velox::BufferPtr>{};
+    streamReader_->setStreams(
+        streams, streamBufferHolders, /*alphabets=*/{}, decodingOptions);
     // Release the views before the stripe's streams go away.
     SCOPE_EXIT {
       streamReader_->reset();
@@ -411,18 +524,63 @@ NimbleIndexProjector::co_projectRows(
     // its own handle rather than result.values; the check below holds it to
     // filling the vector this function allocated.
     velox::VectorPtr outputVector = result.values;
+    requestRanges.clear();
     for (const auto& range : plannedStripeRanges(stripeOffset)) {
-      const auto numRows = static_cast<uint32_t>(range.rowRange.numRows());
-      const auto outputOffset = result.responses[range.requestIndex].offset +
-          stripeOutputRows[range.requestIndex];
-      co_await streamReader_->co_read(
-          std::span<const RowRange>{&range.rowRange, 1},
-          outputOffset,
-          outputVector);
-      stripeOutputRows[range.requestIndex] +=
-          static_cast<velox::vector_size_t>(numRows);
+      const auto numRows =
+          static_cast<velox::vector_size_t>(range.rowRange.numRows());
+      requestRanges.push_back(
+          {range.rowRange,
+           result.responses[range.requestIndex].offset +
+               stripeOutputRows[range.requestIndex]});
+      stripeOutputRows[range.requestIndex] += numRows;
       updateStats(
           [numRows](Stats& stats) { stats.numProjectedRows += numRows; });
+    }
+
+    // Reads the ranges of the stripe in source order with one scattered read,
+    // which writes each range to the output rows of its request, so the readers
+    // walk their streams once for the stripe instead of once for each request.
+    // A read takes ranges that ascend without overlap, so a range that overlaps
+    // the last one of a read, as duplicate keys do, waits for the next read.
+    std::sort(
+        requestRanges.begin(),
+        requestRanges.end(),
+        [](const RequestRange& lhs, const RequestRange& rhs) {
+          return lhs.rows.startRow != rhs.rows.startRow
+              ? lhs.rows.startRow < rhs.rows.startRow
+              : lhs.outputRow < rhs.outputRow;
+        });
+    while (!requestRanges.empty()) {
+      sourceRanges.clear();
+      outputRanges.clear();
+      deferredRanges.clear();
+      velox::vector_size_t numSourceRows{0};
+      for (const auto& requestRange : requestRanges) {
+        if (!sourceRanges.empty() &&
+            requestRange.rows.startRow < sourceRanges.back().endRow) {
+          deferredRanges.push_back(requestRange);
+          continue;
+        }
+        const auto numRows =
+            static_cast<velox::vector_size_t>(requestRange.rows.numRows());
+
+        // Extends the last range when the request range continues it in both
+        // the source and the output.
+        if (!sourceRanges.empty() &&
+            requestRange.rows.startRow == sourceRanges.back().endRow &&
+            requestRange.outputRow ==
+                outputRanges.back().targetIndex + outputRanges.back().count) {
+          sourceRanges.back().endRow = requestRange.rows.endRow;
+          outputRanges.back().count += numRows;
+        } else {
+          sourceRanges.push_back(requestRange.rows);
+          outputRanges.push_back(
+              {numSourceRows, requestRange.outputRow, numRows});
+        }
+        numSourceRows += numRows;
+      }
+      co_await streamReader_->co_read(sourceRanges, outputRanges, outputVector);
+      requestRanges.swap(deferredRanges);
     }
     NIMBLE_CHECK_EQ(
         static_cast<const void*>(outputVector.get()),
@@ -444,32 +602,35 @@ NimbleIndexProjector::co_projectRows(
 
 std::vector<StripeSelection> NimbleIndexProjector::lookup(
     const velox::serializer::EncodedKeyBounds& bounds) {
+  std::unique_ptr<index::KeyCursor> keyCursor;
+  return lookup(bounds, /*keyChunk=*/std::nullopt, keyCursor);
+}
+
+std::vector<StripeSelection> NimbleIndexProjector::lookup(
+    const velox::serializer::EncodedKeyBounds& bounds,
+    const std::optional<index::ClusterIndexBase::KeyChunk>& keyChunk,
+    std::unique_ptr<index::KeyCursor>& keyCursor) {
   NIMBLE_CHECK_NULL(ctx_.request, "Cannot look up rows during a projection");
   OptionalCpuWallTimer timer{
       timingEnabled_, [this](const velox::CpuWallTiming& timing) {
         recordStatsTiming(&Stats::lookupTiming, timing);
       }};
-  const auto result = clusterIndex().lookup(
-      index::IndexLookup::LookupRequest::rangeScan({bounds}));
-  NIMBLE_CHECK_EQ(result.size(), 1);
-  const auto& ranges = result[0];
-  NIMBLE_CHECK_LE(
-      ranges.size(),
-      1,
-      "Cluster index returned multiple ranges for one stream scan");
-  return lookup(ranges.empty() ? RowRange{} : ranges.front());
+  auto result = clusterIndex().seek(bounds, keyChunk);
+  keyCursor = std::move(result.keyCursor);
+  return lookup(result.rows);
 }
 
-std::vector<StripeSelection> NimbleIndexProjector::lookup(
-    std::string encodedKey) {
-  // The successor of a key is the key followed by a zero byte.
-  auto successor = encodedKey;
-  successor.push_back('\0');
-  return lookup(
-      velox::serializer::EncodedKeyBounds{
-          .lowerKey = std::move(encodedKey),
-          .upperKey = std::move(successor),
-      });
+nimble::StripeRange NimbleIndexProjector::lookupStripes(
+    const velox::serializer::EncodedKeyBounds& bounds) {
+  NIMBLE_CHECK_NULL(ctx_.request, "Cannot look up rows during a projection");
+  OptionalCpuWallTimer timer{
+      timingEnabled_, [this](const velox::CpuWallTiming& timing) {
+        recordStatsTiming(&Stats::lookupTiming, timing);
+      }};
+  const auto stripes = clusterIndex_->lookupStripes(
+      *index::IndexLookup::LookupRequest::rangeScan({bounds}));
+  NIMBLE_CHECK_EQ(stripes.size(), 1);
+  return stripes.front();
 }
 
 std::vector<StripeSelection> NimbleIndexProjector::lookup(
@@ -507,24 +668,39 @@ NimbleIndexProjector::loadStripeStreams(
     clearRequest();
   };
 
-  std::vector<StripeIdentifier> stripes;
   {
     OptionalCpuWallTimer timer{
         timingEnabled_, [this](const velox::CpuWallTiming& timing) {
           recordStatsTiming(&Stats::prepareTiming, timing);
         }};
-    stripes = tablet_->stripeIdentifiers(stripeOffset, numStripes);
+    const auto stripes = tablet_->stripeIdentifiers(stripeOffset, numStripes);
     NIMBLE_CHECK_EQ(stripes.size(), numStripes);
+    // The key stream of a stripe holds the key chunk of its rows.
+    if (coLoadKeyStreams_) {
+      std::vector<uint32_t> stripeIndices(numStripes);
+      std::iota(stripeIndices.begin(), stripeIndices.end(), stripeOffset);
+      addStripesToCoLoad(stripeIndices, stripes);
+    }
     for (uint32_t i{0}; i < numStripes; ++i) {
       const auto stripeIndex = stripeOffset + i;
-      const auto streams = locateStripeStreams(stripes[i]);
+      const auto streams = coLoadKeyStreams_
+          ? locateCoLoadedStreams(stripeIndex)
+          : locateStripeStreams(stripes[i]);
       appendStripePlan(stripeIndex, /*rangeOffset=*/0, streams);
       updateStats([projectedBytes = streams.projectedBytes](Stats& stats) {
         stats.numPlannedBytes += projectedBytes;
       });
     }
   }
-  loadStripeStreams();
+
+  std::vector<index::ClusterIndexBase::KeyChunk> keyChunks;
+  if (coLoadKeyStreams_) {
+    keyChunks = loadCoLoadedStreams();
+    NIMBLE_CHECK_EQ(keyChunks.size(), numStripes);
+    assignCoLoadedStreams();
+  } else {
+    loadStripeBatch(0, ctx_.plan.stripeIndices.size());
+  }
 
   OptionalCpuWallTimer timer{
       timingEnabled_, [this](const velox::CpuWallTiming& timing) {
@@ -562,15 +738,19 @@ NimbleIndexProjector::loadStripeStreams(
                 },
             .streams = std::move(streams),
             .dataHandle = ctx_.dataHandle,
+            .keyChunk = keyChunks.empty() ? std::nullopt
+                                          : std::make_optional(keyChunks[i]),
         });
   }
   return result;
 }
 
-Encoding::Options NimbleIndexProjector::encodingOptions() {
+Encoding::Options NimbleIndexProjector::encodingOptions(
+    bool cacheEncodingView) {
   Encoding::Options options;
   options.useVarintRowCount = tablet_->properties().compactRowCountEncoding();
   options.bufferPool = &encodingBufferPool_;
+  options.cacheEncodingView = cacheEncodingView;
   return options;
 }
 
@@ -578,8 +758,16 @@ void NimbleIndexProjector::ensureStreamReader() {
   if (streamReader_ != nullptr) {
     return;
   }
-  streamReader_ = std::make_unique<StreamReader>(
-      projection_->nimbleType, pool_, encodingOptions());
+  auto streamReader = std::make_unique<StreamReader>(
+      projection_->nimbleType,
+      pool_,
+      StreamReader::Options{
+          .readFlatMapFieldAsStruct = readFlatMapFieldAsStruct_,
+      });
+
+  // stats() reads the stream reader, from any thread, under the stats lock.
+  velox::tsan_lock_guard<std::mutex> lock(statsLock_);
+  streamReader_ = std::move(streamReader);
 }
 
 void NimbleIndexProjector::setResumeKey(
@@ -609,17 +797,183 @@ void NimbleIndexProjector::setResumeKey(
       return range.requestIndex == requestIndex;
     });
   }
-  // The first un-returned row is stripeStartRow + readEndRow in both cases:
-  // the clip point for a mid-stripe cut, or this stripe's end (== the next
-  // stripe's start) for a boundary cap.
+  // The first un-returned row is row readEndRow of this stripe, the clip
+  // point, for a mid-stripe cut, and the first row of the next stripe for a
+  // boundary cap, where readEndRow is this stripe's end.
   if (hasMore) {
     const uint32_t stripeIndex = resolvedStripes[resolvedStripeIndex];
-    const auto stripeStartRow =
-        static_cast<uint32_t>(tablet_->stripeStartRow(stripeIndex));
-    ctx_.resumeKeys[requestIndex] =
-        clusterIndex_->keyAtRow(stripeStartRow + readEndRow);
+    ctx_.resumeKeys[requestIndex] = partialRead
+        ? keyAtStripeRow(stripeIndex, readEndRow)
+        : keyAtStripeRow(stripeIndex + 1, /*rowInStripe=*/0);
   }
 }
+
+std::string NimbleIndexProjector::keyAtStripeRow(
+    uint32_t stripe,
+    uint32_t rowInStripe) const {
+  if (ctx_.coLoadedKeyChunks.empty()) {
+    return clusterIndex_->keyAtRow(
+        static_cast<uint32_t>(tablet_->stripeStartRow(stripe)) + rowInStripe);
+  }
+  const auto* keyChunk = coLoadedKeyChunk(stripe);
+  NIMBLE_CHECK_NOT_NULL(
+      keyChunk,
+      "A resume key must be in a stripe that the co-load loaded: {}",
+      stripe);
+  return clusterIndex_->keyAtRow(rowInStripe, *keyChunk);
+}
+
+namespace {
+
+// Loads stripe-group metadata while planning this projection, so the stripes
+// of a group share one load. Planning asks for the stripes its key lookups
+// found, the resolved stripes, in ascending order. A co-load, which picks its
+// stripes before the key lookups, uses the stripes that index metadata finds
+// for the requests as its resolved stripes. The stripe groups that hold
+// them are the resolved groups. A load takes the group of the stripe asked
+// for, whatever its size, plus the next resolved groups while the load's
+// summed StripeGroupDescriptor::metadataSize stays within a byte budget. The
+// first group that does not fit ends the load. The groups of the last load
+// form the window. Stripes are asked for in ascending order, so a stripe
+// outside the window lies past all of the window's groups, and its load
+// replaces the window.
+//
+// For example, take resolved stripes {2, 3, 8, 15}, where stripes 2 and 3 are
+// in group 1, stripe 8 is in group 4 and stripe 15 is in group 7. Calls name a
+// stripe by its position in the resolved stripes, so stripeIdentifier(0) asks
+// for stripe 2. With a budget that fits two groups, stripeIdentifier(0) loads
+// groups 1 and 4. stripeIdentifier(1) and stripeIdentifier(2) use that window,
+// and stripeIdentifier(3) loads group 7.
+class StripeGroupLoader {
+ public:
+  // Groups `resolvedStripes` by stripe group from metadata held in memory, so
+  // it does no IO. `resolvedStripes` must be strictly ascending, and must
+  // outlive this object unchanged. `maxBytesPerLoad` is the byte budget of a
+  // load; see
+  // NimbleIndexProjector::Options::maxStripeGroupMetadataBytesPerLoad.
+  StripeGroupLoader(
+      const TabletReader& tablet,
+      std::span<const uint32_t> resolvedStripes,
+      uint64_t maxBytesPerLoad)
+      : tablet_{tablet},
+        resolvedStripes_{resolvedStripes},
+        maxBytesPerLoad_{maxBytesPerLoad} {
+    for (const auto& descriptor :
+         tablet_.stripeGroupDescriptors(resolvedStripes_)) {
+      if (!resolvedGroups_.empty() &&
+          resolvedGroups_.back().index == descriptor.index) {
+        ++numResolvedStripesPerGroup_.back();
+        continue;
+      }
+      resolvedGroups_.push_back(descriptor);
+      numResolvedStripesPerGroup_.push_back(1);
+    }
+
+    // Starts the cursor at the group of the first resolved stripe.
+    if (!numResolvedStripesPerGroup_.empty()) {
+      groupEndResolvedStripeIndex_ = numResolvedStripesPerGroup_.front();
+    }
+  }
+
+  // Returns the identifier of `resolvedStripes[resolvedStripeIndex]`. Loads
+  // the window that starts at the stripe's group when the window does not hold
+  // it. Calls must pass strictly ascending `resolvedStripeIndex` values.
+  StripeIdentifier stripeIdentifier(uint32_t resolvedStripeIndex) {
+    NIMBLE_CHECK_GT(
+        int64_t{resolvedStripeIndex},
+        lastResolvedStripeIndex_,
+        "Resolved stripe indices must ascend.");
+    lastResolvedStripeIndex_ = resolvedStripeIndex;
+
+    // One call can pass several groups, because planning skips the lookup of a
+    // stripe whose requests have all hit maxRowsPerRequest.
+    while (groupEndResolvedStripeIndex_ <= resolvedStripeIndex) {
+      ++resolvedGroupIndex_;
+      groupStartResolvedStripeIndex_ = groupEndResolvedStripeIndex_;
+      groupEndResolvedStripeIndex_ +=
+          numResolvedStripesPerGroup_.at(resolvedGroupIndex_);
+    }
+    if (resolvedGroupIndex_ >= loadedEndResolvedGroupIndex_) {
+      load();
+    }
+    const auto& loadedStripeGroup = loadedStripeGroups_.at(
+        resolvedGroupIndex_ - loadedStartResolvedGroupIndex_);
+    return StripeIdentifier{
+        resolvedStripes_[resolvedStripeIndex],
+        loadedStripeGroup.stripeGroup(),
+        loadedStripeGroup.chunkStats()};
+  }
+
+ private:
+  // Replaces the window with the one that starts at `resolvedGroupIndex_`,
+  // loading its groups in one TabletReader::stripeIdentifiers() call. Ending
+  // the window at the first group that does not fit keeps its groups
+  // consecutive in `resolvedGroups_`, so the next load releases only groups
+  // that planning has passed.
+  void load() {
+    // Releasing the loaded groups first keeps planning from holding more than
+    // one load's groups.
+    loadedStripeGroups_.clear();
+    std::vector<uint32_t> firstStripes;
+    uint64_t numBytes{0};
+    uint32_t resolvedStripeIndex{groupStartResolvedStripeIndex_};
+    size_t resolvedGroupIndex{resolvedGroupIndex_};
+    for (; resolvedGroupIndex < resolvedGroups_.size(); ++resolvedGroupIndex) {
+      numBytes += resolvedGroups_.at(resolvedGroupIndex).metadataSize;
+      if (resolvedGroupIndex > resolvedGroupIndex_ &&
+          numBytes > maxBytesPerLoad_) {
+        break;
+      }
+      firstStripes.push_back(resolvedStripes_[resolvedStripeIndex]);
+      resolvedStripeIndex += numResolvedStripesPerGroup_.at(resolvedGroupIndex);
+    }
+    loadedStripeGroups_ = tablet_.stripeIdentifiers(firstStripes);
+    loadedStartResolvedGroupIndex_ = resolvedGroupIndex_;
+    loadedEndResolvedGroupIndex_ = resolvedGroupIndex;
+  }
+
+  // Reads and caches the stripe groups.
+  const TabletReader& tablet_;
+
+  // Stripes the key lookups found, in ascending order. A position in it is a
+  // resolved stripe index.
+  const std::span<const uint32_t> resolvedStripes_;
+
+  // Limits the extra groups of a load by the load's summed
+  // StripeGroupDescriptor::metadataSize.
+  const uint64_t maxBytesPerLoad_;
+
+  // Descriptor of each resolved group, in order. A position in it is a
+  // resolved group index.
+  std::vector<StripeGroupDescriptor> resolvedGroups_;
+
+  // Number of resolved stripes in each resolved group. A group's resolved
+  // stripes are consecutive in `resolvedStripes_`, because it ascends.
+  std::vector<uint32_t> numResolvedStripesPerGroup_;
+
+  // Argument of the last stripeIdentifier() call, or -1 before the first.
+  // Used only to check that calls pass strictly ascending
+  // `resolvedStripeIndex` values.
+  int64_t lastResolvedStripeIndex_{-1};
+
+  // Resolved group index of the group that holds the stripe being planned.
+  size_t resolvedGroupIndex_{0};
+
+  // Resolved stripe indices of the first resolved stripe of the group at
+  // `resolvedGroupIndex_` and one past its last.
+  uint32_t groupStartResolvedStripeIndex_{0};
+  uint32_t groupEndResolvedStripeIndex_{0};
+
+  // Resolved group indices of the first loaded group and one past the last.
+  size_t loadedStartResolvedGroupIndex_{0};
+  size_t loadedEndResolvedGroupIndex_{0};
+
+  // One identifier per loaded group, in order. Each one's stripe group and
+  // chunk stats serve every stripe of its group.
+  std::vector<StripeIdentifier> loadedStripeGroups_;
+};
+
+} // namespace
 
 void NimbleIndexProjector::prepareStripes() {
   OptionalCpuWallTimer timer{
@@ -651,6 +1005,15 @@ void NimbleIndexProjector::prepareStripes() {
       projection_->streamOffsets.size());
   ctx_.plan.stripeRanges.reserve(ctx_.stripeRanges.ranges.size());
 
+  // A co-load has located the streams of every stripe that planning can reach,
+  // so planning then loads no stripe-group metadata.
+  std::optional<StripeGroupLoader> stripeGroupLoader;
+  if (ctx_.coLoadedKeyChunks.empty()) {
+    stripeGroupLoader.emplace(
+        *tablet_,
+        ctx_.stripeRanges.resolvedStripes,
+        ctx_.options->maxStripeGroupMetadataBytesPerLoad);
+  }
   for (uint32_t resolvedStripeIndex = 0;
        resolvedStripeIndex < numResolvedStripes;
        ++resolvedStripeIndex) {
@@ -663,10 +1026,12 @@ void NimbleIndexProjector::prepareStripes() {
 
     // Located on demand by the first range that can still take rows. A stripe
     // whose requests have all hit maxRowsPerRequest retains nothing and is
-    // dropped below, so it never pays for the lookup: stripeIdentifier()
-    // loads stripe-group and chunk-stats metadata on a cache miss, and
-    // streamLocations() scans every projected stream. The old ordering got
-    // that skip for free by locating only after the numStripeRanges check.
+    // dropped below, so it skips the lookup. The old ordering got that skip for
+    // free by locating only after the numStripeRanges check. The lookup loads
+    // stripe-group and chunk-stats metadata when the stripe is outside the
+    // StripeGroupLoader's window, and TabletReader::streamLocations() scans
+    // every projected stream. After a co-load, the lookup copies the locations
+    // that the co-load recorded instead.
     std::optional<StripeStreams> streams;
 
     uint64_t stripeRows{0};
@@ -678,7 +1043,10 @@ void NimbleIndexProjector::prepareStripes() {
       }
 
       if (!streams.has_value()) {
-        streams = locateStripeStreams(stripeIndex);
+        streams = stripeGroupLoader.has_value()
+            ? locateStripeStreams(
+                  stripeGroupLoader->stripeIdentifier(resolvedStripeIndex))
+            : locateCoLoadedStreams(stripeIndex);
       }
       // Omit stripes with no projected streams from the serialized result.
       // These stripes contribute no slices, so charging their rows against
@@ -752,11 +1120,15 @@ void NimbleIndexProjector::prepareStripes() {
 }
 
 void NimbleIndexProjector::initRequest(
-    const Request& request,
+    const index::IndexLookup::LookupRequest& request,
     const Options& options) {
   NIMBLE_CHECK_NULL(ctx_.request, "Projection is not reentrant");
   NIMBLE_CHECK_NULL(ctx_.options, "Projection is not reentrant");
-  NIMBLE_CHECK_GT(request.keyBounds.size(), 0, "keyBounds must not be empty");
+  if (request.mode() == index::IndexLookup::LookupRequest::Mode::PointLookup) {
+    NIMBLE_USER_CHECK(
+        clusterIndex().noDuplicateKey(),
+        "Point lookups require a cluster index written with noDuplicateKey");
+  }
   NIMBLE_CHECK(
       std::isfinite(options.maxOverfetchRowsRatio) &&
           options.maxOverfetchRowsRatio >= 0.0 &&
@@ -765,7 +1137,7 @@ void NimbleIndexProjector::initRequest(
       options.maxOverfetchRowsRatio);
   ctx_.request = &request;
   ctx_.options = &options;
-  ctx_.numRequests = static_cast<uint32_t>(request.keyBounds.size());
+  ctx_.numRequests = static_cast<uint32_t>(request.size());
 }
 
 void NimbleIndexProjector::clearRequest() {
@@ -786,6 +1158,11 @@ void NimbleIndexProjector::clearRequest() {
   ctx_.plan.truncated = false;
   ctx_.resumeKeys.clear();
   ctx_.dataInputIndices.clear();
+  ctx_.coLoadedStripes.clear();
+  ctx_.coLoadedStreams.clear();
+  ctx_.coLoadRequestStripes.clear();
+  ctx_.coLoadedKeyChunks.clear();
+  ctx_.unloadedRequests.clear();
   ctx_.dataHandle.reset();
   ctx_.packedStripes.clear();
   ctx_.stripePackRanges.clear();
@@ -797,6 +1174,10 @@ void NimbleIndexProjector::clearRequest() {
   ctx_.sliceOutputChunks.reset();
   ctx_.packScratch.clear();
   ctx_.streamViewsScratch.clear();
+  ctx_.requestRanges.clear();
+  ctx_.deferredRanges.clear();
+  ctx_.sourceRanges.clear();
+  ctx_.outputRanges.clear();
   dataInput_->clear();
 }
 
@@ -814,14 +1195,15 @@ RowRange NimbleIndexProjector::stripeRowRange(
   return RowRange(startRow - stripeStart, endRow - stripeStart);
 }
 
-void NimbleIndexProjector::lookupStripes() {
+void NimbleIndexProjector::lookupRows() {
   OptionalCpuWallTimer timer{
       timingEnabled_, [this](const velox::CpuWallTiming& timing) {
         recordStatsTiming(&Stats::lookupTiming, timing);
       }};
 
-  const auto result = clusterIndex_->lookup(
-      index::IndexLookup::LookupRequest::rangeScan(ctx_.request->keyBounds));
+  const auto result = ctx_.coLoadedKeyChunks.empty()
+      ? clusterIndex_->lookup(*ctx_.request)
+      : lookupCoLoadedRows();
 
   struct ResolvedRequest {
     uint32_t requestIndex;
@@ -906,72 +1288,617 @@ void NimbleIndexProjector::lookupStripes() {
       "Stripe range offsets must have one entry per resolved stripe plus one");
 }
 
-void NimbleIndexProjector::verifyStreamChecksum(
-    uint32_t enqueueIndex,
-    std::string_view data) const {
-  uint32_t expected{0};
-  if (streamTrailerSize_ > 0) {
-    // The region was enqueued as the stream's bytes followed by its stream
-    // trailer.
-    NIMBLE_CHECK_GE(
-        data.size(),
-        streamTrailerSize_,
-        "Loaded stream region is shorter than its stream trailer.");
-    const auto streamSize = data.size() - streamTrailerSize_;
-    const char* checksumPos =
-        data.data() + streamSize + streamTrailerChecksumOffset_;
-    expected = encoding::readUint32(checksumPos);
-    data = data.substr(0, streamSize);
-  } else {
-    // Checked rather than debug-checked: an index past the end would otherwise
-    // read out of bounds in opt builds, and this runs once per stream, not per
-    // byte.
-    NIMBLE_CHECK_LT(
-        enqueueIndex,
-        ctx_.expectedStreamChecksums.size(),
-        "Stream checksum index exceeds the enqueued stream count.");
-    expected = ctx_.expectedStreamChecksums[enqueueIndex];
+index::IndexLookup::LookupResult NimbleIndexProjector::lookupCoLoadedRows()
+    const {
+  const auto& requestStripes = ctx_.coLoadRequestStripes;
+  std::vector<RowRange> rowRanges;
+  rowRanges.reserve(requestStripes.size());
+  std::vector<uint32_t> offsets;
+  offsets.reserve(requestStripes.size() + 1);
+  offsets.emplace_back(0);
+  for (uint32_t requestIndex = 0; requestIndex < requestStripes.size();
+       ++requestIndex) {
+    const auto rows = coLoadedRequestRows(requestIndex);
+    if (!rows.empty()) {
+      rowRanges.emplace_back(rows);
+    }
+    offsets.emplace_back(rowRanges.size());
   }
-  const auto computed = streamChecksum_->computeChecksum32(data);
-  if (FOLLY_LIKELY(computed == expected)) {
+  return index::IndexLookup::LookupResult{
+      std::move(rowRanges), std::move(offsets)};
+}
+
+RowRange NimbleIndexProjector::coLoadedRequestRows(
+    uint32_t requestIndex) const {
+  const auto& stripes = ctx_.coLoadRequestStripes[requestIndex];
+  if (stripes.empty()) {
+    return {};
+  }
+  // A request whose first stripe the co-load did not load starts past where
+  // the limits stop planning.
+  const auto* firstKeyChunk = coLoadedKeyChunk(stripes.startStripe);
+  if (firstKeyChunk == nullptr) {
+    return {};
+  }
+  const auto& keyBounds = ctx_.request->rangeBound(requestIndex);
+  auto startRow =
+      static_cast<uint32_t>(tablet_->stripeStartRow(stripes.startStripe));
+  if (keyBounds.lowerKey.has_value()) {
+    const auto rowInChunk =
+        clusterIndex_->seekRow(*keyBounds.lowerKey, *firstKeyChunk);
+    NIMBLE_CHECK(
+        rowInChunk.has_value(),
+        "The first stripe of a request must hold its lower key: {}",
+        requestIndex);
+    startRow += *rowInChunk;
+  }
+  if (!keyBounds.upperKey.has_value()) {
+    return RowRange(
+        startRow,
+        static_cast<uint32_t>(tablet_->stripeStartRow(stripes.endStripe)));
+  }
+
+  // Every row before the last stripe is below the upper key. Without the key
+  // chunk of that stripe, the rows end at its first row: the co-load loads one
+  // stripe past where the limits, or maxRowsPerRequest for this request, stop
+  // planning, so planning takes no row of the last stripe.
+  const auto lastStripe = stripes.endStripe - 1;
+  auto endRow = static_cast<uint32_t>(tablet_->stripeStartRow(lastStripe));
+  const auto* lastKeyChunk = coLoadedKeyChunk(lastStripe);
+  if (lastKeyChunk != nullptr) {
+    // An upper key past the last key of the file is past every key of the
+    // last stripe, where the stripes of the request then end.
+    endRow += clusterIndex_->seekRow(*keyBounds.upperKey, *lastKeyChunk)
+                  .value_or(tablet_->stripeRowCount(lastStripe));
+  }
+  return RowRange(startRow, endRow);
+}
+
+const ClusterIndexBase::KeyChunk* NimbleIndexProjector::coLoadedKeyChunk(
+    uint32_t stripe) const {
+  const auto& keyChunks = ctx_.coLoadedKeyChunks;
+  const auto it = std::find_if(
+      keyChunks.begin(), keyChunks.end(), [&](const auto& keyChunk) {
+        return keyChunk.stripe == stripe;
+      });
+  return it != keyChunks.end() ? &*it : nullptr;
+}
+
+namespace {
+
+// Returns whether the non-empty ranges of 'ranges' come in the order of their
+// first stripes.
+bool inStartOrder(std::span<const nimble::StripeRange> ranges) {
+  uint32_t startStripe{0};
+  for (const auto& range : ranges) {
+    if (range.empty()) {
+      continue;
+    }
+    if (range.startStripe < startStripe) {
+      return false;
+    }
+    startStripe = range.startStripe;
+  }
+  return true;
+}
+
+// Returns every stripe of 'requestStripes', ascending and each once.
+std::vector<uint32_t> requestedStripes(
+    std::span<const nimble::StripeRange> requestStripes) {
+  // Requests in key order have their stripes in file order, so they need no
+  // sorted copy.
+  std::vector<nimble::StripeRange> sortedRanges;
+  auto ranges = requestStripes;
+  if (!inStartOrder(requestStripes)) {
+    sortedRanges.reserve(requestStripes.size());
+    for (const auto& range : requestStripes) {
+      if (!range.empty()) {
+        sortedRanges.emplace_back(range);
+      }
+    }
+    std::sort(
+        sortedRanges.begin(),
+        sortedRanges.end(),
+        [](const nimble::StripeRange& lhs, const nimble::StripeRange& rhs) {
+          return lhs.startStripe < rhs.startStripe;
+        });
+    ranges = sortedRanges;
+  }
+
+  // Calls 'addRun' with the stripes [startStripe, endStripe) that each range
+  // adds to the ranges before it in start order, those past the end of the
+  // furthest of them, so the runs ascend and do not overlap.
+  const auto forEachDisjointRun = [ranges](const auto& addRun) {
+    uint32_t endStripe{0};
+    for (const auto& range : ranges) {
+      if (range.empty() || range.endStripe <= endStripe) {
+        continue;
+      }
+      addRun(std::max(range.startStripe, endStripe), range.endStripe);
+      endStripe = range.endStripe;
+    }
+  };
+  size_t numStripes{0};
+  forEachDisjointRun([&](uint32_t startStripe, uint32_t endStripe) {
+    numStripes += endStripe - startStripe;
+  });
+  std::vector<uint32_t> stripes(numStripes);
+  auto nextStripe = stripes.begin();
+  forEachDisjointRun([&](uint32_t startStripe, uint32_t endStripe) {
+    const auto runEnd = nextStripe + (endStripe - startStripe);
+    std::iota(nextStripe, runEnd, startStripe);
+    nextStripe = runEnd;
+  });
+  return stripes;
+}
+
+// Returns the indices of the requests in 'requestStripes' that have stripes,
+// in the order of their first stripes.
+std::vector<uint32_t> sortRequests(
+    std::span<const nimble::StripeRange> requestStripes) {
+  std::vector<uint32_t> requests;
+  requests.reserve(requestStripes.size());
+  for (uint32_t requestIndex = 0; requestIndex < requestStripes.size();
+       ++requestIndex) {
+    if (!requestStripes[requestIndex].empty()) {
+      requests.emplace_back(requestIndex);
+    }
+  }
+  if (!inStartOrder(requestStripes)) {
+    std::sort(
+        requests.begin(), requests.end(), [&](uint32_t lhs, uint32_t rhs) {
+          return requestStripes[lhs].startStripe <
+              requestStripes[rhs].startStripe;
+        });
+  }
+  return requests;
+}
+
+// Returns whether 'stripe' holds a bound of the request whose stripes are
+// 'requestStripeRange': its first or its last stripe.
+bool isRequestBound(
+    const nimble::StripeRange& requestStripeRange,
+    uint32_t stripe) {
+  return stripe == requestStripeRange.startStripe ||
+      stripe + 1 == requestStripeRange.endStripe;
+}
+
+// A request that covers the current stripe of the co-load walk. Rows that
+// prepareStripes() takes from the request before the stripe are at least
+// estimatedRows, tracked under maxRowsPerRequest only. The walk keeps the
+// request while it covers the current stripe, and under maxRowsPerRequest only
+// up to the stripe right after the one where it reached the cap.
+struct CoveringRequest {
+  uint32_t requestIndex;
+  uint64_t estimatedRows{0};
+};
+
+// Returns the rows that prepareStripes() takes at least from 'stripe', which
+// holds projected streams and 'numStripeRows' rows, over the requests in
+// 'coveringRequests', and adds them to each request under
+// 'maxRowsPerRequest'. Follows prepareStripes() over whole stripes: a request
+// selects every row of each of its stripes but the first and the last, which
+// hold its bounds, and maybe no row of those two.
+uint64_t estimateStripeRows(
+    std::span<const nimble::StripeRange> requestStripes,
+    uint32_t stripe,
+    uint64_t numStripeRows,
+    uint64_t maxRowsPerRequest,
+    std::vector<CoveringRequest>& coveringRequests) {
+  uint64_t estimatedRequestRows{0};
+  for (auto& request : coveringRequests) {
+    const uint64_t minStripeRows =
+        isRequestBound(requestStripes[request.requestIndex], stripe)
+        ? 0
+        : numStripeRows;
+    if (maxRowsPerRequest == 0) {
+      estimatedRequestRows += minStripeRows;
+      continue;
+    }
+
+    // prepareStripes() takes no more than 'maxRowsPerRequest' rows from the
+    // request, so none once the request reached it.
+    const auto estimatedStripeRows =
+        std::min(minStripeRows, maxRowsPerRequest - request.estimatedRows);
+    estimatedRequestRows += estimatedStripeRows;
+    request.estimatedRows += estimatedStripeRows;
+  }
+  return estimatedRequestRows;
+}
+
+} // namespace
+
+void NimbleIndexProjector::coLoadStripes() {
+  {
+    OptionalCpuWallTimer timer{
+        timingEnabled_, [this](const velox::CpuWallTiming& timing) {
+          recordStatsTiming(&Stats::lookupTiming, timing);
+        }};
+    ctx_.coLoadRequestStripes = clusterIndex_->lookupStripes(*ctx_.request);
+  }
+  const auto& requestStripes = ctx_.coLoadRequestStripes;
+  selectStripesToCoLoad(requestStripes);
+  if (ctx_.coLoadedStripes.empty()) {
     return;
   }
 
-  // Cold path, so the scan costs nothing in the common case.
-  // dataInputIndices holds numPlannedStripes * numProjectedStreams entries,
-  // laid out as [stripeOffset * numProjectedStreams + projectedIndex], so
-  // locating the enqueue index recovers both coordinates by division.
-  constexpr auto kUnknown = std::numeric_limits<uint32_t>::max();
-  auto stripeIndex = kUnknown;
-  auto streamId = kUnknown;
-  auto projectedIndex = kUnknown;
-  const auto numProjectedStreams = projection_->streamOffsets.size();
-  for (size_t i = 0; i < ctx_.dataInputIndices.size(); ++i) {
-    if (ctx_.dataInputIndices[i] != enqueueIndex) {
+  // The lookup seeks keys only in the loaded stripes. It selects no row of a
+  // request whose first stripe the co-load did not load, which starts past
+  // where the limits stop planning. It can select rows past the loaded stripes
+  // of a request whose last stripe the co-load did not load, which planning
+  // stops before.
+  const auto& coLoadedStripes = ctx_.coLoadedStripes;
+  const auto isCoLoaded = [&](uint32_t stripe) {
+    return std::binary_search(
+        coLoadedStripes.begin(), coLoadedStripes.end(), stripe);
+  };
+  for (uint32_t requestIndex = 0; requestIndex < requestStripes.size();
+       ++requestIndex) {
+    const auto& stripes = requestStripes[requestIndex];
+    // A request that selects no stripe selects no row either.
+    if (stripes.empty()) {
       continue;
     }
-    const auto stripeOffset = i / numProjectedStreams;
-    stripeIndex = ctx_.plan.stripeIndices[stripeOffset];
-    projectedIndex = static_cast<uint32_t>(i % numProjectedStreams);
-    streamId = projection_->streamOffsets[projectedIndex];
-    break;
+    if (!isCoLoaded(stripes.startStripe)) {
+      NIMBLE_CHECK(
+          ctx_.request->rangeBound(requestIndex).lowerKey.has_value(),
+          "A request without a lower key must start in a loaded stripe");
+      ctx_.unloadedRequests.emplace_back(requestIndex);
+    }
+  }
+  ctx_.coLoadedKeyChunks = loadCoLoadedStreams();
+}
+
+void NimbleIndexProjector::selectStripesToCoLoad(
+    std::span<const nimble::StripeRange> requestStripes) {
+  OptionalCpuWallTimer timer{
+      timingEnabled_, [this](const velox::CpuWallTiming& timing) {
+        recordStatsTiming(&Stats::prepareTiming, timing);
+      }};
+  NIMBLE_CHECK_EQ(requestStripes.size(), ctx_.numRequests);
+  const auto stripes = requestedStripes(requestStripes);
+  if (stripes.empty()) {
+    return;
+  }
+
+  // Reserves for the most that the co-load picks: every requested stripe.
+  ctx_.coLoadedStripes.reserve(stripes.size());
+  ctx_.coLoadedStreams.reserve(stripes.size() * coLoadStreamIds_.size());
+  const auto& options = *velox::checkedNotNull(ctx_.options);
+  const auto numProjectedStreams = projection_->streamOffsets.size();
+  std::vector<StripeGroup::StreamMetadata> streams(coLoadStreamIds_.size());
+  NIMBLE_CHECK_EQ(
+      streams.size(),
+      numProjectedStreams + 1,
+      "Co-loaded streams must be the projected streams, then the key stream");
+  StripeGroupLoader stripeGroupLoader{
+      *tablet_, stripes, options.maxStripeGroupMetadataBytesPerLoad};
+
+  // Locates the streams of the stripe at 'index' in 'stripes' into
+  // 'streams', and returns the totals of its projected streams.
+  const auto locateStreams = [&](uint32_t index) {
+    // TODO: Locate the streams of the stripes of a stripe group in one batch,
+    // rather than one stripe at a time.
+    tablet_->streamLocations(
+        stripeGroupLoader.stripeIdentifier(index), coLoadStreamIds_, streams);
+    return toStripeStreams(std::span{streams}.first(numProjectedStreams));
+  };
+
+  // The limits apply to the requests in stripe order, as in prepareStripes(),
+  // so they need the rows of each request apart, here rounded out to its
+  // stripes, which are consecutive. The walk over 'stripes' keeps the requests
+  // that cover the current stripe: it adds each at its first stripe and drops
+  // it after its last, or under maxRowsPerRequest after the stripe right after
+  // the one where it reached the cap.
+  const auto requests = sortRequests(requestStripes);
+  size_t numSelectedRequests{0};
+  std::vector<CoveringRequest> coveringRequests;
+  coveringRequests.reserve(requests.size());
+  const auto maxRowsPerRequest = options.maxRowsPerRequest;
+
+  // estimatedRows and estimatedBytes are at most the rows and projected bytes
+  // that prepareStripes() plans up to a stripe, so it stops at or before the
+  // stripe where they reach maxRows or maxBytes.
+  uint64_t estimatedRows{0};
+  uint64_t estimatedBytes{0};
+
+  // Whether prepareStripes() stops at or before a stripe already passed.
+  bool limitsReached{false};
+  for (uint32_t index = 0; index < stripes.size(); ++index) {
+    const auto stripeIndex = stripes[index];
+
+    // The limits stop prepareStripes() at or before the stripe before this
+    // one, so a request that continues past there resumes at the first key of
+    // the next stripe. Picks that stripe, if it is this one, for its key
+    // stream, and nothing after it.
+    if (limitsReached) {
+      if (stripeIndex == stripes[index - 1] + 1) {
+        locateStreams(index);
+        addCoLoadedStripe(stripeIndex, streams);
+      }
+      break;
+    }
+    std::erase_if(coveringRequests, [&](const CoveringRequest& request) {
+      return requestStripes[request.requestIndex].endStripe <= stripeIndex;
+    });
+    while (numSelectedRequests < requests.size() &&
+           requestStripes[requests[numSelectedRequests]].startStripe <=
+               stripeIndex) {
+      coveringRequests.emplace_back(
+          CoveringRequest{.requestIndex = requests[numSelectedRequests++]});
+    }
+
+    // Whether a request that may still take rows asks for rows of the stripe,
+    // so that prepareStripes() can plan it. prepareStripes() takes no rows
+    // from a request once the request reached maxRowsPerRequest.
+    const bool isStripeRequested = maxRowsPerRequest == 0 ||
+        std::any_of(coveringRequests.begin(),
+                    coveringRequests.end(),
+                    [&](const CoveringRequest& request) {
+                      return request.estimatedRows < maxRowsPerRequest;
+                    });
+
+    // Whether a request reached maxRowsPerRequest in the stripe before, so
+    // that it may resume at the first key of this one. The walk drops a
+    // request at the cap after this stripe, so it can only have reached the
+    // cap in the stripe before.
+    const bool isResumeStripe = maxRowsPerRequest > 0 &&
+        std::any_of(coveringRequests.begin(),
+                    coveringRequests.end(),
+                    [&](const CoveringRequest& request) {
+                      return request.estimatedRows >= maxRowsPerRequest;
+                    });
+
+    // Picks each requested stripe. Without limits, that is every stripe, as
+    // the projection reads all of them. A requested stripe that holds no
+    // projected stream is picked too, so that prepareStripes() drops it
+    // without stripe-group metadata, and the co-load reads only its key
+    // stream. Also picks each resume stripe that no request asks rows of, for
+    // its key stream.
+    if (!isStripeRequested && !isResumeStripe) {
+      continue;
+    }
+    const auto stripeStreams = locateStreams(index);
+    addCoLoadedStripe(stripeIndex, streams);
+    if (isResumeStripe) {
+      std::erase_if(coveringRequests, [&](const CoveringRequest& request) {
+        return request.estimatedRows >= maxRowsPerRequest;
+      });
+    }
+    if (!isStripeRequested) {
+      continue;
+    }
+
+    // prepareStripes() takes no rows from a stripe that holds no projected
+    // stream.
+    uint64_t estimatedRequestRows{0};
+    if (stripeStreams.numStreams > 0) {
+      estimatedRequestRows = estimateStripeRows(
+          requestStripes,
+          stripeIndex,
+          stripeRowCount(stripeIndex),
+          maxRowsPerRequest,
+          coveringRequests);
+    }
+    estimatedRows += estimatedRequestRows;
+
+    // Whether, without maxRowsPerRequest, a request asks for all the rows of
+    // the stripe, so that prepareStripes() plans it for sure. A request takes
+    // all the rows of a stripe that does not hold its bounds unless it reached
+    // maxRowsPerRequest before, so without the cap, the stripe counts rows
+    // only from a request that takes all of them. A request may have reached
+    // the cap in its first stripe already, though that stripe counts no rows,
+    // so the walk does not know whether the request takes rows from its later
+    // stripes. For simplicity, no stripe counts bytes under maxRowsPerRequest.
+    // Only the row limits, maxRowsPerRequest and maxRows, then bound the walk,
+    // so the co-load can read stripes past where maxBytes stops planning.
+    const bool isFullStripe =
+        maxRowsPerRequest == 0 && estimatedRequestRows > 0;
+    if (isFullStripe) {
+      estimatedBytes += stripeStreams.projectedBytes;
+    }
+    limitsReached = (options.maxRows > 0 && estimatedRows >= options.maxRows) ||
+        (options.maxBytes > 0 && estimatedBytes >= options.maxBytes);
+  }
+}
+
+void NimbleIndexProjector::addCoLoadedStripe(
+    uint32_t stripe,
+    std::span<const StripeGroup::StreamMetadata> streams) {
+  NIMBLE_CHECK_FILE_GT(
+      streams.back().size,
+      0,
+      "Stripe has no cluster index key stream: {}",
+      stripe);
+  ctx_.coLoadedStripes.emplace_back(stripe);
+  ctx_.coLoadedStreams.insert(
+      ctx_.coLoadedStreams.end(), streams.begin(), streams.end());
+}
+
+void NimbleIndexProjector::addStripesToCoLoad(
+    std::span<const uint32_t> stripes,
+    std::span<const StripeIdentifier> stripeIdentifiers) {
+  NIMBLE_CHECK_EQ(stripeIdentifiers.size(), stripes.size());
+  ctx_.coLoadedStripes.reserve(stripes.size());
+  ctx_.coLoadedStreams.reserve(stripes.size() * coLoadStreamIds_.size());
+  std::vector<StripeGroup::StreamMetadata> streams(coLoadStreamIds_.size());
+  for (size_t i = 0; i < stripes.size(); ++i) {
+    tablet_->streamLocations(stripeIdentifiers[i], coLoadStreamIds_, streams);
+    addCoLoadedStripe(stripes[i], streams);
+  }
+}
+
+std::vector<index::ClusterIndexBase::KeyChunk>
+NimbleIndexProjector::loadCoLoadedStreams() {
+  OptionalCpuWallTimer timer{
+      timingEnabled_, [this](const velox::CpuWallTiming& timing) {
+        recordStatsTiming(&Stats::scanTiming, timing);
+      }};
+  const auto& coLoadedStripes = ctx_.coLoadedStripes;
+  const auto numProjectedStreams = projection_->streamOffsets.size();
+
+  // coLoadedStreams holds the projected streams of each stripe, then its key
+  // stream, and dataInputIndices takes the same layout.
+  const auto numStripeStreams = numProjectedStreams + 1;
+  ctx_.dataInputIndices.assign(
+      coLoadedStripes.size() * numStripeStreams, std::nullopt);
+  dataInput_->reserve(
+      static_cast<uint32_t>(coLoadedStripes.size() * numStripeStreams));
+  for (size_t index = 0; index < coLoadedStripes.size(); ++index) {
+    const auto stripe = coLoadedStripes[index];
+    enqueueStripeStreams(
+        tablet_->stripeOffset(stripe),
+        tablet_->stripeSize(stripe),
+        std::span{ctx_.coLoadedStreams}.subspan(
+            index * numStripeStreams, numStripeStreams),
+        std::span{ctx_.dataInputIndices}.subspan(
+            index * numStripeStreams, numStripeStreams));
+  }
+
+  updateStats([numStripes = static_cast<uint32_t>(coLoadedStripes.size())](
+                  Stats& stats) {
+    ++stats.numKeyStreamCoLoads;
+    stats.numLoadedStripes += numStripes;
+  });
+  loadEnqueuedStreams();
+  return coLoadedKeyChunks();
+}
+
+std::vector<index::ClusterIndexBase::KeyChunk>
+NimbleIndexProjector::coLoadedKeyChunks() const {
+  const auto& coLoadedStripes = ctx_.coLoadedStripes;
+  const auto numProjectedStreams = projection_->streamOffsets.size();
+  const auto numStripeStreams = numProjectedStreams + 1;
+  std::vector<index::ClusterIndexBase::KeyChunk> keyChunks;
+  keyChunks.reserve(coLoadedStripes.size());
+  for (size_t index = 0; index < coLoadedStripes.size(); ++index) {
+    const auto keyStreamIndex = index * numStripeStreams + numProjectedStreams;
+    // Drops the stream trailer, which the load read to verify the stream.
+    keyChunks.push_back(
+        {.stripe = coLoadedStripes[index],
+         .data =
+             std::string_view{
+                 dataInput_
+                     ->bufferRef(ctx_.dataInputIndices[keyStreamIndex].value())
+                     .data,
+                 ctx_.coLoadedStreams[keyStreamIndex].size},
+         .dataHandle = ctx_.dataHandle});
+  }
+  return keyChunks;
+}
+
+void NimbleIndexProjector::assignCoLoadedStreams() {
+  const auto numProjectedStreams = projection_->streamOffsets.size();
+  const auto numStripeStreams = numProjectedStreams + 1;
+  const auto numPlannedStripes = ctx_.plan.stripeIndices.size();
+  auto& dataInputIndices = ctx_.dataInputIndices;
+
+  // Compacts in place, from numStripeStreams entries per co-loaded stripe to
+  // numProjectedStreams per planned stripe, which drops the key streams. The
+  // planned stripes ascend among the co-loaded stripes, so the offset of a
+  // planned stripe never exceeds its co-load position, and each copy moves
+  // entries down over positions already read or skipped.
+  size_t position{0};
+  for (size_t stripeOffset = 0; stripeOffset < numPlannedStripes;
+       ++stripeOffset) {
+    const auto stripeIndex = ctx_.plan.stripeIndices[stripeOffset];
+    while (position < ctx_.coLoadedStripes.size() &&
+           ctx_.coLoadedStripes[position] < stripeIndex) {
+      ++position;
+    }
+    NIMBLE_CHECK_LT(
+        position, ctx_.coLoadedStripes.size(), "Planned stripe was not loaded");
+    NIMBLE_CHECK_EQ(
+        ctx_.coLoadedStripes[position],
+        stripeIndex,
+        "Planned stripe was not loaded");
+    std::copy_n(
+        dataInputIndices.data() + position * numStripeStreams,
+        numProjectedStreams,
+        dataInputIndices.data() + stripeOffset * numProjectedStreams);
+  }
+  dataInputIndices.resize(numPlannedStripes * numProjectedStreams);
+
+  // dataInputIndices now follows the plan, which locates the stripes, and
+  // planning is done with the stream locations of the co-load.
+  ctx_.coLoadedStripes.clear();
+  ctx_.coLoadedStreams.clear();
+}
+
+void NimbleIndexProjector::verifyStreamChecksum(
+    uint32_t enqueueIndex,
+    std::string_view data) const {
+  // The region was enqueued as the stream's bytes followed by its stream
+  // trailer.
+  NIMBLE_CHECK_GE(
+      data.size(),
+      streamTrailerSize_,
+      "Loaded stream region is shorter than its stream trailer.");
+  const auto streamSize = data.size() - streamTrailerSize_;
+  const char* checksumPos =
+      data.data() + streamSize + streamTrailerChecksumOffset_;
+  const auto expected = encoding::readUint32(checksumPos);
+  data = data.substr(0, streamSize);
+  const auto computed = streamChecksum_->computeChecksum32(data);
+  if (computed == expected) [[likely]] {
+    return;
   }
   NIMBLE_CHECK_FILE(
       false,
-      "Stream checksum mismatch in {}: stripe {}, stream {} (projected index {}), {} bytes. "
+      "Stream checksum mismatch in {}: {}, {} bytes. "
       "Computed {:#x}, file records {:#x}. The bytes read from storage differ from those written.",
       file_->getName(),
-      stripeIndex,
-      streamId,
-      projectedIndex,
+      loadedStreamDescription(enqueueIndex),
       data.size(),
       computed,
       expected);
 }
 
-void NimbleIndexProjector::loadStripeStreams() {
+std::string NimbleIndexProjector::loadedStreamDescription(
+    uint32_t enqueueIndex) const {
+  // Cold path, so the scan costs nothing in the common case. A co-load lays
+  // out its stripes by position in coLoadedStripes, each with its key stream
+  // after its projected streams, a scan by offset in the plan.
+  const bool coLoad = !ctx_.coLoadedStripes.empty();
+  const auto numProjectedStreams = projection_->streamOffsets.size();
+  const auto numStripeStreams =
+      coLoad ? numProjectedStreams + 1 : numProjectedStreams;
+
+  // dataInputIndices is laid out as [stripe * numStripeStreams + streamIndex],
+  // so locating the enqueue index recovers both coordinates by division.
+  constexpr auto kUnknown = std::numeric_limits<uint32_t>::max();
+  auto stripeIndex = kUnknown;
+  auto streamId = kUnknown;
+  auto projectedIndex = kUnknown;
+  for (size_t i = 0; i < ctx_.dataInputIndices.size(); ++i) {
+    if (ctx_.dataInputIndices[i] != enqueueIndex) {
+      continue;
+    }
+    const auto stripe = i / numStripeStreams;
+    stripeIndex =
+        coLoad ? ctx_.coLoadedStripes[stripe] : ctx_.plan.stripeIndices[stripe];
+    const auto streamIndex = i % numStripeStreams;
+    if (streamIndex == numProjectedStreams) {
+      return fmt::format("stripe {}, cluster index key stream", stripeIndex);
+    }
+    projectedIndex = static_cast<uint32_t>(streamIndex);
+    streamId = projection_->streamOffsets[projectedIndex];
+    break;
+  }
+  return fmt::format(
+      "stripe {}, stream {} (projected index {})",
+      stripeIndex,
+      streamId,
+      projectedIndex);
+}
+
+void NimbleIndexProjector::loadStripeBatch(
+    size_t beginOffset,
+    size_t endOffset) {
   const auto numPlannedStripes = ctx_.plan.stripeIndices.size();
-  if (numPlannedStripes == 0) {
+  NIMBLE_CHECK_LE(beginOffset, endOffset);
+  NIMBLE_CHECK_LE(endOffset, numPlannedStripes);
+  if (beginOffset == endOffset) {
     return;
   }
   OptionalCpuWallTimer timer{
@@ -980,8 +1907,9 @@ void NimbleIndexProjector::loadStripeStreams() {
       }};
 
   uint32_t totalStreams = 0;
-  for (const auto numStreams : ctx_.plan.numStreams) {
-    totalStreams += numStreams;
+  for (auto stripeOffset = beginOffset; stripeOffset < endOffset;
+       ++stripeOffset) {
+    totalStreams += ctx_.plan.numStreams[stripeOffset];
   }
   if (totalStreams == 0) {
     // Selected rows can have no stored streams for the projected columns.
@@ -991,53 +1919,93 @@ void NimbleIndexProjector::loadStripeStreams() {
 
   const auto numProjectedStreams = projection_->streamOffsets.size();
   ctx_.dataInputIndices.resize(numPlannedStripes * numProjectedStreams);
-
-  // Stream trailer checksums arrive with the stream's bytes; only checksums
-  // from the stripe-group arrays of legacy files are collected here.
-  const bool collectExpectedChecksums =
-      streamChecksum_ != nullptr && streamTrailerSize_ == 0;
-  ctx_.expectedStreamChecksums.clear();
-  if (collectExpectedChecksums) {
-    ctx_.expectedStreamChecksums.reserve(totalStreams);
-  }
-  for (size_t stripeOffset = 0; stripeOffset < numPlannedStripes;
+  uint32_t numLoadedStripes{0};
+  for (auto stripeOffset = beginOffset; stripeOffset < endOffset;
        ++stripeOffset) {
     if (ctx_.plan.numStreams[stripeOffset] == 0) {
       // Preserve metadata-only selections without enqueueing data reads.
       continue;
     }
-    const auto dataInputBase = stripeOffset * numProjectedStreams;
-    const auto streams = stripeProjectedStreams(stripeOffset);
-    const auto stripeFileOffset = ctx_.plan.stripeFileOffsets[stripeOffset];
-    if (dataInput_->cached()) {
-      dataInput_->startGroup(
-          velox::common::Region{
-              stripeFileOffset, ctx_.plan.stripeSizes[stripeOffset]});
-    } else {
-      dataInput_->startGroup();
-    }
-    for (size_t streamIndex = 0; streamIndex < streams.size(); ++streamIndex) {
-      const auto& stream = streams[streamIndex];
-      if (stream.size == 0) {
-        continue;
-      }
-      const auto enqueueIndex = dataInput_->enqueue(
-          velox::common::Region{
-              stripeFileOffset + stream.offset,
-              uint64_t{stream.size} + streamTrailerSize_});
-      ctx_.dataInputIndices[dataInputBase + streamIndex] = enqueueIndex;
-      if (collectExpectedChecksums) {
-        // enqueue() hands out indices densely in call order, so appending here
-        // keeps the vector indexable by the enqueue index.
-        NIMBLE_DCHECK_EQ(
-            enqueueIndex,
-            ctx_.expectedStreamChecksums.size(),
-            "Enqueue indices must be dense and in call order.");
-        ctx_.expectedStreamChecksums.push_back(stream.checksum);
-      }
-    }
+    ++numLoadedStripes;
+    enqueueStripeStreams(
+        ctx_.plan.stripeFileOffsets[stripeOffset],
+        ctx_.plan.stripeSizes[stripeOffset],
+        stripeProjectedStreams(stripeOffset),
+        std::span{ctx_.dataInputIndices}.subspan(
+            stripeOffset * numProjectedStreams, numProjectedStreams));
   }
 
+  updateStats([numLoadedStripes](Stats& stats) {
+    stats.numLoadedStripes += numLoadedStripes;
+    ++stats.numStreamLoads;
+  });
+  loadEnqueuedStreams();
+}
+
+void NimbleIndexProjector::releaseStripeBatch(
+    size_t beginOffset,
+    size_t endOffset) {
+  ctx_.dataHandle.reset();
+  dataInput_->clear();
+  if (ctx_.dataInputIndices.empty()) {
+    return;
+  }
+
+  // Forgets the enqueue indices of the batch, which the next load reuses, so
+  // that loadedStreamDescription() finds only the streams of the next batch.
+  const auto numProjectedStreams = projection_->streamOffsets.size();
+  std::fill(
+      ctx_.dataInputIndices.begin() +
+          static_cast<std::ptrdiff_t>(beginOffset * numProjectedStreams),
+      ctx_.dataInputIndices.begin() +
+          static_cast<std::ptrdiff_t>(endOffset * numProjectedStreams),
+      std::nullopt);
+}
+
+size_t NimbleIndexProjector::stripeBatchEnd(
+    size_t beginOffset,
+    uint64_t maxLoadBytes) const {
+  const auto numPlannedStripes = ctx_.plan.stripeIndices.size();
+  NIMBLE_CHECK_LT(beginOffset, numPlannedStripes);
+  if (maxLoadBytes == 0) {
+    return numPlannedStripes;
+  }
+  auto batchBytes = ctx_.plan.projectedBytes[beginOffset];
+  auto endOffset = beginOffset + 1;
+  while (endOffset < numPlannedStripes &&
+         batchBytes + ctx_.plan.projectedBytes[endOffset] <= maxLoadBytes) {
+    batchBytes += ctx_.plan.projectedBytes[endOffset];
+    ++endOffset;
+  }
+  return endOffset;
+}
+
+void NimbleIndexProjector::enqueueStripeStreams(
+    uint64_t stripeOffset,
+    uint64_t stripeSize,
+    std::span<const StripeGroup::StreamMetadata> streams,
+    std::span<std::optional<uint32_t>> dataInputIndices) {
+  NIMBLE_CHECK_EQ(dataInputIndices.size(), streams.size());
+  if (dataInput_->cached()) {
+    dataInput_->startGroup(velox::common::Region{stripeOffset, stripeSize});
+  } else {
+    dataInput_->startGroup();
+  }
+
+  // Reads each stream with its stream trailer, which holds its checksum.
+  for (size_t streamIndex = 0; streamIndex < streams.size(); ++streamIndex) {
+    const auto& stream = streams[streamIndex];
+    if (stream.size == 0) {
+      continue;
+    }
+    dataInputIndices[streamIndex] = dataInput_->enqueue(
+        velox::common::Region{
+            stripeOffset + stream.offset,
+            uint64_t{stream.size} + streamTrailerSize_});
+  }
+}
+
+void NimbleIndexProjector::loadEnqueuedStreams() {
   if (streamChecksum_ == nullptr) {
     ctx_.dataHandle = dataInput_->load();
     return;
@@ -1078,6 +2046,21 @@ NimbleIndexProjector::processStripeStreams() {
   }
   buildResult(result);
   return result;
+}
+
+serde::StreamSlicer& NimbleIndexProjector::streamSlicer() {
+  if (streamSlicer_ == nullptr) {
+    streamSlicer_ = std::make_unique<serde::StreamSlicer>(
+        projection_->nimbleType,
+        pool_,
+        serde::StreamSlicer::Options{
+            .streamVersion = SerializationVersion::kTablet,
+            .streamHasChunkHeader = true,
+            .streamsUseVarintRowCount =
+                tablet_->properties().compactRowCountEncoding(),
+        });
+  }
+  return *streamSlicer_;
 }
 
 void NimbleIndexProjector::validateProjection() const {
@@ -1149,22 +2132,52 @@ void NimbleIndexProjector::finalizeSliceOutputBuffer() {
 }
 
 NimbleIndexProjector::StripeStreams NimbleIndexProjector::locateStripeStreams(
-    uint32_t stripeIndex) {
-  return locateStripeStreams(tablet_->stripeIdentifier(stripeIndex));
-}
-
-NimbleIndexProjector::StripeStreams NimbleIndexProjector::locateStripeStreams(
     const StripeIdentifier& stripe) {
   auto& plan = ctx_.plan;
   const auto stripeOffset = plan.stripeIndices.size();
   const auto numProjectedStreams = projection_->streamOffsets.size();
+  // prepareStripes() reserves room for the projected streams of every stripe
+  // that it can plan, so this never allocates.
   plan.projectedStreams.resize((stripeOffset + 1) * numProjectedStreams);
 
   auto projectedStreams = std::span{plan.projectedStreams}.subspan(
       stripeOffset * numProjectedStreams, numProjectedStreams);
   tablet_->streamLocations(
       stripe, projection_->streamOffsets, projectedStreams);
+  return toStripeStreams(projectedStreams);
+}
 
+NimbleIndexProjector::StripeStreams NimbleIndexProjector::locateCoLoadedStreams(
+    uint32_t stripe) {
+  const auto& coLoadedStripes = ctx_.coLoadedStripes;
+  const auto it =
+      std::find(coLoadedStripes.begin(), coLoadedStripes.end(), stripe);
+  NIMBLE_CHECK(
+      it != coLoadedStripes.end(),
+      "Planning reached a stripe that the co-load did not locate: {}",
+      stripe);
+
+  // Stages the stripe's projected streams as locateStripeStreams() does, in
+  // the room that prepareStripes() reserves.
+  auto& plan = ctx_.plan;
+  const auto stripeOffset = plan.stripeIndices.size();
+  const auto numProjectedStreams = projection_->streamOffsets.size();
+  plan.projectedStreams.resize((stripeOffset + 1) * numProjectedStreams);
+  auto projectedStreams = std::span{plan.projectedStreams}.subspan(
+      stripeOffset * numProjectedStreams, numProjectedStreams);
+
+  // coLoadedStreams holds the projected streams of each stripe, then its key
+  // stream.
+  const auto position = static_cast<size_t>(it - coLoadedStripes.begin());
+  const auto coLoadedStreams = std::span{ctx_.coLoadedStreams}.subspan(
+      position * (numProjectedStreams + 1), numProjectedStreams);
+  std::copy(
+      coLoadedStreams.begin(), coLoadedStreams.end(), projectedStreams.begin());
+  return toStripeStreams(projectedStreams);
+}
+
+NimbleIndexProjector::StripeStreams NimbleIndexProjector::toStripeStreams(
+    std::span<const StripeGroup::StreamMetadata> projectedStreams) const {
   StripeStreams streams{.requiredBarrier = hasProjectedHybridFlatMaps_};
   for (size_t i = 0; i < projectedStreams.size(); ++i) {
     const auto& stream = projectedStreams[i];
@@ -1173,7 +2186,7 @@ NimbleIndexProjector::StripeStreams NimbleIndexProjector::locateStripeStreams(
     }
     ++streams.numStreams;
     streams.projectedBytes += stream.size;
-    if (projection_->rowOrFlatMapNullStreams[i]) {
+    if (projection_->barrierStreams[i]) {
       // A present barrier-sensitive stream also requires isolated decoding.
       streams.requiredBarrier = true;
     }
@@ -1482,7 +2495,7 @@ NimbleIndexProjector::PackedStripe NimbleIndexProjector::packPartialStripe(
       packRange.numRows(), 0, "Partial stripe range must not be empty");
   const auto& loadedStreams =
       collectStripeStreamViews(stripeOffset, /*resolveCanonicalStreams=*/false);
-  auto sliced = streamSlicer_->slice(
+  auto sliced = streamSlicer().slice(
       loadedStreams.streams,
       packRange.startRow,
       packRange.numRows(),
@@ -1540,6 +2553,13 @@ NimbleIndexProjector::PackedStripe NimbleIndexProjector::packPartialStripe(
 }
 
 void NimbleIndexProjector::prepareResumeKeys() {
+  // A co-load leaves unloaded the first stripes only of requests that start
+  // past where the limits stop planning.
+  if (!ctx_.unloadedRequests.empty()) {
+    NIMBLE_CHECK(
+        ctx_.plan.truncated,
+        "Planning must stop before the requests that a co-load did not load");
+  }
   if (!ctx_.options->needResumeKey) {
     return;
   }
@@ -1557,30 +2577,39 @@ void NimbleIndexProjector::prepareResumeKeys() {
       resolvedStripes.begin());
 
   // A request covers one contiguous stripe run, so a request planned in the
-  // last stripe can only continue into the adjacent stripe.
+  // last stripe can only continue into the adjacent stripe. Decodes the first
+  // key of that stripe only for a request that continues there: a co-load
+  // skips the stripe when only requests at their caps cover it.
   if (firstUnprocessed < resolvedStripes.size() &&
       resolvedStripes[firstUnprocessed] == stripeIndex + 1) {
-    const auto nextStripeResumeKey = clusterIndex_->keyAtRow(
-        static_cast<uint32_t>(tablet_->stripeStartRow(stripeIndex + 1)));
     const auto nextRanges = ctx_.stripeRanges.getRanges(firstUnprocessed);
+    std::optional<std::string> nextStripeResumeKey;
     for (const auto& request : plannedStripeRanges(lastStripeOffset)) {
       auto& resumeKey = ctx_.resumeKeys[request.requestIndex];
-      if (!resumeKey.has_value() &&
-          std::any_of(
+      if (resumeKey.has_value() ||
+          std::none_of(
               nextRanges.begin(), nextRanges.end(), [&](const auto& range) {
                 return range.requestIndex == request.requestIndex;
               })) {
-        resumeKey = nextStripeResumeKey;
+        continue;
       }
+      if (!nextStripeResumeKey.has_value()) {
+        nextStripeResumeKey =
+            keyAtStripeRow(stripeIndex + 1, /*rowInStripe=*/0);
+      }
+      resumeKey = nextStripeResumeKey;
     }
   }
 
   // A request whose ranges all lie in unprocessed stripes was never reached,
-  // so it resumes from its original lower key. A reached request that
+  // so it resumes from its original lower key, or from its key when it is a
+  // point lookup. A reached request that
   // continues past the cut already has its key, set above or by setResumeKey()
   // when it hit maxRowsPerRequest, and so does a never-reached request seen in
   // an earlier unprocessed stripe. A request that matched no rows has no
   // ranges, so it is not sent back to re-scan.
+  const bool pointLookup = ctx_.request->mode() ==
+      index::IndexLookup::LookupRequest::Mode::PointLookup;
   for (auto resolvedStripeIndex = firstUnprocessed;
        resolvedStripeIndex < resolvedStripes.size();
        ++resolvedStripeIndex) {
@@ -1589,7 +2618,19 @@ void NimbleIndexProjector::prepareResumeKeys() {
       if (resumeKey.has_value()) {
         continue;
       }
-      const auto& keyBounds = ctx_.request->keyBounds[range.requestIndex];
+      if (pointLookup) {
+        // A point lookup has at most one row, so one that resumes at its key
+        // must have no row in the result.
+        NIMBLE_CHECK_EQ(
+            ctx_.rowsPerRequest[range.requestIndex],
+            0,
+            "A point lookup that resumes at its key must have no row built: "
+            "request {}",
+            range.requestIndex);
+        resumeKey = std::string{ctx_.request->pointKey(range.requestIndex)};
+        continue;
+      }
+      const auto& keyBounds = ctx_.request->rangeBound(range.requestIndex);
       NIMBLE_CHECK(
           keyBounds.lowerKey.has_value(),
           "Request {} has no lowerKey: unbounded lower requests start from "
@@ -1597,6 +2638,14 @@ void NimbleIndexProjector::prepareResumeKeys() {
           range.requestIndex);
       resumeKey = *keyBounds.lowerKey;
     }
+  }
+
+  // A request that a co-load did not look up has no ranges, as it starts past
+  // where the limits stop planning, so it resumes from its lower key whether
+  // or not it matches rows.
+  for (const auto requestIndex : ctx_.unloadedRequests) {
+    ctx_.resumeKeys[requestIndex] =
+        *ctx_.request->rangeBound(requestIndex).lowerKey;
   }
 }
 

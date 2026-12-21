@@ -162,7 +162,7 @@ Expression Fuzzer supports a number of powerful command line arguments.
 
 * ``--enable_variadic_signatures``: Enable testing of function signatures with variadic arguments. Default is false.
 
-* ``--special_forms``: Enable testing of specified special forms, including `and`, `or`, `cast`, `coalesce`, `if`, and `switch`. Every fuzzer test specifies the enabled special forms of its own. velox_expression_fuzzer_test has all the aforementioned special forms enabled by default.
+* ``--special_forms``: Enable testing of specified special forms, including `and`, `or`, `cast`, `coalesce`, `if`, `switch`, `case`, and `at_timezone`. Every fuzzer test specifies the enabled special forms of its own. velox_expression_fuzzer_test has all the aforementioned special forms enabled by default. The fuzzer generates calls from the signatures each form reports through ``signatures()``; only `cast` uses a built-in list instead. It generates only calls that match those signatures, except that `switch` and `case` add more condition/value pairs. It skips a form that isn't registered or reports no signatures.
 
 * ``--enable_dereference``: Enable testing of the field-reference from structs and row_constructor functions. Default is false.
 
@@ -299,11 +299,9 @@ ExpressionRunner supports the following flags:
 
     - ``simplified`` evaluates the expression using simplified path and prints the results to stdout.
 
-    - ``query`` evaluate SQL query specified in --sql or --sql_path and print out results. If --input_path is specified, the query may reference it as table 't'.
-
 * ``--num_rows`` optional number of rows to process in common and simplified modes. Default: 10. 0 means all rows. This flag is ignored in 'verify' mode.
 
-* ``--store_result_path`` optional directory path for storing the results of evaluating SQL expression or query in 'common', 'simplified' or 'query' modes.
+* ``--store_result_path`` optional directory path for storing the results of evaluating SQL expression in 'common' or 'simplified' modes.
 
 * ``--findMinimalSubExpression`` optional Whether to find minimum failing subexpression on result mismatch. Set to false by default.
 

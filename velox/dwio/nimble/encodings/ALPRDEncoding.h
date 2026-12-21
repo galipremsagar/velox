@@ -26,7 +26,6 @@
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
-#include "velox/dwio/nimble/encodings/SliceEncoding.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -203,6 +202,40 @@ class ALPRDEncodingBase {
       const Encoding::Options& options,
       Vector<uint32_t>& positions,
       Vector<uint16_t>& highParts);
+
+  // Combines each low part in 'values' with the high part that its code
+  // selects. Checks the codes and low parts once, after the loop, so the loop
+  // has no branches and vectorizes. The loop selects the 16-bit dictionary
+  // entry by comparing the code with every entry, then shifts it into place.
+  // Selecting before shifting keeps the selection in 16-bit lanes, twice as
+  // many per vector as 32-bit values, and comparing needs no gather. An
+  // invalid code matches no entry until the check rejects it.
+  template <typename PhysicalType>
+  static void combineParts(
+      const Parameters& parameters,
+      const uint16_t* codes,
+      uint32_t count,
+      PhysicalType* values) {
+    uint16_t maxCode{0};
+    PhysicalType lowBits{0};
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto code = codes[i];
+      maxCode = std::max(maxCode, code);
+      lowBits |= values[i];
+      uint16_t highPart{0};
+      for (uint16_t entry = 0; entry < kMaxDictionarySize; ++entry) {
+        highPart |= code == entry ? parameters.dictionary[entry] : uint16_t{0};
+      }
+      values[i] |= static_cast<PhysicalType>(highPart)
+          << parameters.rightBitWidth;
+    }
+    NIMBLE_CHECK_LT(
+        maxCode, parameters.dictionarySize, "Invalid ALPRD dictionary code.");
+    NIMBLE_CHECK_LE(
+        lowBits,
+        (PhysicalType{1} << parameters.rightBitWidth) - 1,
+        "Invalid ALPRD low part.");
+  }
 };
 
 /// Encodes floating-point bit patterns using a small high-part dictionary.
@@ -224,7 +257,7 @@ class ALPRDEncoding final
       std::string_view data,
       std::function<void*(uint32_t)> /* stringBufferFactory */,
       const Encoding::Options& options = {})
-      : ALPRDEncoding(pool, data, options, readMetadata(data, options)) {}
+      : ALPRDEncoding(pool, data, readMetadata(data, options), options) {}
 
   void reset() final {
     codes_->reset();
@@ -263,15 +296,7 @@ class ALPRDEncoding final
       const auto count = std::min<uint32_t>(rowCount, codes.size());
       codes_->materialize(count, codes.data());
       rightParts_->materialize(count, output);
-      for (uint32_t i = 0; i < count; ++i) {
-        NIMBLE_CHECK_LT(
-            codes[i],
-            parameters.dictionarySize,
-            "Invalid ALPRD dictionary code.");
-        NIMBLE_CHECK_LE(output[i], mask, "Invalid ALPRD low part.");
-        output[i] |= static_cast<physicalType>(parameters.dictionary[codes[i]])
-            << parameters.rightBitWidth;
-      }
+      combineParts(parameters, codes.data(), count, output);
       while (exceptionIndex_ < metadata_.exceptionCount &&
              exceptionPositions_[exceptionIndex_] < position_ + count) {
         NIMBLE_DCHECK_GE(exceptionPositions_[exceptionIndex_], position_);
@@ -510,16 +535,14 @@ class ALPRDEncoding final
       const Encoding::Options& options = {}) {
     const auto metadata = readMetadata(encoded, options);
     NIMBLE_CHECK_EQ(metadata.dataType, TypeTraits<T>::dataType);
-    NIMBLE_CHECK_LE(offset, metadata.rowCount);
-    NIMBLE_CHECK_LE(length, metadata.rowCount - offset);
-    NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
+    EncodingPrefix::checkSliceRange(metadata.rowCount, offset, length);
     auto* pool = &buffer.getMemoryPool();
     ScopedEncodingBuffer scratch(pool, options.encodingBufferPool);
     std::array<std::string_view, 4> children;
-    children[0] = sliceChild<uint16_t>(
-        metadata.children[0], offset, length, 0, scratch.get(), options);
-    children[1] = sliceChild<physicalType>(
-        metadata.children[1], offset, length, 0, scratch.get(), options);
+    children[0] = EncodingFactory::slice(
+        metadata.children[0], offset, length, scratch.get(), options);
+    children[1] = EncodingFactory::slice(
+        metadata.children[1], offset, length, scratch.get(), options);
     uint32_t exceptionCount = 0;
     if (metadata.exceptionCount != 0) {
       // Validate exception ordering and bounds before using lower_bound.
@@ -536,18 +559,17 @@ class ALPRDEncoding final
         // The signed 32-bit delta also covers offsets above INT32_MAX:
         // positions are uint32 values, so subtraction is modulo 2^32.
         const auto delta = static_cast<int32_t>(uint32_t{0} - offset);
-        children[2] = sliceChild<uint32_t>(
+        children[2] = EncodingFactory::slice(
             metadata.children[2],
             first - begin,
             exceptionCount,
             delta,
             scratch.get(),
             options);
-        children[3] = sliceChild<uint16_t>(
+        children[3] = EncodingFactory::slice(
             metadata.children[3],
             first - begin,
             exceptionCount,
-            0,
             scratch.get(),
             options);
       }
@@ -581,34 +603,12 @@ class ALPRDEncoding final
     return result;
   }
 
-  // Native slices retain only the touched data. Already wrapped children use
-  // composition because the generic slice factory cannot replay a Slice layout.
-  template <typename Child>
-  static std::string_view sliceChild(
-      std::string_view encoded,
-      uint32_t offset,
-      uint32_t length,
-      int64_t valueDelta,
-      Buffer& buffer,
-      const Encoding::Options& options) {
-    if (EncodingPrefix::encodingType(encoded) == EncodingType::Slice) {
-      return SliceEncoding<Child>::wrap(
-          encoded, offset, length, buffer, valueDelta, options);
-    }
-    const auto sliced =
-        EncodingFactory::slice(encoded, offset, length, buffer, options);
-    return valueDelta == 0
-        ? sliced
-        : SliceEncoding<Child>::wrap(
-              sliced, 0, length, buffer, valueDelta, options);
-  }
-
   // Accepts validated metadata so the base can safely read the raw prefix.
   ALPRDEncoding(
       velox::memory::MemoryPool& pool,
       std::string_view data,
-      const Encoding::Options& options,
-      const Metadata& metadata)
+      const Metadata& metadata,
+      const Encoding::Options& options)
       : TypedEncoding<T, physicalType>(pool, data, options),
         metadata_(metadata),
         exceptionPositions_(&pool),

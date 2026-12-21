@@ -27,7 +27,6 @@
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/NullableEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
-#include "velox/dwio/nimble/encodings/legacy/EncodingTrait.h"
 #include "velox/dwio/nimble/index/ChunkStatsGroup.h"
 #include "velox/dwio/nimble/selective/NimbleData.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
@@ -62,27 +61,40 @@ class ChunkedDecoder {
       bool decodeValuesWithNulls,
       const EncodingFactory* encodingFactory,
       velox::memory::MemoryPool* pool,
-      bool stringDecoderZeroCopy = false,
       velox::dwio::common::DecodingStats* decodingStats = nullptr,
       DictionaryAlphabetLoader dictionaryAlphabetLoader = nullptr,
       bool dictionaryAwareReads = false,
       bool scanFastPath = false)
-      : input_{std::move(input)},
-        pool_{pool},
+      : pool_{pool},
         decodeValuesWithNulls_{decodeValuesWithNulls},
         encodingFactory_(encodingFactory),
-        stringDecoderZeroCopy_{stringDecoderZeroCopy},
         dictionaryAwareReads_{dictionaryAwareReads},
         scanFastPath_{scanFastPath},
+        decodingStats_{decodingStats},
+        input_{std::move(input)},
         streamIndex_{std::move(streamIndex)},
         streamRowCount_{
             streamIndex_ ? std::optional<uint32_t>(streamIndex_->rowCount())
                          : std::nullopt},
-        decodingStats_{decodingStats},
         dictionaryAlphabetLoader_{std::move(dictionaryAlphabetLoader)} {
     NIMBLE_CHECK_NOT_NULL(input_);
     NIMBLE_CHECK_NOT_NULL(encodingFactory_);
   }
+
+  /// Points this decoder at another stream, such as the same column's stream
+  /// in the next stripe, and drops all state of the current stream. Keeps the
+  /// buffers it allocated, so decoding the new stream can reuse them.
+  void rebindStream(
+      std::unique_ptr<velox::dwio::common::SeekableInputStream> input,
+      std::shared_ptr<index::StreamIndex> streamIndex,
+      DictionaryAlphabetLoader dictionaryAlphabetLoader);
+
+  /// Drops the stream this decoder reads and all its state, and keeps the
+  /// buffers it allocated, so that a decoder kept for a later rebindStream()
+  /// keeps none of the stream's data alive. The decoder cannot decode until
+  /// rebindStream() gives it another stream. Does nothing on a decoder that is
+  /// already unbound.
+  void unbindStream();
 
   /// Skips non-null values. The optional onChunkBoundary callback is invoked
   /// whenever the skip crosses into a new chunk. This allows callers (e.g.,
@@ -129,9 +141,6 @@ class ChunkedDecoder {
       DecoderVisitor& visitor,
       velox::vector_size_t readOffset = 0,
       const SaveStringBufferCallback& saveStringBuffersFn = nullptr) {
-    NIMBLE_CHECK(
-        readOffset == 0 || stringDecoderZeroCopy_,
-        "readOffset is only valid for dict→flat encoding fallback reads");
     // The visitor always carries the complete output row set. When a read is
     // resumed mid-range (readOffset > 0 — e.g. the dict→flat abandon-dictionary
     // fallback), the caller advances the visitor's rowIndex past the
@@ -159,7 +168,7 @@ class ChunkedDecoder {
     // reading, where each chunk we need to align the result nulls to byte
     // boundary then shift.
     params.prepareResultNulls = [&resultNullsPrepared, &visitor, &rows] {
-      if (FOLLY_UNLIKELY(!resultNullsPrepared)) {
+      if (!resultNullsPrepared) [[unlikely]] {
         // Pass the real read-range null state so prepareNulls short-circuits
         // (no allocate/clear) when the range carries no nulls. Only mark the
         // buffer prepared when prepareNulls actually allocated it: on a
@@ -184,7 +193,7 @@ class ChunkedDecoder {
               .inMap() == nulls->template as<uint64_t>()) {
         params.makeReaderNulls =
             [&readerNullsMade, &nulls, pool = pool_]() mutable {
-              if (FOLLY_UNLIKELY(!readerNullsMade)) {
+              if (!readerNullsMade) [[unlikely]] {
                 nulls = velox::AlignedBuffer::copy(pool, nulls);
                 readerNullsMade = true;
               }
@@ -200,7 +209,7 @@ class ChunkedDecoder {
           visitor, nulls->template as<uint64_t>(), params, saveStringBuffersFn);
     } else {
       params.makeReaderNulls = [&readerNullsMade, this, numRows, &visitor] {
-        if (FOLLY_UNLIKELY(!readerNullsMade)) {
+        if (!readerNullsMade) [[unlikely]] {
           auto& nulls = visitor.reader().nullsInReadRange();
           if (!nulls) {
             nulls = velox::AlignedBuffer::allocate<bool>(
@@ -247,7 +256,7 @@ class ChunkedDecoder {
       uint32_t offset{0};
       uint32_t endOffset{0};
       for (int64_t i = 0; i < totalNumValues;) {
-        if (FOLLY_UNLIKELY(remainingValues_ == 0)) {
+        if (remainingValues_ == 0) [[unlikely]] {
           loadNextChunk();
         }
 
@@ -270,7 +279,7 @@ class ChunkedDecoder {
       }
     } else {
       for (int64_t i = 0; i < totalNumValues;) {
-        if (FOLLY_UNLIKELY(remainingValues_ == 0)) {
+        if (remainingValues_ == 0) [[unlikely]] {
           loadNextChunk();
         }
 
@@ -289,7 +298,9 @@ class ChunkedDecoder {
   /// A temporary solution to estimate row size before column statistics are
   /// implemented.  This is based on the first chunk so is only accurate when
   /// there is a single chunk in the stripe, or all the first chunks of all
-  /// streams are aligned at the same row count (unlikely).
+  /// streams are aligned at the same row count (unlikely). It reads a chunk
+  /// header only before anything is read or skipped, and returns its last value
+  /// after that.
   ///
   /// TODO: Remove after column statistics are added.
   std::optional<size_t> estimateRowCount() const;
@@ -342,16 +353,14 @@ class ChunkedDecoder {
   // non-nulls across chunk boundaries and produces incorrect index reads.
   //
   // Returns true if all requested rows were consumed. Returns false if
-  // reading stopped early at a chunk boundary (the callback returned false);
-  // in that case it advances the reader's readOffset_ to the boundary so the
-  // flat encoding fallback resumes the decode there.
+  // reading stopped early at a chunk (the callback returned false); in that
+  // case it advances the reader's readOffset_ to where the read stopped, the
+  // chunk boundary or the kept row a jump landed on, so the flat encoding
+  // fallback resumes the decode there.
   template <typename T, typename DictionaryVisitor>
   bool readDictionaryIndices(
       DictionaryVisitor& visitor,
       const ChunkBoundaryCallback& onChunkBoundary) {
-    NIMBLE_CHECK(
-        stringDecoderZeroCopy_,
-        "Dictionary indices reading requires non-legacy encoding path");
     NIMBLE_CHECK_NOT_NULL(encoding_);
 
     const velox::RowSet rows(visitor.rows(), visitor.numRows());
@@ -362,7 +371,7 @@ class ChunkedDecoder {
     // reading, where each chunk we need to align the result nulls to byte
     // boundary then shift.
     params.prepareResultNulls = [&resultNullsPrepared, &visitor, &rows] {
-      if (FOLLY_UNLIKELY(!resultNullsPrepared)) {
+      if (!resultNullsPrepared) [[unlikely]] {
         // Pass the real read-range null state so prepareNulls short-circuits
         // (no allocate/clear) when the range carries no nulls. Only mark the
         // buffer prepared when prepareNulls actually allocated it: on a
@@ -387,7 +396,7 @@ class ChunkedDecoder {
               .inMap() == nulls->template as<uint64_t>()) {
         params.makeReaderNulls =
             [&readerNullsMade, &nulls, pool = pool_]() mutable {
-              if (FOLLY_UNLIKELY(!readerNullsMade)) {
+              if (!readerNullsMade) [[unlikely]] {
                 nulls = velox::AlignedBuffer::copy(pool, nulls);
                 readerNullsMade = true;
               }
@@ -404,7 +413,7 @@ class ChunkedDecoder {
     } else {
       const auto numRows = visitor.numRows();
       params.makeReaderNulls = [&readerNullsMade, this, numRows, &visitor] {
-        if (FOLLY_UNLIKELY(!readerNullsMade)) {
+        if (!readerNullsMade) [[unlikely]] {
           auto& nulls = visitor.reader().nullsInReadRange();
           if (!nulls) {
             nulls = velox::AlignedBuffer::allocate<bool>(
@@ -446,9 +455,7 @@ class ChunkedDecoder {
 
     std::vector<velox::BufferPtr> stringBuffers;
     SCOPE_EXIT {
-      if (stringDecoderZeroCopy_) {
-        visitor.reader().setStringBuffers(std::move(stringBuffers));
-      }
+      visitor.reader().setStringBuffers(std::move(stringBuffers));
     };
 
     // For kHasNulls, count the value-stream rows this read will consume, once
@@ -494,7 +501,17 @@ class ChunkedDecoder {
       // + refresh scan state) or to abandon to the flat fallback when the next
       // chunk is not dictionary-compatible. Hoisting the load here gives those
       // a clean seam.
-      if (FOLLY_UNLIKELY(remainingValues_ == 0)) {
+      if (remainingValues_ == 0) [[unlikely]] {
+        // Jumps to the chunk holding the next row, so the load below opens it
+        // instead of the next chunk. The chunk left behind was read in an
+        // earlier pass, so its string buffers are already kept.
+        if constexpr (!V::dense) {
+          const auto numSkipped =
+              skipToNextRowChunk<kHasNulls>(visitor, nulls, params);
+          if constexpr (kHasNulls) {
+            remainingValues -= numSkipped;
+          }
+        }
         // With nulls, load only if a value-stream row still remains; without a
         // null bitmap every remaining row is a value, so always load (as the
         // flat !kHasNulls path does).
@@ -564,12 +581,10 @@ class ChunkedDecoder {
         remainingValues -= numNonNulls;
       }
 
-      if (stringDecoderZeroCopy_) {
-        stringBuffers.reserve(
-            stringBuffers.size() + currentStringBuffers_.size());
-        for (const auto& buf : currentStringBuffers_) {
-          stringBuffers.emplace_back(buf);
-        }
+      stringBuffers.reserve(
+          stringBuffers.size() + currentStringBuffers_.size());
+      for (const auto& buf : currentStringBuffers_) {
+        stringBuffers.emplace_back(buf);
       }
     }
     return true;
@@ -588,7 +603,7 @@ class ChunkedDecoder {
       word &= mask;
     }
     auto c = __builtin_popcountll(word);
-    if (FOLLY_UNLIKELY(c > 0 && remainingValues_ == 0)) {
+    if (c > 0 && remainingValues_ == 0) [[unlikely]] {
       loadNextChunk();
     }
     if (c == 0 || numNonNulls + c < remainingValues_) {
@@ -731,21 +746,49 @@ class ChunkedDecoder {
     }
   }
 
-  // Selects the encoding trait based on stringDecoderZeroCopy_ and
-  // forwards to the fully-monomorphic readWithVisitorImpl.
+  // If the next row 'visitor' reads is past the current chunk, jumps to the
+  // destination chunk with the stream index, so the chunks in between are never
+  // loaded.
+  // Returns the number of values skipped.
+  template <bool kHasNulls, typename V>
+  int64_t skipToNextRowChunk(
+      const V& visitor,
+      const uint64_t* nulls,
+      ReadWithVisitorParams& params) {
+    if (streamIndex_ == nullptr) {
+      return 0;
+    }
+    const auto nextRow = visitor.rowAt(visitor.rowIndex());
+    // Already at the next row: nothing to skip.
+    if (nextRow <= params.numScanned) {
+      NIMBLE_CHECK_EQ(nextRow, params.numScanned);
+      return 0;
+    }
+    const int64_t rowsToSkip = nextRow - params.numScanned;
+    // Rows with a null parent or an absent flat-map key have no row in this
+    // stream.
+    const int64_t streamRowsToSkip = kHasNulls
+        ? static_cast<int64_t>(
+              velox::bits::countNonNulls(nulls, params.numScanned, nextRow))
+        : rowsToSkip;
+    // No jump: nothing to skip, or the skip stays within the current chunk.
+    if (streamRowsToSkip == 0 || streamRowsToSkip < remainingValues_) {
+      return 0;
+    }
+    skipWithIndex(streamRowsToSkip, kNoopAtChunkBoundary);
+    params.numScanned = nextRow;
+    return streamRowsToSkip;
+  }
+
+  // Forwards to the fully-monomorphic readWithVisitorImpl.
   template <bool kHasNulls, typename V>
   void dispatchReadWithVisitorImpl(
       V& visitor,
       const uint64_t* nulls,
       ReadWithVisitorParams& params,
       const SaveStringBufferCallback& saveStringBuffersFn) {
-    if (stringDecoderZeroCopy_) {
-      readWithVisitorImpl<kHasNulls, DefaultEncodingTrait>(
-          visitor, nulls, params, saveStringBuffersFn);
-    } else {
-      readWithVisitorImpl<kHasNulls, legacy::LegacyEncodingTrait>(
-          visitor, nulls, params, saveStringBuffersFn);
-    }
+    readWithVisitorImpl<kHasNulls, DefaultEncodingTrait>(
+        visitor, nulls, params, saveStringBuffersFn);
   }
 
   template <bool kHasNulls, typename EncodingTrait, typename V>
@@ -761,8 +804,11 @@ class ChunkedDecoder {
     std::vector<velox::BufferPtr> stringBuffers;
 
     while (visitor.rowIndex() < numRows) {
+      if constexpr (!V::dense) {
+        skipToNextRowChunk<kHasNulls>(visitor, nulls, params);
+      }
       if constexpr (!kHasNulls) {
-        if (FOLLY_UNLIKELY(remainingValues_ == 0)) {
+        if (remainingValues_ == 0) [[unlikely]] {
           loadNextChunk();
         }
       }
@@ -782,11 +828,15 @@ class ChunkedDecoder {
           EncodingTrait::callReadWithVisitor(*encoding_, visitor, params);
           // Some encodings (e.g., Constant via readWithVisitorSlow) do not
           // update numValues when DropValues (filter-only) is used. Sync
-          // numValues with outputRows so that subsequent chunks whose
-          // encodings (e.g., RLE bulkScan) use numValues as a base for
-          // setNumRows do not truncate outputRows.
+          // numValues with numRows(), the recorded output rows, so that
+          // subsequent chunks whose encodings (e.g., RLE bulkScan) use
+          // numValues as a base for setNumRows do not truncate outputRows.
+          // The next chunk also decodes its scratch values at numValues, so
+          // numValues must stay within the rows read so far. Without a row
+          // filter (e.g., AlwaysTrue), no output rows are recorded and
+          // numValues is 0.
           if constexpr (V::kFilterOnly) {
-            visitor.reader().setNumValues(visitor.reader().outputRows().size());
+            visitor.reader().setNumValues(visitor.reader().numRows());
           }
         } else if (!visitor.allowNulls()) {
           visitor.setRowIndex(endRowIndex);
@@ -824,19 +874,18 @@ class ChunkedDecoder {
     }
 
     // Flush accumulated string buffers to the reader.
-    if (stringDecoderZeroCopy_) {
-      if (saveStringBuffersFn) {
-        saveStringBuffersFn(std::move(stringBuffers));
-      } else {
-        visitor.reader().setStringBuffers(std::move(stringBuffers));
-      }
+    if (saveStringBuffersFn) {
+      saveStringBuffersFn(std::move(stringBuffers));
+    } else {
+      visitor.reader().setStringBuffers(std::move(stringBuffers));
     }
   }
 
-  // Returns true if the input stream has at least one more chunk header
-  // available, indicating that loadNextChunk() can be called.
+  // Returns true if loadNextChunk() can be called:
+  // - a skip left a chunk to open, or
+  // - the input stream has at least one more chunk header available.
   bool hasMoreChunks() {
-    return ensureInput(kChunkHeaderSize);
+    return hasLazyChunkSeek_ || ensureInput(kChunkHeaderSize);
   }
 
   // Ensures that the input buffer has at least 'size' bytes available for
@@ -850,13 +899,24 @@ class ChunkedDecoder {
   // TODO: remove with row size estimate hacks.
   bool ensureInputIncremental_hack(int size, const char*& pos);
 
-  // Loads the next chunk from the input stream and creates a new encoding.
+  // Loads a chunk and creates a new encoding:
+  // - If hasLazyChunkSeek_ is set, loadLazySeekChunk() loads the chunk holding
+  //   rowPosition_ and skips to it.
+  // - Otherwise, loads the next chunk from the input stream.
   //
   // @param onChunkLoaded Callback invoked after loading. Returns true to
   //   continue reading, false to stop (e.g., the new chunk is not
   //   dictionary-compatible). Defaults to kNoopAtChunkBoundary.
   bool loadNextChunk(
       const ChunkBoundaryCallback& onChunkLoaded = kNoopAtChunkBoundary);
+
+  // Seeks with the stream index to the chunk holding rowPosition_, loads it
+  // and skips to rowPosition_ in it, then returns the result of
+  // 'onChunkLoaded'.
+  bool loadLazySeekChunk(const ChunkBoundaryCallback& onChunkLoaded);
+
+  // Drops the open chunk: its encoding and the buffers its values point into.
+  void dropChunk();
 
   void prepareInputBuffer(int32_t size);
 
@@ -889,6 +949,9 @@ class ChunkedDecoder {
         streamRowCount_.value_or(std::numeric_limits<uint32_t>::max()));
   }
 
+  // Skips with the stream index.
+  // - A skip into another chunk only records the target row.
+  // - The next loadNextChunk() looks that chunk up and opens it.
   void skipWithIndex(
       int64_t numValues,
       const ChunkBoundaryCallback& onChunkBoundary);
@@ -908,20 +971,25 @@ class ChunkedDecoder {
         dictionaryAlphabetLoader_ != nullptr;
   }
 
-  const std::unique_ptr<velox::dwio::common::SeekableInputStream> input_;
   velox::memory::MemoryPool* const pool_;
   // When true, decode nullable values (for array/map length streams that
   // encode nulls alongside values). When false, decode values without nulls
   // (standard case for scalar types).
   const bool decodeValuesWithNulls_;
   const EncodingFactory* const encodingFactory_;
-  const bool stringDecoderZeroCopy_{false};
   const bool dictionaryAwareReads_{false};
   const bool scanFastPath_{false};
+
+  // Per-column decoding statistics. Owned by SplitStats; valid for
+  // the lifetime of this decoder.
+  velox::dwio::common::DecodingStats* const decodingStats_{nullptr};
+
+  // --- Stream state (dropped by unbindStream()) ---
+  std::unique_ptr<velox::dwio::common::SeekableInputStream> input_;
   // Optional stream index for accelerating skip operations
-  const std::shared_ptr<index::StreamIndex> streamIndex_;
+  std::shared_ptr<index::StreamIndex> streamIndex_;
   // Total row count in the stream, set from stream index if available.
-  const std::optional<uint32_t> streamRowCount_;
+  std::optional<uint32_t> streamRowCount_;
 
   // Pointer to the current position in the input buffer.
   // Points to the next byte to be read from the stream.
@@ -931,6 +999,8 @@ class ChunkedDecoder {
   velox::BufferPtr inputBuffer_;
   velox::BufferPtr decompressed_;
   velox::BufferPtr nullableValues_;
+  // Nulls that nextIndices() decodes and drops, kept to reuse the buffer.
+  velox::BufferPtr indicesNulls_;
   std::vector<velox::BufferPtr> currentStringBuffers_;
 
   std::unique_ptr<Encoding> encoding_;
@@ -940,10 +1010,9 @@ class ChunkedDecoder {
 
   // Tracks the current row position in the stream.
   uint32_t rowPosition_{0};
+  // Set when a skip lands in a chunk but hasn't loaded it yet.
+  bool hasLazyChunkSeek_{false};
 
-  // Per-column decoding statistics. Owned by SplitStats; valid for
-  // the lifetime of this decoder.
-  velox::dwio::common::DecodingStats* const decodingStats_{nullptr};
   // Lazily resolves the alphabet bound to this stream. Reset after
   // dictionaryAlphabet_ is loaded.
   DictionaryAlphabetLoader dictionaryAlphabetLoader_;

@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/wave/exec/WaveDriver.h"
+#include <folly/container/F14Set.h>
 #include <iostream>
 #include "velox/common/process/TraceContext.h"
 #include "velox/common/testutil/TestValue.h"
@@ -22,11 +23,6 @@
 #include "velox/experimental/wave/exec/Instruction.h"
 #include "velox/experimental/wave/exec/ToWave.h"
 #include "velox/experimental/wave/exec/WaveOperator.h"
-
-DEFINE_int32(
-    max_streams_per_driver,
-    4,
-    "Number of parallel Cuda streams per CPU thread");
 
 namespace facebook::velox::wave {
 
@@ -300,6 +296,7 @@ WaveDriver::WaveDriver(
     std::shared_ptr<GpuArena> arena,
     std::vector<std::unique_ptr<WaveOperator>> waveOperators,
     std::vector<OperandId> resultOrder,
+    std::vector<std::pair<int32_t, Variant>> constantResults,
     std::shared_ptr<WaveRuntimeObjects> runtime)
     : exec::SourceOperator(
           driverCtx,
@@ -310,6 +307,7 @@ WaveDriver::WaveDriver(
       barrier_(WaveBarrier::get(driverCtx->task->taskId(), 0, operatorId)),
       arena_(std::move(arena)),
       resultOrder_(std::move(resultOrder)),
+      constantResults_(std::move(constantResults)),
       runtime_(std::move(runtime)),
       subfields_(runtime_->subfields),
       operands_(runtime_->operands),
@@ -329,6 +327,9 @@ WaveDriver::WaveDriver(
   // True unless ends with repartitioning.
   pipelines_.back().makesHostResult = true;
   pipelines_.front().canAdvance = true;
+  for (auto& pipeline : pipelines_) {
+    pipeline.finishFrom = static_cast<int32_t>(pipeline.operators.size()) - 1;
+  }
 }
 
 bool WaveDriver::shouldYield(exec::StopReason taskStopReason) const {
@@ -347,6 +348,30 @@ RowVectorPtr WaveDriver::getOutput() {
   barrier_->enter();
   getOutputWatch_.reset();
   [[maybe_unused]] auto guard = folly::makeGuard([&]() { barrier_->leave(); });
+  auto result = advancePipelines();
+  try {
+    waitForKernelsOnSharedState();
+  } catch (const std::exception&) {
+    setError();
+    throw;
+  }
+  return result;
+}
+
+void WaveDriver::waitForKernelsOnSharedState() {
+  if (barrier_->stateMap().states.empty()) {
+    return;
+  }
+  for (auto& pipeline : pipelines_) {
+    // A pipeline that returns batches does not update the shared state, and
+    // its arrived streams must go through makeResult().
+    if (!pipeline.makesHostResult) {
+      waitForArrival(pipeline);
+    }
+  }
+}
+
+RowVectorPtr WaveDriver::advancePipelines() {
   int32_t last = pipelines_.size() - 1;
   try {
     for (int32_t i = last; i >= 0; --i) {
@@ -366,6 +391,8 @@ RowVectorPtr WaveDriver::getOutput() {
               break;
             }
           }
+          // Pipeline 'i' has a full sink for 'i + 1' to consume.
+          resetPipeline(i + 1);
           pipelines_[i + 1].canAdvance = true;
           i += 2;
           break;
@@ -374,6 +401,7 @@ RowVectorPtr WaveDriver::getOutput() {
           if (i == 0 || pipelines_[i].noMoreInput) {
             flush(i);
             if (i < last) {
+              resetPipeline(i + 1);
               pipelines_[i + 1].noMoreInput = true;
               pipelines_[i + 1].canAdvance = true;
               i += 2;
@@ -435,8 +463,9 @@ bool WaveDriver::maybeWaitForPeers() {
 }
 
 void WaveDriver::flush(int32_t pipelineIdx) {
-  //
-  ;
+  auto& pipeline = pipelines_[pipelineIdx];
+  VELOX_CHECK_LT(pipeline.finishFrom, 0);
+  VELOX_CHECK(pipeline.parked.empty());
 }
 
 void WaveDriver::pipelineFinished(int32_t pipelineIdx) {
@@ -447,6 +476,7 @@ void WaveDriver::pipelineFinished(int32_t pipelineIdx) {
   for (auto i = 0; i < pipeline.operators.size(); ++i) {
     pipeline.operators[i]->pipelineFinished(*pipeline.finished[0]);
   }
+  pipeline.finishCalled = true;
 }
 
 namespace {
@@ -463,10 +493,106 @@ void moveTo(
 }
 
 void interpretError(const KernelError* error) {
-  auto string = waveRegistry().message(error->messageEnum);
+  auto string = waveRegistry().message(
+      static_cast<int32_t>(error->errorKey & 0xffffffff));
   VELOX_USER_FAIL(string);
 }
 } // namespace
+
+bool WaveDriver::startFinish(Pipeline& pipeline) {
+  VELOX_CHECK(!pipeline.finished.empty());
+  VELOX_CHECK_LT(pipeline.finishFrom, pipeline.operators.size());
+  for (; pipeline.finishFrom >= 0; --pipeline.finishFrom) {
+    auto advance =
+        pipeline.operators[pipeline.finishFrom]->finish(*pipeline.finished[0]);
+    if (advance.empty()) {
+      continue;
+    }
+    auto streamIdx = static_cast<int32_t>(pipeline.arrived.size());
+    moveTo(pipeline.finished, 0, pipeline.arrived);
+    if (maybePark(pipeline, streamIdx, pipeline.finishFrom, advance)) {
+      return true;
+    }
+    prepareAdvance(
+        pipeline, *pipeline.arrived[streamIdx], pipeline.finishFrom, advance);
+    runOperators(
+        pipeline,
+        *pipeline.arrived[streamIdx],
+        pipeline.finishFrom,
+        advance[0].numRows);
+    moveTo(pipeline.arrived, streamIdx, pipeline.running, true);
+    return true;
+  }
+  return false;
+}
+
+bool WaveDriver::maybePark(
+    Pipeline& pipeline,
+    int32_t streamIdx,
+    int32_t operatorIdx,
+    std::vector<AdvanceResult>& advance) {
+  bool sinkFull = false;
+  for (auto& result : advance) {
+    sinkFull |= result.sinkFull;
+  }
+  if (!sinkFull) {
+    return false;
+  }
+  VELOX_CHECK_LT(streamIdx, pipeline.arrived.size());
+  TR(pipeline.arrived[streamIdx], "parked");
+  pipeline.parked.push_back(
+      {std::move(pipeline.arrived[streamIdx]), operatorIdx, advance});
+  pipeline.arrived.erase(pipeline.arrived.begin() + streamIdx);
+  return true;
+}
+
+void WaveDriver::resumeParked(Pipeline& pipeline) {
+  // The sink is shared by the streams of the WaveDriver, so it is reset once.
+  folly::F14FastSet<OperatorState*> resetStates;
+  for (auto& parked : pipeline.parked) {
+    for (auto& advance : parked.advance) {
+      if (advance.sinkFull) {
+        auto* state = static_cast<OperatorState*>(advance.reason);
+        VELOX_CHECK_NOT_NULL(state);
+        if (resetStates.insert(state).second) {
+          state->resetSink();
+        }
+        advance.sinkFull = false;
+      }
+    }
+  }
+  auto parkedStreams = std::move(pipeline.parked);
+  pipeline.parked.clear();
+  for (auto& parked : parkedStreams) {
+    TR(parked.stream, "resumed");
+    if (parked.advance[0].numRows == 0) {
+      // Parked by finish(). There is nothing to continue.
+      pipeline.finished.push_back(std::move(parked.stream));
+      continue;
+    }
+    prepareAdvance(
+        pipeline, *parked.stream, parked.operatorIdx, parked.advance);
+    runOperators(
+        pipeline,
+        *parked.stream,
+        parked.operatorIdx,
+        parked.advance[0].numRows);
+    pipeline.running.push_back(std::move(parked.stream));
+  }
+}
+
+void WaveDriver::resetPipeline(int32_t pipelineIdx) {
+  auto& pipeline = pipelines_[pipelineIdx];
+  VELOX_CHECK(pipeline.running.empty());
+  VELOX_CHECK(pipeline.arrived.empty());
+  VELOX_CHECK(pipeline.parked.empty());
+  VELOX_CHECK(!pipeline.finishCalled);
+  // The streams of a round are at end. The next round starts with new
+  // streams, which have no launch state from the previous round.
+  pipeline.finished.clear();
+  pipeline.flushRequested = false;
+  pipeline.finishFrom = static_cast<int32_t>(pipeline.operators.size()) - 1;
+}
 
 exec::BlockingReason WaveDriver::processArrived(Pipeline& pipeline) {
   for (auto streamIdx = 0; streamIdx < pipeline.arrived.size(); ++streamIdx) {
@@ -480,6 +606,10 @@ exec::BlockingReason WaveDriver::processArrived(Pipeline& pipeline) {
       auto advance =
           pipeline.operators[i]->canAdvance(*pipeline.arrived[streamIdx]);
       if (!advance.empty()) {
+        if (maybePark(pipeline, streamIdx, i, advance)) {
+          continued = true;
+          break;
+        }
         prepareAdvance(pipeline, *pipeline.arrived[streamIdx], i, advance);
 
         runOperators(
@@ -525,7 +655,17 @@ void WaveDriver::prepareAdvance(
       VELOX_CHECK_NOT_NULL(driversToken);
       exclusiveIndex = i;
     } else if (advance.syncStreams) {
+      // The other streams of the WaveDriver are stopped. The caller is one of
+      // 'pipeline.arrived'.
       waitForArrival(pipeline);
+      std::vector<WaveStream*> otherStreams;
+      for (auto& other : pipeline.arrived) {
+        if (other.get() != &stream) {
+          otherStreams.push_back(other.get());
+        }
+      }
+      VELOX_CHECK_LT(from, pipeline.operators.size());
+      pipeline.operators[from]->callUpdateStatus(stream, otherStreams, advance);
     } else {
       // No sync, like adding memory to string pool for func.
       std::vector<WaveStream*> empty;
@@ -559,7 +699,15 @@ void WaveDriver::runOperators(
   // transfer, then in parallel state after first kernel launch.
   ++stream.stats().numWaves;
   stream.setState(WaveStream::State::kHost);
+  // Kernels of the wave run unless a variable length call fails.
+  stream.clearRetryPending();
   for (auto i = from; i < pipeline.operators.size(); ++i) {
+    // Only generated kernels skip themselves after a failed variable length
+    // call earlier in the wave. Operators that queue other kernels are
+    // sources, which come first.
+    VELOX_CHECK(
+        i == from || !pipeline.operators[i]->isSource(),
+        "A source must be the first operator of a wave");
     pipeline.operators[i]->schedule(stream, numRows);
   }
   stream.resultToHost();
@@ -629,21 +777,34 @@ Advance WaveDriver::advance(int pipelineIdx) {
       return Advance::kBlocked;
     }
 
-    if (pipeline.sinkFull) {
-      pipeline.sinkFull = false;
-      for (auto i = 0; i < pipeline.arrived.size(); ++i) {
-        pipeline.arrived[i]->resetSink();
-      }
+    if (pipeline.flushRequested) {
+      // The next pipeline has consumed the full sink.
+      pipeline.flushRequested = false;
+      resumeParked(pipeline);
     }
     blockingReason_ = processArrived(pipeline);
     if (blockingReason_ != exec::BlockingReason::kNotBlocked) {
       totalWaitLoops += waitLoops;
       return Advance::kBlocked;
     }
-    if (pipeline.running.empty() && pipeline.arrived.empty() &&
-        !pipeline.finished.empty()) {
-      totalWaitLoops += waitLoops;
-      return Advance::kFinished;
+    if (pipeline.running.empty() && pipeline.arrived.empty()) {
+      if (!pipeline.parked.empty()) {
+        // All streams have stopped at the full sink. The next pipeline
+        // consumes it before they continue.
+        pipeline.flushRequested = true;
+        ++numSinkFlushes_;
+        totalWaitLoops += waitLoops;
+        waveStats_.waitTime.micros += waitUs;
+        return Advance::kResult;
+      }
+      if (!pipeline.finished.empty()) {
+        if ((pipelineIdx == 0 || pipeline.noMoreInput) &&
+            startFinish(pipeline)) {
+          continue;
+        }
+        totalWaitLoops += waitLoops;
+        return Advance::kFinished;
+      }
     }
     auto& op = *pipeline.operators.back();
     auto& lastSet = op.syncSet();
@@ -663,7 +824,14 @@ Advance WaveDriver::advance(int pipelineIdx) {
         arrived->throwIfError(interpretError);
         TR(pipeline.running[i], "arrived");
         moveTo(pipeline.running, i, pipeline.arrived);
-        if (pipeline.makesHostResult) {
+        bool anyRetry = false;
+        for (auto& pipelineOp : pipeline.operators) {
+          anyRetry |= pipelineOp->needsRetry(*arrived);
+        }
+        if (anyRetry) {
+          // The results are complete after the retry.
+          --i;
+        } else if (pipeline.makesHostResult) {
           result_ = makeResult(*arrived, lastSet);
           if (result_ && result_->size() != 0) {
             totalWaitLoops += waitLoops;
@@ -671,12 +839,6 @@ Advance WaveDriver::advance(int pipelineIdx) {
             return Advance::kResult;
           }
           --i;
-        } else if (arrived->isSinkFull()) {
-          pipeline.sinkFull = true;
-          waitForArrival(pipeline);
-          totalWaitLoops += waitLoops;
-          waveStats_.waitTime.micros += waitUs;
-          return Advance::kResult;
         }
       } else if (!isWaiting) {
         waitingSince = WaveTime::getMicro();
@@ -685,7 +847,8 @@ Advance WaveDriver::advance(int pipelineIdx) {
         ++waitLoops;
       }
     }
-    if (pipeline.finished.empty() &&
+    // No new input while streams wait for a full sink to be consumed.
+    if (pipeline.finished.empty() && pipeline.parked.empty() &&
         pipeline.running.size() + pipeline.arrived.size() <
             FLAGS_max_streams_per_driver) {
       // Ordinal of WaveStream across this pipeline across all parallel
@@ -697,6 +860,7 @@ Advance WaveDriver::advance(int pipelineIdx) {
           *deviceArena_,
           &operands(),
           &barrier_->stateMap(),
+          &driverStateMap_,
           pipeline.operators[0]->instructionStatus(),
           streamId);
       TR(stream, "created");
@@ -710,13 +874,36 @@ RowVectorPtr WaveDriver::makeResult(
     WaveStream& stream,
     const OperandSet& lastSet) {
   auto& last = *pipelines_.back().operators.back();
-  auto& rowType = last.outputType();
+  // The plan's output type. The last Wave operator may produce fewer columns,
+  // e.g. a scan whose struct fields are projected without a kernel.
+  auto& rowType = outputType_;
   auto operatorId = last.operatorId();
-  std::vector<VectorPtr> children(rowType->size());
+  std::vector<bool> isConstant(resultOrder_.size(), false);
+  for (const auto& [index, value] : constantResults_) {
+    isConstant[index] = true;
+  }
+  std::vector<OperandId> computed;
+  for (auto i = 0; i < resultOrder_.size(); ++i) {
+    if (!isConstant[i]) {
+      computed.push_back(resultOrder_[i]);
+    }
+  }
+  std::vector<VectorPtr> computedChildren(computed.size());
   int32_t numRows = stream.getOutput(
-      operatorId, *operatorCtx_->pool(), resultOrder_, children.data());
+      operatorId, *operatorCtx_->pool(), computed, computedChildren.data());
   if (last.isSink()) {
     return nullptr;
+  }
+  std::vector<VectorPtr> children(rowType->size());
+  int32_t computedIdx = 0;
+  for (auto i = 0; i < resultOrder_.size(); ++i) {
+    if (!isConstant[i]) {
+      children[i] = std::move(computedChildren[computedIdx++]);
+    }
+  }
+  for (const auto& [index, value] : constantResults_) {
+    children[index] = BaseVector::createConstant(
+        rowType->childAt(index), value, numRows, operatorCtx_->pool());
   }
   auto result = std::make_shared<RowVector>(
       operatorCtx_->pool(),
@@ -791,6 +978,8 @@ void WaveDriver::updateStats() {
   lockedStats->addRuntimeStat(
       "wave.numSync", RuntimeCounter(waveStats_.numSync));
   lockedStats->addRuntimeStat(
+      "wave.numSinkFlushes", RuntimeCounter(numSinkFlushes_));
+  lockedStats->addRuntimeStat(
       "wave.bytesToDevice",
       RuntimeCounter(waveStats_.bytesToDevice, RuntimeCounter::Unit::kBytes));
   lockedStats->addRuntimeStat(
@@ -813,6 +1002,15 @@ void WaveDriver::updateStats() {
       "wave.stagingNanos",
       RuntimeCounter(
           waveStats_.stagingTime.micros * 1000, RuntimeCounter::Unit::kNanos));
+  lockedStats->addRuntimeStat(
+      "wave.numReaderKernels", RuntimeCounter(waveStats_.numReaderKernels));
+  lockedStats->addRuntimeStat(
+      "wave.numNewReaderKernels",
+      RuntimeCounter(waveStats_.numNewReaderKernels));
+  lockedStats->addRuntimeStat(
+      "wave.readerLaunchNanos",
+      RuntimeCounter(
+          waveStats_.readerLaunchMicros * 1000, RuntimeCounter::Unit::kNanos));
   if (FLAGS_wave_transfer_timing) {
     lockedStats->addRuntimeStat(
         "wave.transferWaitNanos",

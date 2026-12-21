@@ -193,6 +193,12 @@ option(
 )
 option(VELOX_SIMDJSON_SKIPUTF8VALIDATION "Skip simdjson utf8 validation in JSON parsing" OFF)
 option(VELOX_ENABLE_FAISS "Build faiss vector search support" OFF)
+option(
+  VELOX_ENABLE_FAISS_GPU
+  "Build faiss GPU indexes backed by cuVS. Requires VELOX_ENABLE_CUDF."
+  OFF
+)
+option(VELOX_ENABLE_PYTHON_CALL "Build the operator that runs Python functions" OFF)
 option(VELOX_ENABLE_TORCHWAVE "Build TorchWave experimental subsystem." OFF)
 option(VELOX_ENABLE_CXL "Build CXL experimental memory subsystem (Linux only)." OFF)
 
@@ -243,10 +249,37 @@ endif()
 
 if(VELOX_ENABLE_TORCHWAVE)
   set(VELOX_ENABLE_WAVE ON)
-  if(DEFINED ENV{TORCH_DIR})
-    list(APPEND CMAKE_PREFIX_PATH "$ENV{TORCH_DIR}")
+  # TORCH_DIR is a hint for Torch only. On CMAKE_PREFIX_PATH it would also
+  # resolve other packages, e.g. protobuf, to the copies libtorch bundles,
+  # whose headers (fmt among them) would then shadow Velox's.
+  # Torch's CMake adds code for the GPUs in TORCH_CUDA_ARCH_LIST to every CUDA
+  # compile, by default down to sm_50, below the 7.0 Wave needs. Use the
+  # architectures Velox builds for instead, e.g. 70 -> 7.0, plus PTX of the
+  # last one so that newer GPUs can run the code. Symbolic values such as
+  # native or all have no Torch equivalent, so Torch keeps its default then.
+  set(velox_numeric_cuda_architectures FALSE)
+  if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(velox_numeric_cuda_architectures TRUE)
+    foreach(arch ${CMAKE_CUDA_ARCHITECTURES})
+      if(NOT arch MATCHES "^[0-9]+[0-9](-real|-virtual)?$")
+        set(velox_numeric_cuda_architectures FALSE)
+      endif()
+    endforeach()
   endif()
-  find_package(Torch REQUIRED)
+  if(
+    NOT DEFINED TORCH_CUDA_ARCH_LIST
+    AND NOT DEFINED ENV{TORCH_CUDA_ARCH_LIST}
+    AND velox_numeric_cuda_architectures
+  )
+    set(TORCH_CUDA_ARCH_LIST "")
+    foreach(arch ${CMAKE_CUDA_ARCHITECTURES})
+      string(REGEX REPLACE "^([0-9]+)([0-9])(-real|-virtual)?$" "\\1.\\2" arch "${arch}")
+      list(APPEND TORCH_CUDA_ARCH_LIST "${arch}")
+    endforeach()
+    list(POP_BACK TORCH_CUDA_ARCH_LIST last)
+    list(APPEND TORCH_CUDA_ARCH_LIST "${last}+PTX")
+  endif()
+  find_package(Torch REQUIRED HINTS "$ENV{TORCH_DIR}")
   message(STATUS "Found Torch: ${TORCH_INSTALL_PREFIX}")
 endif()
 
@@ -300,11 +333,41 @@ if(${VELOX_ENABLE_DUCKDB})
   velox_resolve_dependency(DuckDB)
 endif()
 
+if(VELOX_ENABLE_FAISS_GPU AND NOT VELOX_ENABLE_CUDF)
+  message(FATAL_ERROR "VELOX_ENABLE_FAISS_GPU requires VELOX_ENABLE_CUDF.")
+endif()
+if(VELOX_ENABLE_FAISS_GPU AND NOT (VELOX_ENABLE_FAISS OR VELOX_ENABLE_NIMBLE))
+  message(FATAL_ERROR "VELOX_ENABLE_FAISS_GPU requires VELOX_ENABLE_FAISS or VELOX_ENABLE_NIMBLE.")
+endif()
+
 if(VELOX_ENABLE_FAISS OR VELOX_ENABLE_NIMBLE)
-  velox_set_source(faiss)
-  velox_resolve_dependency(faiss)
-  if(NOT TARGET FAISS::faiss)
-    add_library(FAISS::faiss ALIAS faiss)
+  # On macOS, OpenMP and BLAS for FAISS come from Homebrew, which installs
+  # them outside the default search paths.
+  if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+    foreach(formula libomp openblas)
+      execute_process(
+        COMMAND brew --prefix ${formula}
+        RESULT_VARIABLE BREW_RESULT
+        OUTPUT_VARIABLE BREW_PREFIX
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+      )
+      if(BREW_RESULT EQUAL 0 AND EXISTS "${BREW_PREFIX}")
+        list(APPEND CMAKE_PREFIX_PATH "${BREW_PREFIX}")
+      endif()
+    endforeach()
+  endif()
+  # GPU faiss must share cuDF's rmm, so it is resolved after cuDF below.
+  if(NOT VELOX_ENABLE_FAISS_GPU)
+    # The installed FAISS package links OpenMP::OpenMP_CXX without defining it,
+    # so the target must exist in this scope before FAISS is resolved.
+    find_package(OpenMP REQUIRED)
+    velox_set_source(faiss)
+    # FAISS 1.11.0 does not install faiss/impl/zerocopy_io.h, which the vector
+    # index includes.
+    velox_resolve_dependency(faiss 1.12.0)
+    if(NOT TARGET FAISS::faiss)
+      add_library(FAISS::faiss ALIAS faiss)
+    endif()
   endif()
 endif()
 
@@ -315,9 +378,43 @@ if(DEFINED ENV{INSTALL_PREFIX})
   include_directories(BEFORE "$ENV{INSTALL_PREFIX}/include")
 endif()
 
+# Homebrew's unversioned openssl formula is OpenSSL 4, which Folly at
+# FB_OS_VERSION and the bundled gRPC do not build against. On macOS, default to
+# Homebrew's OpenSSL 3 unless the caller already chose an OpenSSL root, as a
+# CMake variable or in the environment.
+if(APPLE AND NOT OPENSSL_ROOT_DIR AND "$ENV{OPENSSL_ROOT_DIR}" STREQUAL "")
+  find_program(VELOX_BREW_EXECUTABLE brew)
+  if(VELOX_BREW_EXECUTABLE)
+    execute_process(
+      COMMAND ${VELOX_BREW_EXECUTABLE} --prefix openssl@3
+      RESULT_VARIABLE VELOX_BREW_OPENSSL3_RESULT
+      OUTPUT_VARIABLE VELOX_BREW_OPENSSL3_PREFIX
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(VELOX_BREW_OPENSSL3_RESULT EQUAL 0 AND IS_DIRECTORY "${VELOX_BREW_OPENSSL3_PREFIX}")
+      message(STATUS "Using Homebrew OpenSSL 3 from ${VELOX_BREW_OPENSSL3_PREFIX}")
+      set(OPENSSL_ROOT_DIR "${VELOX_BREW_OPENSSL3_PREFIX}")
+    else()
+      message(
+        WARNING
+        "Homebrew openssl@3 was not found. Folly at FB_OS_VERSION and the bundled gRPC do not build against OpenSSL 4; run scripts/setup-macos.sh or set OPENSSL_ROOT_DIR."
+      )
+    endif()
+  endif()
+endif()
+
 # We look for OpenSSL here to cache the result enforce the version across our
 # dependencies.
 find_package(OpenSSL REQUIRED)
+
+if(APPLE)
+  # Folly::folly_deps exports $(brew --prefix)/include (for libevent) ahead of
+  # the OpenSSL include directory. With Homebrew's OpenSSL 4 linked there, Velox
+  # sources that include <openssl/*.h> would compile against OpenSSL 4 headers
+  # while linking the OpenSSL found above, so put its headers first.
+  include_directories(SYSTEM ${OPENSSL_INCLUDE_DIR})
+endif()
 
 if(
   VELOX_ENABLE_CCACHE
@@ -381,6 +478,11 @@ endif()
 if(VELOX_ENABLE_HDFS)
   add_definitions(-DVELOX_ENABLE_HDFS)
   # JVM libhdfs requires arrow dependency.
+  set(VELOX_ENABLE_ARROW ON)
+endif()
+
+if(VELOX_ENABLE_PYTHON_CALL)
+  # The Python worker exchanges Arrow IPC streams.
   set(VELOX_ENABLE_ARROW ON)
 endif()
 
@@ -458,6 +560,16 @@ if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch64")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsigned-char")
 endif()
 
+# C++14 sized deallocation is on by default in GCC but not in Clang before 19.
+# Headers such as s2geometry's port.h call ::operator delete(ptr, size).
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsized-deallocation")
+endif()
+
+# Folly's exception tracer records the stack of a throw inside a coroutine by
+# walking frame pointers, and crashes if a frame on the way omits them.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-omit-frame-pointer")
+
 # Under Ninja, we are able to designate certain targets large enough to require
 # restricted parallelism.
 if("${MAX_HIGH_MEM_JOBS}")
@@ -474,47 +586,27 @@ endif()
 if(ENABLE_ALL_WARNINGS)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(
-      KNOWN_COMPILER_SPECIFIC_WARNINGS
-      "-Wno-range-loop-analysis \
+      KNOWN_WARNINGS
+      "-Wno-unused \
+         -Wno-unused-parameter \
+         -Wno-sign-compare \
+         -Wno-ignored-qualifiers \
+         -Wno-range-loop-analysis \
          -Wno-mismatched-tags \
          -Wno-nullability-completeness"
     )
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra ${KNOWN_WARNINGS}")
   elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set(
-      KNOWN_COMPILER_SPECIFIC_WARNINGS
-      "-Wno-implicit-fallthrough \
-         -Wno-class-memaccess \
-         -Wno-comment \
-         -Wno-int-in-bool-context \
-         -Wno-redundant-move \
-         -Wno-array-bounds \
-         -Wno-maybe-uninitialized \
-         -Wno-unused-result \
-         -Wno-format-overflow \
-         -Wno-strict-aliasing"
+    set(VELOX_GCC_WARNING_FLAGS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/CMake/GccWarningFlags.txt")
+    file(STRINGS "${VELOX_GCC_WARNING_FLAGS_FILE}" VELOX_GCC_WARNING_FLAGS REGEX "^-")
+    set_property(
+      DIRECTORY
+      APPEND
+      PROPERTY CMAKE_CONFIGURE_DEPENDS "${VELOX_GCC_WARNING_FLAGS_FILE}"
     )
-    # Avoid compiler bug for GCC 12.2.1
-    # https://gcc.gnu.org/bugzilla/show_bug.cgi?id=105329
-    if(CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "12.2.1")
-      string(APPEND KNOWN_COMPILER_SPECIFIC_WARNINGS " -Wno-restrict")
-    endif()
-    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "14.0.0")
-      string(APPEND KNOWN_COMPILER_SPECIFIC_WARNINGS " -Wno-error=template-id-cdtor")
-      string(APPEND KNOWN_COMPILER_SPECIFIC_WARNINGS " -Wno-overloaded-virtual")
-      string(APPEND KNOWN_COMPILER_SPECIFIC_WARNINGS " -Wno-error=tautological-compare")
-    endif()
+    list(JOIN VELOX_GCC_WARNING_FLAGS " " VELOX_GCC_WARNING_FLAGS)
+    string(APPEND CMAKE_CXX_FLAGS " ${VELOX_GCC_WARNING_FLAGS}")
   endif()
-
-  set(
-    KNOWN_WARNINGS
-    "-Wno-unused \
-       -Wno-unused-parameter \
-       -Wno-sign-compare \
-       -Wno-ignored-qualifiers \
-       ${KNOWN_COMPILER_SPECIFIC_WARNINGS}"
-  )
-
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra ${KNOWN_WARNINGS}")
 endif()
 
 if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
@@ -551,6 +643,22 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF)
     set(VELOX_ENABLE_ARROW ON)
     velox_set_source(cudf)
     velox_resolve_dependency(cudf)
+    if(VELOX_ENABLE_FAISS_GPU)
+      # System installs rarely match cuDF's rmm or provide GPU faiss.
+      if(NOT DEFINED cuvs_SOURCE)
+        set(cuvs_SOURCE BUNDLED)
+      endif()
+      if(NOT DEFINED faiss_SOURCE)
+        set(faiss_SOURCE BUNDLED)
+      endif()
+      velox_set_source(cuvs)
+      velox_resolve_dependency(cuvs)
+      velox_set_source(faiss)
+      velox_resolve_dependency(faiss)
+      if(NOT TARGET FAISS::faiss)
+        add_library(FAISS::faiss ALIAS faiss)
+      endif()
+    endif()
     if(TARGET aws-cpp-sdk-core)
       # Fix for AWS SDK CPP using hardcoded system curl instead of soft link to curl
       get_target_property(override_curl_lib aws-cpp-sdk-core INTERFACE_LINK_LIBRARIES)
@@ -694,7 +802,7 @@ if(
 endif()
 
 velox_set_source(simdjson)
-velox_resolve_dependency(simdjson 4.1.0)
+velox_resolve_dependency(simdjson 4.3.0)
 
 # libxml2 backs the Spark XPath functions and is only needed when Spark
 # functions are enabled.
@@ -852,7 +960,29 @@ include_directories(.)
 # Adding this down here prevents warnings in dependencies from stopping the
 # build
 if("${TREAT_WARNINGS_AS_ERRORS}")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # The file lists the only GCC warnings that fail the build and explains
+    # how they were chosen.
+    set(VELOX_GCC_FATAL_WARNINGS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/CMake/GccFatalWarnings.txt")
+    file(STRINGS "${VELOX_GCC_FATAL_WARNINGS_FILE}" VELOX_GCC_FATAL_WARNINGS REGEX "^[^#]")
+    set_property(
+      DIRECTORY
+      APPEND
+      PROPERTY CMAKE_CONFIGURE_DEPENDS "${VELOX_GCC_FATAL_WARNINGS_FILE}"
+    )
+    include(CheckCXXCompilerFlag)
+    foreach(warning IN LISTS VELOX_GCC_FATAL_WARNINGS)
+      # GCC rejects -Werror= for a warning it does not know, and newer GCC
+      # releases add warnings to this list.
+      string(MAKE_C_IDENTIFIER "VELOX_GCC_HAS_WERROR_${warning}" supported)
+      check_cxx_compiler_flag("-Werror=${warning}" ${supported})
+      if(${supported})
+        string(APPEND CMAKE_CXX_FLAGS " -Werror=${warning}")
+      endif()
+    endforeach()
+  else()
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
+  endif()
 endif()
 
 # Enable the ASAN and UBSAN sanitzers for Clang 20 and above.
@@ -863,7 +993,7 @@ if(
 )
   set(
     CMAKE_CXX_FLAGS
-    "${CMAKE_CXX_FLAGS} -O1 -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer -DVELOX_ENABLE_ASAN_UBSAN_SANITIZERS"
+    "${CMAKE_CXX_FLAGS} -O1 -fsanitize=address -fsanitize=undefined -DVELOX_ENABLE_ASAN_UBSAN_SANITIZERS"
   )
   # Skip alignment errors and member access check for now.
   # https://github.com/facebookincubator/velox/issues/15811
@@ -907,6 +1037,11 @@ if(VELOX_ENABLE_NIMBLE)
   # third dependency, FSST, is vendored under velox/external/fsst instead.
   velox_set_source(flatbuffers)
   velox_resolve_dependency(flatbuffers)
+  # With cuDF enabled, its CPM download satisfies find_package(flatbuffers), so
+  # neither FindFlatBuffers.cmake nor flatbuffers.cmake sets the include dir.
+  if(NOT FLATBUFFERS_INCLUDE_DIR AND CPM_PACKAGE_flatbuffers_SOURCE_DIR)
+    set(FLATBUFFERS_INCLUDE_DIR "${CPM_PACKAGE_flatbuffers_SOURCE_DIR}/include")
+  endif()
   # build_flatbuffers() only ships with FlatBuffers 22.9.4 and later, and a
   # bundled build does not put the package's own modules on CMAKE_MODULE_PATH at
   # all, so CMake/third-party/BuildFlatBuffers.cmake is used unconditionally to
@@ -927,6 +1062,17 @@ if(VELOX_ENABLE_NIMBLE)
     set(VELOX_OPENZL_LIBRARIES OpenZL::openzl OpenZL::openzl_cpp)
   else()
     set(VELOX_OPENZL_LIBRARIES openzl openzl_cpp)
+  endif()
+endif()
+
+# Warnings that Velox holds its own code to but not its dependencies. Compile
+# options added here reach only targets defined from this point on, so they
+# skip every dependency resolved above. They come after CMAKE_CXX_FLAGS on the
+# command line, so they override the GCC suppression of implicit-fallthrough.
+if(ENABLE_ALL_WARNINGS)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wimplicit-fallthrough>)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wunreachable-code-break>)
   endif()
 endif()
 

@@ -156,6 +156,14 @@ BlockingReason NestedLoopJoinProbe::isBlocked(ContinueFuture* future) {
       }
 
       setState(ProbeOperatorState::kRunning);
+      // An inner join with no build rows produces nothing: with early finish
+      // enabled, the probe side is not read.
+      if (isBuildSideEmpty() && isInnerJoin(joinType_) &&
+          operatorCtx_->driverCtx()
+              ->queryConfig()
+              .nestedLoopJoinFinishEarlyOnEmptyBuild()) {
+        noMoreInput();
+      }
       return BlockingReason::kNotBlocked;
     }
     default:
@@ -260,7 +268,7 @@ RowVectorPtr NestedLoopJoinProbe::getOutput() {
     // driver threads to get stuck in long-running processing loops that exceed
     // their allocated CPU time slice limits, preventing other tasks from being
     // scheduled and degrading overall system responsiveness.
-    if (FOLLY_UNLIKELY(shouldYield())) {
+    if (shouldYield()) [[unlikely]] {
       break;
     }
   }

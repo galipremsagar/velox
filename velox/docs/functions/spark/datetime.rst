@@ -77,6 +77,11 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns timestamp ``ts`` truncated to the unit specified by the format model ``fmt``.
     Returns NULL if ``fmt`` is invalid. ``fmt`` as "MICROSECOND" and abbreviated unit string are allowed.
+    Throws "long overflow" if the result is outside the range of int64 microseconds since the epoch,
+    [-290308-12-21 19:59:05.224192, 294247-01-10 04:00:54.775807] UTC, e.g. when truncating the
+    minimum timestamp to a unit coarser than "MICROSECOND".
+    For "SECOND" and "MILLISECOND", this matches Spark 4.2 and later; Spark 3.5 to 4.1 return a
+    wrapped-around value instead.
 
     ``fmt`` is case insensitive and must be one of the following:
         * "YEAR", "YYYY", "YY" - truncate to the first date of the year that the ``ts`` falls in, the time part will be zero out
@@ -176,15 +181,20 @@ These functions support TIMESTAMP and DATE input types.
 
         SELECT from_utc_timestamp('2015-07-24 07:00:00', 'America/Los_Angeles'); -- '2015-07-24 00:00:00'
 
-.. spark:function:: get_timestamp(string, dateFormat) -> timestamp
+.. spark:function:: get_timestamp(string, dateFormat) -> timestamp (ANSI compliant)
 
     Returns timestamp by parsing ``string`` according to the specified ``dateFormat``.
     The format follows Spark's
     `Datetime patterns
-    <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_. ::
+    <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_.
+    An invalid ``dateFormat`` returns NULL with the legacy formatter and throws
+    an error with the default formatter, regardless of ANSI mode.
+    If ``string`` does not match a valid ``dateFormat``, the function throws
+    ``SPARK:CANNOT_PARSE_TIMESTAMP`` when ``spark.ansi_enabled`` is true and
+    returns NULL otherwise. ::
 
-        SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd);  -- timestamp `1970-01-01`
-        SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (parsing error)
+        SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd');  -- timestamp `1970-01-01`
+        SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT get_timestamp('1970-01-01', null);  -- NULL
 
 .. spark:function:: hour(timestamp) -> integer
@@ -251,7 +261,13 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns the timestamp adjusted to the GMT time zone.
     When ``spark.ansi_enabled`` is true, invalid (non-NULL) inputs throw an
-    error; otherwise the function returns NULL. ::
+    error; otherwise the function returns NULL. The error code is
+    ``SPARK:INVALID_FRACTION_OF_SECOND`` when ``second`` is 60 with a non-zero
+    fraction, ``SPARK:INVALID_TIMEZONE`` for an unknown ``timezone``, and
+    ``SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION`` for other invalid
+    fields. A valid date whose ``year`` is outside Velox's year range
+    [-292275055, 292278994] throws an error without a Spark error code, since
+    Spark raises an overflow error without an error condition for it. ::
 
         SELECT make_timestamp(2014, 12, 28, 6, 30, 45.887); -- 2014-12-28 06:30:45.887
         SELECT make_timestamp(2014, 12, 28, 6, 30, 45.887, 'CET'); -- 2014-12-28 05:30:45.887
@@ -269,7 +285,8 @@ These functions support TIMESTAMP and DATE input types.
     The result is not subject to the session timezone.
     See :spark:func:`make_timestamp` for argument semantics.
     When ``spark.ansi_enabled`` is true, invalid (non-NULL) inputs throw an
-    error; otherwise the function returns NULL. ::
+    error with the same error codes as :spark:func:`make_timestamp`; otherwise
+    the function returns NULL. ::
 
         SELECT make_timestamp_ntz(2014, 12, 28, 6, 30, 45.887); -- 2014-12-28 06:30:45.887
         SELECT make_timestamp_ntz(2019, 6, 30, 23, 59, 60); -- 2019-07-01 00:00:00
@@ -282,8 +299,9 @@ These functions support TIMESTAMP and DATE input types.
     Make year-month interval from ``years`` and ``months`` fields.
     Returns the actual year-month with month in the range of [0, 11].
     Both ``years`` and ``months`` can be zero, positive or negative.
-    Throws an error when inputs lead to int overflow,
-    e.g., make_ym_interval(178956970, 8). ::
+    Throws an error with the error code
+    ``SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION`` when inputs lead
+    to int overflow, e.g., make_ym_interval(178956970, 8). ::
 
         SELECT make_ym_interval(1, 2); -- 1-2
         SELECT make_ym_interval(1, 0); -- 1-0
@@ -340,7 +358,9 @@ These functions support TIMESTAMP and DATE input types.
     If ``timestamp1`` is later than ``timestamp2``, the result is positive.
     If ``timestamp1`` and ``timestamp2`` are on the same day of month, or both are the
     last day of month, time of day will be ignored. Otherwise, the difference is calculated
-    based on 31 days per month, and rounded to 8 digits unless ``roundOff`` is false. ::
+    based on 31 days per month, and rounded to 8 digits unless ``roundOff`` is false. The time
+    of day is the time since the start of the day in the session time zone, which differs from
+    the local time on days with daylight saving time transitions. ::
 
         SELECT months_between('1997-02-28 10:30:00', '1996-10-30', true); -- 3.94959677
         SELECT months_between('1997-02-28 10:30:00', '1996-10-30', false); -- 3.9495967741935485
@@ -348,10 +368,11 @@ These functions support TIMESTAMP and DATE input types.
         SELECT months_between('1997-02-28 10:30:00', '1996-03-28 11:00:00', true); -- 11.0
         SELECT months_between('1997-02-21 10:30:00', '1996-03-21 11:00:00', true); -- 11.0
 
-.. spark:function:: next_day(startDate, dayOfWeek) -> date
+.. spark:function:: next_day(startDate, dayOfWeek) -> date (ANSI compliant)
 
     Returns the first date which is later than ``startDate`` and named as ``dayOfWeek``.
-    Returns null if ``dayOfWeek`` is invalid.
+    When ``spark.ansi_enabled`` is true, an invalid ``dayOfWeek`` throws an error
+    with the error code ``SPARK:ILLEGAL_DAY_OF_WEEK``; otherwise it returns NULL.
     ``dayOfWeek`` is case insensitive and must be one of the following:
     ``SU``, ``SUN``, ``SUNDAY``, ``MO``, ``MON``, ``MONDAY``, ``TU``, ``TUE``, ``TUESDAY``,
     ``WE``, ``WED``, ``WEDNESDAY``, ``TH``, ``THU``, ``THURSDAY``, ``FR``, ``FRI``, ``FRIDAY``,
@@ -371,10 +392,17 @@ These functions support TIMESTAMP and DATE input types.
 
 .. spark:function:: second(timestamp) -> integer
 
-    Returns the seconds of ``timestamp``. The result is not affected by the session
-    timezone since all timezone offsets are whole-minute multiples. ::
+    Returns the seconds of ``timestamp``, subject to the session timezone. The
+    session timezone changes the seconds only when its offset is not a whole
+    number of minutes.
+
+    Under session timezone UTC: ::
 
         SELECT second('2009-07-30 12:58:59'); -- 59
+
+    Under session timezone ``America/Los_Angeles`` (UTC-7:52:58 in 1800): ::
+
+        SELECT second('1800-01-01 07:53:00 UTC'); -- 2
 
 .. spark:function:: second(timestamp_utc) -> integer
 
@@ -386,7 +414,7 @@ These functions support TIMESTAMP and DATE input types.
 
     Adds an int or bigint interval ``value`` of type ``unit`` to ``timestamp``.
     Subtraction can be performed by using a negative ``value``.
-    Throws exception if ``unit`` is invalid.
+    Throws exception if ``unit`` is invalid or not constant.
     ``unit`` is case insensitive and must be one of the following:
     ``YEAR``, ``QUARTER``, ``MONTH``, ``WEEK``, ``DAY``, ``DAYOFYEAR``, ``HOUR``, ``MINUTE``, ``SECOND``,
     ``MILLISECOND``, ``MICROSECOND``. ::
@@ -415,7 +443,7 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns ``timestamp2`` - ``timestamp1`` expressed in terms of ``unit``, the fraction
     part is truncated.
-    Throws exception if ``unit`` is invalid.
+    Throws exception if ``unit`` is invalid or not constant.
     ``unit`` is case insensitive and must be one of the following:
     ``YEAR``, ``QUARTER``, ``MONTH``, ``WEEK``, ``DAY``, ``HOUR``, ``MINUTE``, ``SECOND``,
     ``MILLISECOND``, ``MICROSECOND``. ::
@@ -566,8 +594,8 @@ These functions support TIMESTAMP and DATE input types.
 
     Returns the UNIX timestamp of time specified by ``string``. Assumes the
     format ``yyyy-MM-dd HH:mm:ss``. When ``spark.ansi_enabled`` is true, a
-    ``string`` that does not match the format throws an error; otherwise it
-    returns NULL. ::
+    ``string`` that does not match the format throws an error with the error
+    code ``SPARK:CANNOT_PARSE_TIMESTAMP``; otherwise it returns NULL. ::
 
         SELECT unix_timestamp('invalid'); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
@@ -581,7 +609,8 @@ These functions support TIMESTAMP and DATE input types.
     An invalid ``format`` returns NULL when the legacy formatter is enabled;
     otherwise it throws an error, regardless of ANSI mode. When
     ``spark.ansi_enabled`` is true, a ``string`` that does not match a valid
-    ``format`` throws an error; otherwise it returns NULL. ::
+    ``format`` throws an error with the error code
+    ``SPARK:CANNOT_PARSE_TIMESTAMP``; otherwise it returns NULL. ::
 
         SELECT unix_timestamp('invalid', 'yyyy-MM-dd'); -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT unix_timestamp('2024-10-01', 'invalid-format'); -- ERROR (non-legacy formatter)

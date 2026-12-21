@@ -763,6 +763,11 @@ From Floating-Point Types
 By default, casting a real or double to string returns standard notation if the magnitude of input value is greater than
 or equal to 10 :superscript:`-3` but less than 10 :superscript:`7`, and returns scientific notation otherwise.
 
+The result is the closest decimal to the input value among those with the fewest digits that round-trip to it. If one
+digit is enough, the result is the closest two-digit decimal instead, e.g. '4.9E-324' rather than '5.0E-324' for the
+smallest positive double. Double.toString and Float.toString of Java 18 and earlier return different digits for some
+values, mostly large ones, e.g. '3.0000001E10' for real 3.0E10 and '9.999999999999999E22' for double 1.0E23.
+
 Positive zero returns '0.0' and negative zero returns '-0.0'. Positive infinity returns 'Infinity' and negative infinity
 returns '-Infinity'. Positive and negative NaN returns 'NaN'.
 
@@ -777,6 +782,8 @@ Valid examples if legacy_cast = false,
   SELECT cast(double '12345.0' as varchar); -- '12345.0'
   SELECT cast(double '-0.001' as varchar); -- '-0.001'
   SELECT cast(double '-0.00012' as varchar); -- '-1.2E-4'
+  SELECT cast(double '0.00001' as varchar); -- '1.0E-5'
+  SELECT cast(double '1.0E23' as varchar); -- '1.0E23'
   SELECT cast(double '0.0' as varchar); -- '0.0'
   SELECT cast(double '-0.0' as varchar); -- '-0.0'
   SELECT cast(infinity() as varchar); -- 'Infinity'
@@ -789,6 +796,7 @@ Valid examples if legacy_cast = false,
   SELECT cast(real '12345.0' as varchar); -- '12345.0'
   SELECT cast(real '-0.001' as varchar); -- '-0.001'
   SELECT cast(real '-0.00012' as varchar); -- '-1.2E-4'
+  SELECT cast(real '1032205760.0' as varchar); -- '1.03220576E9'
   SELECT cast(real '0.0' as varchar); -- '0.0'
   SELECT cast(real '-0.0' as varchar); -- '-0.0'
 
@@ -1050,18 +1058,18 @@ From TIMESTAMP WITH TIME ZONE
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The result depends on `adjust_timestamp_to_session_timezone` and
-`use_session_timezone_for_timestamp_with_timezone`.
+`ignore_time_zone_label`.
 
 When `adjust_timestamp_to_session_timezone` is true, the cast returns the UTC
-instant for either `use_session_timezone_for_timestamp_with_timezone` setting.
+instant for either `ignore_time_zone_label` setting.
 For example,
 "1970-01-01 00:00:00.000 America/Los_Angeles" becomes
 "1970-01-01 08:00:00.000".
 
 When `adjust_timestamp_to_session_timezone` is false, the render time zone
-depends on `use_session_timezone_for_timestamp_with_timezone`:
+depends on `ignore_time_zone_label`:
 
-* ``false`` uses the time zone embedded in the value. The example above becomes
+* ``false`` uses the time zone stored in the value. The example above becomes
   "1970-01-01 00:00:00.000".
 * ``true`` uses the session time zone. With session time zone
   "America/New_York", the example above becomes "1970-01-01 03:00:00.000".
@@ -1076,7 +1084,7 @@ Valid examples
   SELECT to_unixtime(cast(from_unixtime(0, '+06:00') as timestamp)); -- 0.0 (1970-01-01 00:00:00.000)
   SELECT to_unixtime(cast(from_unixtime(0, '-02:00') as timestamp)); -- 0.0 (1970-01-01 00:00:00.000)
 
-  -- `adjust_timestamp_to_session_timezone` is false and `use_session_timezone_for_timestamp_with_timezone` is false
+  -- `adjust_timestamp_to_session_timezone` is false and `ignore_time_zone_label` is false
   SELECT to_unixtime(cast(timestamp '1970-01-01 00:00:00 America/Los_Angeles' as timestamp)); -- 0.0 (1970-01-01 00:00:00.000)
   SELECT to_unixtime(cast(timestamp '2012-03-09 10:00:00 Asia/Chongqing' as timestamp)); -- 1.3312872E9 (2012-03-09 10:00:00.000)
   SELECT to_unixtime(cast(from_unixtime(0, '+06:00') as timestamp)); -- 21600.0 (1970-01-01 06:00:00.000)
@@ -1171,9 +1179,9 @@ From TIMESTAMP WITH TIME ZONE
 
 Casting from TIMESTAMP WITH TIME ZONE to DATE is allowed. The cast renders the
 value in the time zone selected by
-`use_session_timezone_for_timestamp_with_timezone`, then discards the
-`hh:mm:ss` part. The false setting uses the time zone embedded in the value. The
-true setting uses the session time zone.
+`ignore_time_zone_label`, then discards the `hh:mm:ss` part. The false setting
+uses the time zone stored in the value. The true setting uses the session time
+zone.
 
 Valid examples
 
@@ -1181,8 +1189,7 @@ Valid examples
 
   SELECT CAST(timestamp '2024-06-01 01:38:00 America/New_York' as DATE); -- 2024-06-01
 
-With `use_session_timezone_for_timestamp_with_timezone` set to true and session
-time zone
+With `ignore_time_zone_label` set to true and session time zone
 "America/Los_Angeles", the same value returns ``2024-05-31``.
 
 Cast to Decimal

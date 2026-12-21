@@ -118,6 +118,7 @@ INTERVAL YEAR TO MONTH  INTEGER
 TIME                    BIGINT
 TIME_MICRO_UTC          BIGINT
 TIMESTAMP_UTC           TIMESTAMP
+VECTOR_INDEX            VARBINARY
 ======================  ======================================================
 
 DECIMAL type carries additional `precision`,
@@ -138,6 +139,11 @@ TIME_MICRO_UTC represents time in microseconds since midnight in UTC, not subjec
 The TIME and TIME_MICRO_UTC types are backed by BIGINT physical type.
 
 TIMESTAMP represents a timestamp subject to session timezone interpretation. TIMESTAMP_UTC represents a timestamp in UTC, not subject to session timezone adjustment. Both types are backed by TIMESTAMP physical type.
+
+VECTOR_INDEX represents a local vector index: a FAISS index over embeddings,
+with each embedding's id, serialized as ``faiss::write_index`` writes it. It is
+backed by VARBINARY physical type. See :doc:`/functions/presto/vectorindex`
+for the functions that produce and read it.
 
 Custom Types
 ~~~~~~~~~~~~
@@ -346,6 +352,12 @@ key differences are listed below.
       SELECT cast('12:30:45.123456' as time)  -- 12:30:45.123456
 
 * Spark uses TIMESTAMP_UTC to support TimestampNTZType. TIMESTAMP_UTC is not subject to session timezone adjustment.
+  The Parquet reader supports widening DATE columns to TIMESTAMP_UTC, producing
+  midnight on the same calendar date without a session timezone adjustment.
+  Widening rejects dates whose midnight is outside the signed 64-bit
+  microsecond range, including when the column is used only in a value filter.
+  This does not enable widening DATE to the session-timezone-adjusted TIMESTAMP
+  type.
 
 * In function comparisons, nested null values are handled as values.
   Example::
@@ -364,6 +376,23 @@ key differences are listed below.
   also not orderable, but it is comparable if both key and value types are
   comparable. The implication is that MAP type cannot be used as a join, group
   by or order by key in Spark.
+
+CalendarInterval
+^^^^^^^^^^^^^^^^
+
+Spark's ``INTERVAL`` custom type stores three independent signed components:
+32-bit months, 32-bit days and 64-bit microseconds, packed into ``HUGEINT``.
+Months and days are calendar units and are not converted to fixed durations.
+This type is distinct from ``INTERVAL YEAR TO MONTH`` and
+``INTERVAL DAY TO SECOND``. Equality compares all three components, but
+``INTERVAL`` values cannot be ordered.
+
+Register the type and its ``VARCHAR`` cast during initialization using
+``registerCalendarIntervalType()`` from
+``velox/functions/sparksql/types/CalendarIntervalRegistration.h`` and link
+``velox_spark_type_registration``. Registration is explicit, not built in.
+See :ref:`spark-calendar-interval-cast` for the text representation.
+Date and timestamp arithmetic with this type is not supported.
 
 Type Coercion
 ~~~~~~~~~~~~~

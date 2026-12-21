@@ -30,8 +30,13 @@ const folly::F14FastMap<std::string, int8_t> kDayOfWeekNames{
     {"saturday", 2}, {"sunday", 3}, {"monday", 4},   {"tuesday", 5},
     {"wednesday", 6}};
 
+std::string getSessionTimeZoneName(const core::QueryConfig& config) {
+  auto name = config.sessionTimezone();
+  return name.empty() ? tz::locateZone(0)->name() : name;
+}
+
 const tz::TimeZone* getSessionTimeZone(const core::QueryConfig& config) {
-  return getSessionTimeZone(config.sessionTimezone());
+  return tz::locateZone(getSessionTimeZoneName(config));
 }
 
 const tz::TimeZone* getTimeZoneFromConfig(const core::QueryConfig& config) {
@@ -97,5 +102,10 @@ std::optional<DateTimeUnit> fromDateTimeUnitString(
   }
   return std::nullopt;
 }
+
+// The device-compatible arithmetic restates the Timestamp bounds; keep the two
+// in step.
+static_assert(kMaxEpochSeconds == Timestamp::kMaxSeconds);
+static_assert(kMinEpochSeconds == Timestamp::kMinSeconds);
 
 } // namespace facebook::velox::functions

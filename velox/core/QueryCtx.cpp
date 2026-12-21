@@ -116,7 +116,7 @@ QueryCtx::QueryCtx(
       connectorSessionProperties_(connectorSessionProperties),
       pool_(std::move(pool)),
       queryConfig_{std::move(queryConfig)},
-      fsTokenProvider_(std::move(tokenProvider)),
+      tokenProvider_(std::move(tokenProvider)),
       credentialKeys_(std::move(credentialKeys)),
       traceCtxProvider_(std::move(traceCtxProvider)) {
   initPool(queryId);
@@ -147,6 +147,21 @@ QueryCtx::~QueryCtx() {
   // name is unique.
   static std::atomic<int64_t> seqNum{0};
   return fmt::format("query.{}.{}", queryId, seqNum++);
+}
+
+void QueryCtx::copyRegistriesFrom(const QueryCtx& source, bool overwrite) {
+  auto sourceRegistries = source.registries_.withRLock(
+      [](const auto& registries) { return registries; });
+  registries_.withWLock([&](auto& registries) {
+    if (!overwrite) {
+      for (const auto& [key, _] : sourceRegistries) {
+        VELOX_CHECK(!registries.contains(key), "Registry already set: {}", key);
+      }
+    }
+    for (const auto& [key, registry] : sourceRegistries) {
+      registries.insert_or_assign(key, registry);
+    }
+  });
 }
 
 void QueryCtx::addCustomPool(

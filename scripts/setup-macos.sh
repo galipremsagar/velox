@@ -33,11 +33,23 @@ SCRIPT_DIR=$(dirname "${BASH_SOURCE[0]}")
 export INSTALL_PREFIX=${INSTALL_PREFIX:-"$(pwd)/deps-install"}
 source "$SCRIPT_DIR"/setup-common.sh
 PYTHON_VENV=${PYTHON_VENV:-"${SCRIPT_DIR}/../.venv"}
-# Allow installed package headers to be picked up before brew package headers
-# by tagging the brew packages to be system packages.
-# This is used during package builds.
-OS_CXXFLAGS=" -isystem $(brew --prefix)/include "
+# Search source-built dependency headers before Homebrew headers. Both paths
+# must be system includes: CMake may also mark INSTALL_PREFIX/include as system,
+# which makes an ordinary -I for the same directory ineffective.
+# These quotes are parsed by CMake via CMAKE_CXX_FLAGS, not by the shell.
+# shellcheck disable=SC2089
+OS_CXXFLAGS=" -isystem \"${INSTALL_PREFIX}/include\" -isystem \"$(brew --prefix)/include\" "
+# shellcheck disable=SC2090
 export OS_CXXFLAGS
+# Homebrew's unversioned openssl formula is OpenSSL 4 since 2026-09-25, and it
+# is no longer keg-only, so its headers and libraries are linked under
+# $(brew --prefix). Folly at FB_OS_VERSION and the gRPC Velox bundles do not
+# compile against OpenSSL 4, so point every CMake build here, and the Velox
+# configure that follows, at Homebrew's OpenSSL 3 instead. cmake_install also
+# passes it as a cache variable, which fbthrift's own FindOpenSSL needs. A
+# caller that has already chosen an OpenSSL root keeps it.
+OPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR:-"$(brew --prefix openssl@3)"}
+export OPENSSL_ROOT_DIR
 export CMAKE_POLICY_VERSION_MINIMUM="3.5"
 
 DEPENDENCY_DIR=${DEPENDENCY_DIR:-$(pwd)}
@@ -48,7 +60,7 @@ DEPENDENCY_DIR=${DEPENDENCY_DIR:-$(pwd)}
 # /opt/homebrew/include shadow the built-in gmock in targets that reach
 # /opt/homebrew/include before the bundled googlemock, mixing two googletest
 # versions in one translation unit.
-MACOS_VELOX_DEPS="bison double-conversion fast_float flex icu4c libevent libsodium lz4 openssl simdjson snappy xz xxhash zstd"
+MACOS_VELOX_DEPS="bison double-conversion fast_float flex icu4c libevent libsodium lz4 openssl@3 simdjson snappy xz xxhash zstd"
 MACOS_BUILD_DEPS="ninja cmake"
 
 SUDO="${SUDO:-""}"

@@ -15,19 +15,90 @@
  */
 #pragma once
 
+#include <bit>
 #include <bitset>
 #include <cmath>
 #include <limits>
 #include <system_error>
 #include <type_traits>
 
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Doubles.h"
 #include "velox/common/base/Status.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/lib/ToHex.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
+#include "velox/type/DecimalArithmetic.h"
 
 namespace facebook::velox::functions::sparksql {
+
+/// Rounds integral values using HALF_UP and the session's overflow policy.
+/// Unlike Spark's JVM evaluator, extreme negative scales return zero without
+/// constructing large powers of ten, and nonnegative scales return the input.
+/// Spark can throw at INTEGER scale extremes, with interpreted and generated
+/// execution differing. Scale columns are a native extension; Spark requires a
+/// foldable scale. Integrations must guard offload to preserve Spark behavior.
+template <typename TExec>
+struct IntegralRoundFunction {
+  template <typename T>
+  void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& config,
+      const T* value) {
+    initialize(inputTypes, config, value, nullptr);
+  }
+
+  template <typename T>
+  void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const T* /*value*/,
+      const int32_t* /*scale*/) {
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
+  }
+
+  template <typename T>
+  FOLLY_ALWAYS_INLINE Status
+  call(T& result, const T& value, const int32_t scale = 0) {
+    if (scale >= 0) {
+      result = value;
+      return Status::OK();
+    }
+    const auto digitsToDrop = -static_cast<int64_t>(scale);
+    if (digitsToDrop > std::numeric_limits<T>::digits10 + 1) {
+      result = 0;
+      return Status::OK();
+    }
+
+    // The divisor is at most 10^19, so division and rounding fit in int128_t.
+    const auto divisor = DecimalArithmetic::kPowersOfTen[digitsToDrop];
+    int128_t rounded;
+    DecimalArithmetic::divideWithRoundUp<int128_t, T, int128_t>(
+        rounded, value, divisor, false, 0, 0);
+    rounded *= divisor;
+    if (ansiEnabled_ &&
+        (rounded < std::numeric_limits<T>::min() ||
+         rounded > std::numeric_limits<T>::max())) {
+      if (threadSkipErrorDetails()) {
+        return Status::UserError();
+      }
+      return Status::UserError(
+                 "Arithmetic overflow: round({}, {})",
+                 static_cast<int64_t>(value),
+                 scale)
+          .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
+    }
+
+    // Unsigned conversion followed by bit_cast gives Java's two's-complement
+    // narrowing without signed overflow.
+    result = std::bit_cast<T>(static_cast<std::make_unsigned_t<T>>(rounded));
+    return Status::OK();
+  }
+
+ private:
+  bool ansiEnabled_{false};
+};
 
 // The abs implementation is used for primitive types except for decimal type.
 template <typename TExec>
@@ -43,13 +114,15 @@ struct AbsFunction {
   template <typename T>
   FOLLY_ALWAYS_INLINE Status call(T& result, const T& a) {
     if constexpr (std::is_integral_v<T>) {
-      if (FOLLY_UNLIKELY(a == std::numeric_limits<T>::min())) {
+      if (a == std::numeric_limits<T>::min()) [[unlikely]] {
         if (ansiEnabled_) {
           // In ANSI mode, returns an overflow error.
           if (threadSkipErrorDetails()) {
             return Status::UserError();
           }
-          return Status::UserError("Arithmetic overflow: abs({})", a);
+          return Status::UserError("Arithmetic overflow: abs({})", a)
+              .withErrorCode(
+                  std::string(spark_error_code::kArithmeticOverflow));
         }
         // In ANSI off mode, returns the same negative minimum value.
         result = a;
@@ -82,7 +155,7 @@ struct RemainderFunction {
   call(TInput& result, const TInput a, const TInput n) {
     if (UNLIKELY(n == 0)) {
       if (ansiEnabled_) {
-        VELOX_USER_FAIL("Division by zero");
+        SPARK_USER_FAIL(kRemainderByZero, "Division by zero");
       }
       return false;
     }
@@ -105,7 +178,7 @@ struct RemainderFunction {
   call(TInput& result, const TInput a, const TInput n) {
     if (UNLIKELY(n == 0)) {
       if (ansiEnabled_) {
-        VELOX_USER_FAIL("Division by zero");
+        SPARK_USER_FAIL(kRemainderByZero, "Division by zero");
       }
       return false;
     }
@@ -127,37 +200,41 @@ struct RemainderFunction {
   bool ansiEnabled_ = false;
 };
 
+/// Computes primitive PMOD using the query's ANSI mode at initialization.
 template <typename T>
-struct PModIntFunction {
-  template <typename TInput>
-  FOLLY_ALWAYS_INLINE bool call(TInput& result, const TInput a, const TInput n)
-#if defined(__has_feature)
-#if __has_feature(__address_sanitizer__)
-      __attribute__((__no_sanitize__("signed-integer-overflow")))
-#endif
-#endif
-  {
-    TInput r;
-    bool notNull = RemainderFunction<T>().call(r, a, n);
-    if (!notNull) {
-      return false;
-    }
-
-    result = (r > 0) ? r : (r + n) % n;
-    return true;
-  }
-};
-
-template <typename T>
-struct PModFloatFunction {
+struct PmodFunction : public RemainderFunction<T> {
   template <typename TInput>
   FOLLY_ALWAYS_INLINE bool
-  call(TInput& result, const TInput a, const TInput n) {
-    if (UNLIKELY(n == (TInput)0)) {
+  call(TInput& result, const TInput dividend, const TInput divisor) {
+    TInput remainder;
+    if (!RemainderFunction<T>::call(remainder, dividend, divisor)) {
       return false;
     }
-    TInput r = fmod(a, n);
-    result = (r > 0) ? r : fmod(r + n, n);
+
+    if constexpr (std::is_floating_point_v<TInput>) {
+      if (remainder < 0) {
+        const TInput adjusted = remainder + divisor;
+        result = std::fmod(adjusted, divisor);
+      } else {
+        // Preserve signed zero and NaN.
+        result = remainder;
+      }
+    } else {
+      if (remainder >= 0) {
+        result = remainder;
+        return true;
+      }
+      if constexpr (sizeof(TInput) < sizeof(int32_t)) {
+        // Java promotes byte and short arithmetic to int before narrowing.
+        result = (remainder + divisor) % divisor;
+      } else {
+        // Java int and long addition wraps, including in ANSI PMOD.
+        using Unsigned = std::make_unsigned_t<TInput>;
+        const Unsigned adjusted =
+            static_cast<Unsigned>(remainder) + static_cast<Unsigned>(divisor);
+        result = std::bit_cast<TInput>(adjusted) % divisor;
+      }
+    }
     return true;
   }
 };
@@ -171,22 +248,28 @@ struct UnaryMinusFunction {
       const TInput* /*a*/) {
     VELOX_DCHECK(!inputTypes.empty());
     const auto& inputType = inputTypes.front();
+    isInterval_ =
+        inputType->isIntervalDayTime() || inputType->isIntervalYearMonth();
     // Spark's ANSI interval types always use exact arithmetic, independent of
     // spark.sql.ansi.enabled.
-    failOnError_ = inputType->isIntervalDayTime() ||
-        inputType->isIntervalYearMonth() ||
-        SparkQueryConfig{config}.ansiEnabled();
+    failOnError_ = isInterval_ || SparkQueryConfig{config}.ansiEnabled();
   }
 
   template <typename TInput>
   FOLLY_ALWAYS_INLINE Status call(TInput& result, const TInput a) {
     if constexpr (std::is_integral_v<TInput>) {
-      if (FOLLY_UNLIKELY(a == std::numeric_limits<TInput>::min())) {
+      if (a == std::numeric_limits<TInput>::min()) [[unlikely]] {
         if (failOnError_) {
           if (threadSkipErrorDetails()) {
             return Status::UserError();
           }
-          return Status::UserError("Arithmetic overflow: -({})", a);
+          return Status::UserError("Arithmetic overflow: -({})", a)
+              .withErrorCode(
+                  std::string(
+                      isInterval_
+                          ? spark_error_code::
+                                kIntervalArithmeticOverflowWithoutSuggestion
+                          : spark_error_code::kArithmeticOverflow));
         }
         // In non-ANSI mode, return the minimum value unchanged.
         result = a;
@@ -198,6 +281,10 @@ struct UnaryMinusFunction {
   }
 
  private:
+  // True for DAY TO SECOND and YEAR TO MONTH intervals. Their overflow always
+  // fails, and Spark reports it as INTERVAL_ARITHMETIC_OVERFLOW instead of
+  // ARITHMETIC_OVERFLOW.
+  bool isInterval_ = false;
   bool failOnError_ = false;
 };
 
@@ -244,30 +331,82 @@ inline int64_t safeDoubleToInt64(const int64_t& arg) {
   return arg;
 }
 
+namespace detail {
+
+// Converts the rounded double 'value' to BIGINT like Spark's ceil and floor
+// on DOUBLE input: NaN maps to 0 and a value outside the BIGINT range
+// saturates to the BIGINT limits, or is an error when Spark ANSI mode is
+// enabled. 'functionName' names the function in the error message. A double
+// outside the BIGINT range is already an integer, so 'value' equals the input
+// of the function whenever the error is raised.
+FOLLY_ALWAYS_INLINE Status doubleToInt64(
+    const char* functionName,
+    const double value,
+    const bool ansiEnabled,
+    int64_t& result) {
+  if (ansiEnabled && !std::isnan(value) &&
+      (value >= kMinDoubleAboveInt64Max ||
+       value < static_cast<double>(std::numeric_limits<int64_t>::min()))) {
+    if (threadSkipErrorDetails()) {
+      return Status::UserError();
+    }
+    return Status::UserError("Arithmetic overflow: {}({})", functionName, value)
+        .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
+  }
+  result = safeDoubleToInt64(value);
+  return Status::OK();
+}
+
+} // namespace detail
+
 template <typename T>
 struct CeilFunction {
   template <typename TInput>
-  FOLLY_ALWAYS_INLINE bool call(int64_t& result, const TInput value) {
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const TInput* /*value*/) {
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
+  }
+
+  template <typename TInput>
+  FOLLY_ALWAYS_INLINE Status call(int64_t& result, const TInput value) {
     if constexpr (std::is_integral_v<TInput>) {
       result = value;
+      return Status::OK();
     } else {
-      result = safeDoubleToInt64(std::ceil(value));
+      return detail::doubleToInt64(
+          "ceil", std::ceil(value), ansiEnabled_, result);
     }
-    return true;
   }
+
+ private:
+  bool ansiEnabled_ = false;
 };
 
 template <typename T>
 struct FloorFunction {
   template <typename TInput>
-  FOLLY_ALWAYS_INLINE bool call(int64_t& result, const TInput value) {
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const TInput* /*value*/) {
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
+  }
+
+  template <typename TInput>
+  FOLLY_ALWAYS_INLINE Status call(int64_t& result, const TInput value) {
     if constexpr (std::is_integral_v<TInput>) {
       result = value;
+      return Status::OK();
     } else {
-      result = safeDoubleToInt64(std::floor(value));
+      return detail::doubleToInt64(
+          "floor", std::floor(value), ansiEnabled_, result);
     }
-    return true;
   }
+
+ private:
+  bool ansiEnabled_ = false;
 };
 
 template <typename T>
@@ -459,6 +598,24 @@ struct IsNanFunction {
   }
 };
 
+/// Spark's NormalizeNaNAndZero, which the optimizer inserts before operations
+/// that compare floating-point values by their bits, e.g. join and grouping
+/// keys and array set operations. Maps -0.0 to 0.0 and every NaN to the
+/// canonical NaN, so values that are equal in Spark have the same bits.
+template <typename T>
+struct NormalizeNaNAndZeroFunction {
+  template <typename TInput>
+  FOLLY_ALWAYS_INLINE void call(TInput& result, TInput value) {
+    if (std::isnan(value)) {
+      result = std::numeric_limits<TInput>::quiet_NaN();
+    } else if (value == TInput(0)) {
+      result = TInput(0);
+    } else {
+      result = value;
+    }
+  }
+};
+
 template <typename T>
 struct ToHexVarbinaryFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
@@ -564,9 +721,12 @@ struct WidthBucketFunction {
         return numBuckets + 1;
       }
     }
-    return static_cast<int64_t>(
-               (numBuckets * (value - bound1) / (bound2 - bound1))) +
-        1;
+    int64_t bucket;
+    addWithOverflow(
+        safeDoubleToInt64(numBuckets * (value - bound1) / (bound2 - bound1)),
+        int64_t{1},
+        &bucket);
+    return bucket;
   }
 };
 
@@ -667,11 +827,55 @@ struct CheckedMultiplyFunction {
   }
 };
 
+/// Returns NULL on integral overflow. Corresponds to Spark's try_add. Errors
+/// from the arguments are not turned into NULL, which try(checked_add(...))
+/// would do.
+template <typename TExec>
+struct TryAddFunction {
+  template <typename T>
+  FOLLY_ALWAYS_INLINE bool call(T& result, const T& a, const T& b) {
+    if constexpr (std::is_integral_v<T>) {
+      return !__builtin_add_overflow(a, b, &result);
+    } else {
+      result = a + b;
+      return true;
+    }
+  }
+};
+
+/// Returns NULL on integral overflow. Corresponds to Spark's try_subtract.
+template <typename TExec>
+struct TrySubtractFunction {
+  template <typename T>
+  FOLLY_ALWAYS_INLINE bool call(T& result, const T& a, const T& b) {
+    if constexpr (std::is_integral_v<T>) {
+      return !__builtin_sub_overflow(a, b, &result);
+    } else {
+      result = a - b;
+      return true;
+    }
+  }
+};
+
+/// Returns NULL on integral overflow. Corresponds to Spark's try_multiply.
+template <typename TExec>
+struct TryMultiplyFunction {
+  template <typename T>
+  FOLLY_ALWAYS_INLINE bool call(T& result, const T& a, const T& b) {
+    if constexpr (std::is_integral_v<T>) {
+      return !__builtin_mul_overflow(a, b, &result);
+    } else {
+      result = a * b;
+      return true;
+    }
+  }
+};
+
 template <typename TExec>
 struct CheckedDivideFunction {
   template <typename T>
   FOLLY_ALWAYS_INLINE Status call(T& result, const T& a, const T& b) {
-    VELOX_USER_RETURN_EQ(b, 0, "division by zero");
+    SPARK_USER_RETURN_EQ(kDivideByZero, b, 0, "division by zero");
     if constexpr (std::is_integral_v<T>) {
       VELOX_USER_RETURN(
           a == std::numeric_limits<T>::min() && b == -1,

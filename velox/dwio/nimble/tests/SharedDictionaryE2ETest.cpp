@@ -39,7 +39,6 @@
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/SchemaSerialization.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
-#include "velox/dwio/nimble/common/tests/ScopedFeatureGate.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryCatalog.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -123,7 +122,6 @@ enum class InvalidDictionaryTarget {
 
 enum class ExternalDictionaryFailure {
   MissingResolver,
-  MissingValue,
 };
 
 enum class FileDictionaryAlphabetOrder {
@@ -208,8 +206,6 @@ std::string_view externalDictionaryFailureName(
   switch (failure) {
     case ExternalDictionaryFailure::MissingResolver:
       return "MissingResolver";
-    case ExternalDictionaryFailure::MissingValue:
-      return "MissingValue";
   }
   NIMBLE_UNREACHABLE("Unsupported external dictionary failure.");
 }
@@ -1469,18 +1465,6 @@ TEST_F(SharedDictionaryE2ETest, sharedStripeDictionaryColumnPhysicalStats) {
   verifyStripeDictionaryPhysicalStatsCovered();
 }
 
-// Same invariant with the stripe-stats write path on. File statistics are then
-// rebuilt by merging per-stripe snapshots, so the snapshot must be taken after
-// the stripe dictionary streams are written: snapshotting earlier shifts the
-// alphabet bytes into the next stripe and loses them outright for the last one.
-TEST_F(
-    SharedDictionaryE2ETest,
-    sharedStripeDictionaryColumnPhysicalStatsWithStripeStats) {
-  test::ScopedFeatureGate stripeStatsGate{
-      FeatureGate::FeatureSet::kStripeStatsWrite};
-  verifyStripeDictionaryPhysicalStatsCovered();
-}
-
 // A stripe whose values are all null never reaches encoding selection, so the
 // dictionary sits the stripe out. The stripe boundary visits every configured
 // dictionary regardless, so it must tolerate one that has nothing to encode.
@@ -1517,6 +1501,119 @@ TEST_F(SharedDictionaryE2ETest, stripeScopeIdleStripe) {
     }
   }
   EXPECT_FALSE(reader.next(kStripeRows, output));
+}
+
+TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWholeStripeBeforeChunking) {
+  // Each batch is one chunk of 16 distinct values, and every batch repeats
+  // them: a chunk alone is all distinct, the stripe repeats 16 values 8 times.
+  constexpr velox::vector_size_t kBatchRows{16};
+  constexpr int kNumBatches{8};
+  velox::test::VectorMaker maker{leafPool_.get()};
+  const auto batch = maker.rowVector(
+      {"value"}, {maker.flatVector<int32_t>(kBatchRows, [](auto row) {
+        return row * 1'000;
+      })});
+
+  struct TestParam {
+    std::string name;
+    bool eagerChunking;
+    bool memoryPressure;
+  };
+  // Eager chunking caps each stream on its own account. Constant memory
+  // pressure runs soft chunking and then escalates to hard chunking.
+  for (const auto& param :
+       {TestParam{"eager chunking", true, false},
+        TestParam{"soft and hard chunking", false, true}}) {
+    SCOPED_TRACE(param.name);
+    auto options = makeSharedDictionaryWriterOptions();
+    options.maxStreamChunkRawSize = kBatchRows * sizeof(int32_t);
+    options.eagerChunking = param.eagerChunking;
+    options.flushPolicyFactory = [memoryPressure = param.memoryPressure] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/
+          [memoryPressure](const StripeProgress&) { return memoryPressure; });
+    };
+    addColumnDictionary(
+        options,
+        sharedDictionaryConfig(
+            SharedDictionaryScope::Stripe, /*dictionaryId=*/0),
+        "value");
+
+    std::string file;
+    Writer writer{
+        batch->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options)};
+    for (int i = 0; i < kNumBatches; ++i) {
+      writer.write(batch);
+    }
+    writer.close();
+
+    const auto tablet = openTablet(file);
+    const auto schema = readSchema(*tablet);
+    const auto typesByStripe = streamDataEncodingTypesByStripe(
+        *tablet, scalarStreamId(*schema->asRow().childAt(0)));
+    ASSERT_EQ(typesByStripe.size(), 1);
+    // The stream is still cut into regular chunks when the stripe flushes.
+    EXPECT_GT(typesByStripe[0].size(), 1);
+    expectStripeEncodingTypes(
+        typesByStripe, /*stripeIndex=*/0, EncodingType::SharedDictionary);
+  }
+}
+
+TEST_F(SharedDictionaryE2ETest, stripeScopeEvaluatesWithChunkingOff) {
+  // With chunking off the stripe is one chunk. 16 distinct values repeated 8
+  // times keep the dictionary; 128 distinct values reject it.
+  constexpr velox::vector_size_t kRows{128};
+  velox::test::VectorMaker maker{leafPool_.get()};
+  struct TestParam {
+    std::string name;
+    std::function<int32_t(velox::vector_size_t)> value;
+    bool keepsDictionary;
+  };
+  for (const auto& param :
+       {TestParam{
+            "repeated values keep the dictionary",
+            [](auto row) { return (row % 16) * 1'000; },
+            true},
+        TestParam{
+            "distinct values reject the dictionary",
+            [](auto row) { return row * 1'000; },
+            false}}) {
+    SCOPED_TRACE(param.name);
+    const auto input = maker.rowVector(
+        {"value"}, {maker.flatVector<int32_t>(kRows, param.value)});
+    auto options = makeSharedDictionaryWriterOptions();
+    options.enableChunking = false;
+    addColumnDictionary(
+        options,
+        sharedDictionaryConfig(
+            SharedDictionaryScope::Stripe, /*dictionaryId=*/0),
+        "value");
+
+    std::string file;
+    Writer writer{
+        input->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options)};
+    writer.write(input);
+    writer.close();
+
+    const auto tablet = openTablet(file);
+    const auto schema = readSchema(*tablet);
+    const auto typesByStripe = streamDataEncodingTypesByStripe(
+        *tablet, scalarStreamId(*schema->asRow().childAt(0)));
+    ASSERT_EQ(typesByStripe.size(), 1);
+    expectStripeEncodingTypes(
+        typesByStripe,
+        /*stripeIndex=*/0,
+        EncodingType::SharedDictionary,
+        param.keepsDictionary ? EncodingTypeComparison::Equal
+                              : EncodingTypeComparison::NotEqual);
+  }
 }
 
 TEST_F(SharedDictionaryE2ETest, fileScopeCompactRowCountRoundTrip) {
@@ -2088,33 +2185,32 @@ TEST_P(SharedDictionaryE2EExternalDictionaryFailureTest, fails) {
           "ExternalDictionaryResolver.");
       break;
     }
-    case ExternalDictionaryFailure::MissingValue: {
-      auto resolver = makeExternalResolver(kDictionaryStripeAlphabetValues);
-      NIMBLE_ASSERT_USER_THROW(
-          write(
-              InputType::FlatMapScalar,
-              SharedDictionaryScope::External,
-              {StripeValueType::Dictionary, StripeValueType::Direct},
-              resolver),
-          "External shared dictionary 17 does not contain value 10000.");
-      break;
-    }
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(
     Failures,
     SharedDictionaryE2EExternalDictionaryFailureTest,
-    testing::Values(
-        ExternalDictionaryFailure::MissingResolver,
-        ExternalDictionaryFailure::MissingValue),
+    testing::Values(ExternalDictionaryFailure::MissingResolver),
     [](const testing::TestParamInfo<ExternalDictionaryFailure>& testInfo) {
       return std::string{externalDictionaryFailureName(testInfo.param)};
     });
 
-TEST_F(
-    SharedDictionaryE2ETest,
-    externalMissingValueAfterFirstChunkFailsStripe) {
+// A pruned External dictionary holds only some of the values. The writer
+// stores the values it misses as exceptions.
+TEST_F(SharedDictionaryE2ETest, externalPrunedDictionaryRoundTrip) {
+  const std::vector<StripeValueType> stripeValueTypes{
+      StripeValueType::Dictionary, StripeValueType::Direct};
+  auto resolver = makeExternalResolver(kDictionaryStripeAlphabetValues);
+  const auto file = write(
+      InputType::FlatMapScalar,
+      SharedDictionaryScope::External,
+      stripeValueTypes,
+      resolver);
+  verifyRoundTrip(file, InputType::FlatMapScalar, stripeValueTypes, resolver);
+}
+
+TEST_F(SharedDictionaryE2ETest, externalMissAfterFirstChunkRoundTrips) {
   auto resolver = makeExternalResolver(kDictionaryStripeAlphabetValues);
   velox::test::VectorMaker maker{leafPool_.get()};
   auto input = maker.rowVector(
@@ -2146,9 +2242,21 @@ TEST_F(
   Writer writer{
       input->type(), std::move(writeFile), *rootPool_, std::move(options)};
   writer.write(input);
-  NIMBLE_ASSERT_USER_THROW(
-      writer.close(),
-      "External shared dictionary 17 does not contain value 42.");
+  writer.close();
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  BatchReadParams params;
+  params.externalDictionaryResolver = resolver;
+  BatchReader reader{readFile, *leafPool_, nullptr, params};
+  velox::VectorPtr output;
+  velox::vector_size_t row{0};
+  while (reader.next(input->size(), output)) {
+    for (velox::vector_size_t i = 0; i < output->size(); ++i) {
+      ASSERT_TRUE(output->equalValueAt(input.get(), i, row + i));
+    }
+    row += output->size();
+  }
+  EXPECT_EQ(row, input->size());
 }
 
 } // namespace

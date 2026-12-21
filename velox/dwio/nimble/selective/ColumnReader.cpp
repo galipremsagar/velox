@@ -18,12 +18,16 @@
 
 #include <memory>
 #include "folly/ScopeGuard.h"
-#include "velox/dwio/nimble/encodings/legacy/EncodingUtils.h"
+#include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 
 #include "velox/dwio/common/TypeUtils.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/selective/ByteColumnReader.h"
+#include "velox/dwio/nimble/selective/CustomColumnDecoder.h"
+#include "velox/dwio/nimble/selective/EncodedColumnReader.h"
 #include "velox/dwio/nimble/selective/FlatMapColumnReader.h"
 #include "velox/dwio/nimble/selective/FloatingPointColumnReader.h"
+#include "velox/dwio/nimble/selective/HybridFlatMapColumnReader.h"
 #include "velox/dwio/nimble/selective/IntegerColumnReader.h"
 #include "velox/dwio/nimble/selective/NullColumnReader.h"
 #include "velox/dwio/nimble/selective/StringColumnReader.h"
@@ -34,6 +38,44 @@
 namespace facebook::nimble {
 
 using namespace facebook::velox;
+
+namespace {
+
+// Returns a reader of a column whose requested type is OPAQUE while its file
+// type is not, when a decoder is registered for the OPAQUE type. Returns
+// nullptr otherwise, and the caller falls back to the normal type
+// compatibility check. Fails if the decoder doesn't accept the column.
+std::unique_ptr<dwio::common::SelectiveColumnReader>
+tryBuildEncodedColumnReader(
+    const TypePtr& requestedType,
+    const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+    NimbleParams& params,
+    common::ScanSpec& scanSpec) {
+  if (requestedType->kind() != TypeKind::OPAQUE ||
+      fileType->type()->kind() == TypeKind::OPAQUE) {
+    return nullptr;
+  }
+  auto registered = findCustomColumnDecoder(*requestedType);
+  if (!registered.has_value()) {
+    return nullptr;
+  }
+
+  // A registered decoder that can't read the column fails the read.
+  const auto& nimbleType = *params.nimbleType();
+  NIMBLE_USER_CHECK(
+      registered->accepts({.fileType = &nimbleType}),
+      "Custom column decoder for {} doesn't accept the column's schema: {}",
+      requestedType->toString(),
+      toString(nimbleType.kind()));
+  return createEncodedColumnReader(
+      requestedType,
+      fileType,
+      params,
+      scanSpec,
+      std::move(registered->decoder));
+}
+
+} // namespace
 
 std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
     const TypePtr& requestedType,
@@ -50,6 +92,13 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
 
   if (isRoot) {
     NIMBLE_CHECK(fileType->type()->isRow());
+  }
+  // A requested OPAQUE type with a registered decoder reads the column encoded,
+  // whatever its file type, so this runs before the type check.
+  if (auto reader = tryBuildEncodedColumnReader(
+          requestedType, fileType, params, scanSpec);
+      reader != nullptr) {
+    return reader;
   }
   dwio::common::typeutils::checkTypeCompatibility(
       *fileType->type(), *requestedType);
@@ -100,6 +149,16 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
       return std::make_unique<StructColumnReader>(
           requestedType, fileType, params, scanSpec, isRoot);
     case TypeKind::ARRAY: {
+      if (nimbleType->isSlidingWindowArray()) {
+        if (!params.streams().hasStream(nimbleType->asSlidingWindowArray()
+                                            .offsetsDescriptor()
+                                            .offset())) {
+          return std::make_unique<NullColumnReader>(
+              requestedType, fileType, params, scanSpec);
+        }
+        return std::make_unique<SlidingWindowArrayColumnReader>(
+            requestedType, fileType, params, scanSpec);
+      }
       if (nimbleType->isArrayWithOffsets()) {
         if (!params.streams().hasStream(nimbleType->asArrayWithOffsets()
                                             .offsetsDescriptor()
@@ -124,10 +183,12 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
       if (nimbleType->isFlatMap()) {
         return createFlatMapColumnReader(
             requestedType, fileType, params, scanSpec);
-      } else if (nimbleType->isSlidingWindowMap()) {
-        if (!params.streams().hasStream(nimbleType->asSlidingWindowMap()
-                                            .offsetsDescriptor()
-                                            .offset())) {
+      } else if (nimbleType->isHybridFlatMap()) {
+        return createHybridFlatMapColumnReader(
+            requestedType, fileType, params, scanSpec);
+      } else if (nimbleType->isMapWithOffsets()) {
+        if (!params.streams().hasStream(
+                nimbleType->asMapWithOffsets().offsetsDescriptor().offset())) {
           return std::make_unique<NullColumnReader>(
               requestedType, fileType, params, scanSpec);
         }
@@ -150,6 +211,22 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
     default:
       NIMBLE_UNSUPPORTED("Unsupported type: {}", fileType->type()->kind());
   }
+}
+
+bool rebindColumnReader(
+    dwio::common::SelectiveColumnReader& reader,
+    NimbleParams& params) {
+  // The readers rebind through the StripeStreams that they share with
+  // 'params', which the caller moved to the new stripe. Compares the addresses
+  // as 'const void*', which fmt prints.
+  const void* const readerStreams =
+      &reader.formatData().as<NimbleData>().streams();
+  const void* const paramsStreams = &params.streams();
+  NIMBLE_CHECK_EQ(
+      readerStreams,
+      paramsStreams,
+      "A reader must rebind with the StripeStreams it was built with.");
+  return reader.rebind(params);
 }
 
 } // namespace facebook::nimble

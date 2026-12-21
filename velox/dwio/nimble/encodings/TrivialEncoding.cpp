@@ -80,8 +80,8 @@ UncompressedData uncompressIfNeeded(
 template <typename T>
 Vector<T> makeScratchVector(
     velox::memory::MemoryPool& pool,
-    const Encoding::Options& options,
-    uint64_t capacity) {
+    uint64_t capacity,
+    const Encoding::Options& options) {
   if (auto* bufferPool = options.bufferPool) {
     if (auto buffer = bufferPool->get(capacity * sizeof(T))) {
       return Vector<T>{std::move(buffer)};
@@ -134,6 +134,37 @@ TrivialEncoding<std::string_view>::TrivialEncoding(
   releaseBuffer(dataUncompressed_);
   blob_ = static_cast<char*>(stringBuffer);
   pos_ = blob_;
+}
+
+bool TrivialEncoding<std::string_view>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory) {
+  row_ = 0;
+  const auto payload = readStringPayload(data, dataOffset());
+  lengths_ =
+      rebindChild(payload.lengths, stringBufferFactory, std::move(lengths_));
+  blob_ = payload.blob.data();
+  releaseBuffer(dataUncompressed_);
+  if (payload.compressionType != CompressionType::Uncompressed) {
+    dataUncompressed_ = Compression::uncompress(
+        *pool_,
+        payload.compressionType,
+        DataType::String,
+        payload.blob,
+        options_.decompressCounter(),
+        options_.bufferPool);
+    blob_ = dataUncompressed_->as<char>();
+    uncompressedDataBytes_ = dataUncompressed_->size();
+  } else {
+    uncompressedDataBytes_ = payload.blob.size();
+  }
+  auto stringBuffer =
+      stringBufferFactory(static_cast<uint32_t>(uncompressedDataBytes_));
+  std::memcpy(stringBuffer, blob_, uncompressedDataBytes_);
+  releaseBuffer(dataUncompressed_);
+  blob_ = static_cast<char*>(stringBuffer);
+  pos_ = blob_;
+  return true;
 }
 
 void TrivialEncoding<std::string_view>::reset() {
@@ -237,11 +268,10 @@ std::string_view TrivialEncoding<std::string_view>::slice(
     uint32_t length,
     Buffer& buffer,
     const Encoding::Options& options) {
-  const auto sourceRowCount =
-      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount);
-  NIMBLE_CHECK_LE(offset, sourceRowCount);
-  NIMBLE_CHECK_LE(length, sourceRowCount - offset);
-  NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
+  EncodingPrefix::checkSliceRange(
+      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount),
+      offset,
+      length);
 
   const auto sourcePrefixSize =
       EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);
@@ -258,7 +288,7 @@ std::string_view TrivialEncoding<std::string_view>::slice(
       EncodingFactory::slice(payload.lengths, offset, length, buffer, options);
   const auto rowEnd = offset + length;
   auto materializedLengths =
-      makeScratchVector<uint32_t>(buffer.getMemoryPool(), options, rowEnd);
+      makeScratchVector<uint32_t>(buffer.getMemoryPool(), rowEnd, options);
   materializedLengths.resize(rowEnd);
   auto lengthsEncoding = EncodingFactory{options}.create(
       buffer.getMemoryPool(),
@@ -321,6 +351,37 @@ TrivialEncoding<bool>::TrivialEncoding(
 
 void TrivialEncoding<bool>::reset() {
   row_ = 0;
+}
+
+bool TrivialEncoding<bool>::rebindImpl(
+    std::string_view data,
+    const std::function<void*(uint32_t)>& /*stringBufferFactory*/) {
+  row_ = 0;
+  NIMBLE_CHECK_FILE_GE(
+      data.size(), dataOffset() + kPrefixSize, "Truncated trivial encoding");
+  releaseBuffer(uncompressed_);
+  bitmap_ = data.data() + dataOffset() + kPrefixSize;
+  const auto compressionType = static_cast<CompressionType>(data[dataOffset()]);
+  if (compressionType != CompressionType::Uncompressed) {
+    uncompressed_ = Compression::uncompress(
+        *pool_,
+        compressionType,
+        DataType::Undefined,
+        {bitmap_, static_cast<size_t>(data.data() + data.size() - bitmap_)},
+        options_.decompressCounter(),
+        options_.bufferPool);
+    bitmap_ = uncompressed_->as<char>();
+    NIMBLE_CHECK_EQ(
+        bitmap_ + FixedBitArray::bufferSize(rowCount(), 1),
+        uncompressed_->as<char>() + uncompressed_->size(),
+        "Unexpected trivial encoding end");
+  } else {
+    NIMBLE_CHECK_EQ(
+        bitmap_ + FixedBitArray::bufferSize(rowCount(), 1),
+        data.data() + data.size(),
+        "Unexpected trivial encoding end");
+  }
+  return true;
 }
 
 void TrivialEncoding<bool>::skip(uint32_t rowCount) {
@@ -433,11 +494,10 @@ std::string_view TrivialEncoding<bool>::slice(
     uint32_t length,
     Buffer& buffer,
     const Encoding::Options& options) {
-  const auto sourceRowCount =
-      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount);
-  NIMBLE_CHECK_LE(offset, sourceRowCount);
-  NIMBLE_CHECK_LE(length, sourceRowCount - offset);
-  NIMBLE_CHECK_GT(length, 0, "Cannot slice zero rows.");
+  EncodingPrefix::checkSliceRange(
+      EncodingPrefix::readRowCount(encoded, options.useVarintRowCount),
+      offset,
+      length);
 
   const auto sourcePrefixSize =
       EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);

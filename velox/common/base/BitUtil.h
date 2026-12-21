@@ -17,6 +17,8 @@
 #pragma once
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Macros.h"
+#include "velox/common/base/Padded.h"
 
 #include <folly/CPortability.h>
 
@@ -30,6 +32,10 @@
 
 #ifdef __BMI2__
 #include <x86intrin.h>
+#endif
+
+#ifdef __CUDACC__
+#include <cuda/std/bit>
 #endif
 
 // Remove once we upgrade folly.
@@ -125,7 +131,7 @@ inline void negate(uint64_t* bits, int32_t size) {
 }
 
 template <typename T, typename U>
-constexpr inline T roundUp(T value, U factor) {
+VELOX_GPU_COMPATIBLE constexpr inline T roundUp(T value, U factor) {
   return (value + (factor - 1)) / factor * factor;
 }
 
@@ -134,11 +140,11 @@ constexpr inline T divRoundUp(T value, U factor) {
   return (value + (factor - 1)) / factor;
 }
 
-constexpr inline uint64_t lowMask(int32_t bits) {
+VELOX_GPU_COMPATIBLE constexpr inline uint64_t lowMask(int32_t bits) {
   return bits >= 64 ? ~uint64_t{0} : (1ULL << bits) - 1;
 }
 
-constexpr inline uint64_t highMask(int32_t bits) {
+VELOX_GPU_COMPATIBLE constexpr inline uint64_t highMask(int32_t bits) {
   return lowMask(bits) << (64 - bits);
 }
 
@@ -191,8 +197,8 @@ inline bool testWords(
       return false;
     }
   }
-  for (int32_t i = firstWord; i + 64 <= lastWord; i += 64) {
-    if (!fullWordFunc(i / 64)) {
+  for (int32_t word = firstWord / 64; word < lastWord / 64; ++word) {
+    if (!fullWordFunc(word)) {
       return false;
     }
   }
@@ -213,8 +219,13 @@ inline bool testWords(
  * @param fullWordFunc function to invoke for a full word;
  *  takes index of the word
  */
+// nvcc checks the callables against the device even for a host caller, so in a
+// CUDA translation unit a host lambda passed here must be implicitly constexpr
+// and the unit built with --expt-relaxed-constexpr. Do not silence that check
+// with nv_exec_check_disable: it would also accept a device caller passing a
+// host-only callable, which nvcc then miscompiles.
 template <typename PartialWordFunc, typename FullWordFunc>
-inline void forEachWord(
+VELOX_GPU_COMPATIBLE inline void forEachWord(
     int32_t begin,
     int32_t end,
     PartialWordFunc partialWordFunc,
@@ -232,8 +243,10 @@ inline void forEachWord(
   if (begin != firstWord) {
     partialWordFunc(begin / 64, highMask(firstWord - begin));
   }
-  for (int32_t i = firstWord; i + 64 <= lastWord; i += 64) {
-    fullWordFunc(i / 64);
+  // Counts word indices so that compilers see consecutive words and emit
+  // memset or vector loads and stores.
+  for (int32_t word = firstWord / 64; word < lastWord / 64; ++word) {
+    fullWordFunc(word);
   }
   if (end != lastWord) {
     partialWordFunc(lastWord / 64, lowMask(end - lastWord));
@@ -356,15 +369,30 @@ inline void fillBits(uint64_t* bits, int32_t begin, int32_t end, bool value) {
       [bits, value](int32_t idx) { bits[idx] = value ? -1 : 0; });
 }
 
-inline int32_t countBits(const uint64_t* bits, int32_t begin, int32_t end) {
+namespace detail {
+// Returns the number of set bits in 'word'. Device code must not call
+// std::popcount: for a 64-bit word it calls a builtin that nvcc lacks on the
+// device, and under --expt-relaxed-constexpr the kernel then computes a wrong
+// count with no diagnostic.
+VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int popcount(uint64_t word) {
+#ifdef __CUDA_ARCH__
+  return cuda::std::popcount(word);
+#else
+  return std::popcount(word);
+#endif
+}
+} // namespace detail
+
+VELOX_GPU_COMPATIBLE inline int32_t
+countBits(const uint64_t* bits, int32_t begin, int32_t end) {
   int32_t count = 0;
   forEachWord(
       begin,
       end,
       [&count, bits](int32_t idx, uint64_t mask) {
-        count += std::popcount(bits[idx] & mask);
+        count += detail::popcount(bits[idx] & mask);
       },
-      [&count, bits](int32_t idx) { count += std::popcount(bits[idx]); });
+      [&count, bits](int32_t idx) { count += detail::popcount(bits[idx]); });
   return count;
 }
 
@@ -887,18 +915,20 @@ void copyBitsBackward(
 /// contiguous bits of source are scattered in place. The positions of 'target'
 /// where 'targetMask' is 0 are 0. A sample use case is reading a column of
 /// boolean with nulls. The booleans from the column get inserted into the
-/// places given by ones in the present bitmap. All source, target and mask bit
-/// arrays are accessed at 64 bit width and must have a minimum of 64 bits plus
-/// one addressable byte after the last bit. Using std::vector as a
-/// bit array without explicit padding, for example, can crash with
-/// access to unmapped address if the vector happens to border on
-/// unmapped memory.
+/// places given by ones in the present bitmap.
+///
+/// Alignment: 'targetMask' must be 8-byte aligned. 'source' and 'target' need
+/// not be on x86: they are read and written as uint64_t words at byte offsets,
+/// which other targets may require aligned.
+/// Padding: simd::kPadding bytes after each argument. 'source' and
+/// 'targetMask' are read, and 'target' is read and rewritten, 8 bytes at a
+/// time, up to 7 bytes past their last byte.
 void scatterBits(
     int32_t numSource,
     int32_t numTarget,
-    const char* source,
-    const uint64_t* targetMask,
-    char* target);
+    Padded<const char> source,
+    Padded<const uint64_t> targetMask,
+    Padded<char> target);
 
 /// Extract bits from integer 'a' at the corresponding bit locations specified
 /// by 'mask' to contiguous low bits in return value; the remaining upper bits

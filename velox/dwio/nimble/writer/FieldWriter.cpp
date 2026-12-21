@@ -16,10 +16,13 @@
 #include "velox/dwio/nimble/writer/FieldWriter.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
-#include <numeric>
+#include <limits>
+#include <optional>
 #include <type_traits>
 
+#include <folly/container/F14Set.h>
 #include <folly/system/HardwareConcurrency.h>
 #include "velox/common/base/CompareFlags.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
@@ -84,8 +87,6 @@ template <>
 struct NimbleTypeTraits<velox::TypeKind::VARBINARY> {
   static constexpr ScalarKind scalarKind = ScalarKind::Binary;
 };
-
-constexpr uint64_t kTimestampLogicalSize = 12;
 
 template <bool addNulls, typename Vector, typename Consumer, typename IndexOp>
 uint64_t iterateNonNulls(
@@ -613,7 +614,7 @@ class RowFieldWriter : public FieldWriter {
             typeBuilder_->asRow().nullsDescriptor(),
             type->id())},
         statisticsCollector_{context.getStatsCollector(type->id())},
-        ignoreNulls_{type->id() == 0 && context.ignoreTopLevelNulls()} {
+        ignoreTopLevelNulls_{type->id() == 0 && context.ignoreTopLevelNulls()} {
     auto rowType =
         std::dynamic_pointer_cast<const velox::RowType>(type->type());
 
@@ -677,9 +678,12 @@ class RowFieldWriter : public FieldWriter {
           "Schema mismatch: expected {} fields, but got {} fields",
           fields_.size(),
           ctx.row->childrenSize());
-      nullsStream_.ensureAdditionalNullsCapacity(
-          vector->mayHaveNulls(), ctx.size);
-      if (ctx.row->mayHaveNulls() && !ignoreNulls_) {
+
+      // Ignored top-level nulls leave no null bits to fill.
+      const bool mayHaveNulls =
+          ctx.row->mayHaveNulls() && !ignoreTopLevelNulls_;
+      nullsStream_.ensureAdditionalNullsCapacity(mayHaveNulls, ctx.size);
+      if (mayHaveNulls) {
         ctx.childRangesPtr = &ctx.childRanges;
         auto nonNullCount = iterateNonNullIndices<true>(
             ranges,
@@ -703,8 +707,8 @@ class RowFieldWriter : public FieldWriter {
           ctx.row->childrenSize());
       ctx.childRangesPtr = &ctx.childRanges;
       nullsStream_.ensureAdditionalNullsCapacity(
-          decoded.mayHaveNulls(), ctx.size);
-      auto nonNullCount = ignoreNulls_
+          decoded.mayHaveNulls() && !ignoreTopLevelNulls_, ctx.size);
+      auto nonNullCount = ignoreTopLevelNulls_
           ? iterateNonNullIndices<false>(
                 ranges,
                 nullsStream_.mutableNonNulls(),
@@ -733,7 +737,9 @@ class RowFieldWriter : public FieldWriter {
   std::vector<std::unique_ptr<FieldWriter>> fields_;
   NullsStreamData& nullsStream_;
   StatisticsCollector* statisticsCollector_;
-  bool ignoreNulls_;
+
+  // Treats root ROWs as present while preserving child-field nulls.
+  bool ignoreTopLevelNulls_;
 };
 
 class MultiValueFieldWriter : public FieldWriter {
@@ -881,7 +887,22 @@ class MapFieldWriter : public MultiValueFieldWriter {
   void write(const velox::VectorPtr& vector, const OrderedRanges& ranges)
       override {
     OrderedRanges childRanges;
-    auto map = ingestLengths<velox::MapVector>(vector, ranges, childRanges);
+    velox::MapVectorPtr flatMapAsMap;
+    velox::VectorPtr input = vector;
+    if (vector->wrappedVector()->encoding() ==
+        velox::VectorEncoding::Simple::FLAT_MAP) {
+      flatMapAsMap = vector->wrappedVector()
+                         ->asUnchecked<velox::FlatMapVector>()
+                         ->toMapVector();
+      if (vector->encoding() == velox::VectorEncoding::Simple::FLAT_MAP) {
+        input = flatMapAsMap;
+      } else {
+        auto decodingContext = context_.decodingContext();
+        input = decodingContext.decode(vector, ranges)
+                    .wrap(flatMapAsMap, *vector, vector->size());
+      }
+    }
+    auto map = ingestLengths<velox::MapVector>(input, ranges, childRanges);
     if (childRanges.size() > 0) {
       keys_->write(map->mapKeys(), childRanges);
       values_->write(map->mapValues(), childRanges);
@@ -905,17 +926,17 @@ class MapFieldWriter : public MultiValueFieldWriter {
   StatisticsCollector* statisticsCollector_;
 };
 
-class SlidingWindowMapFieldWriter : public FieldWriter {
+class MapWithOffsetsFieldWriter : public FieldWriter {
  public:
-  SlidingWindowMapFieldWriter(
+  MapWithOffsetsFieldWriter(
       FieldWriterContext& context,
       const std::shared_ptr<const velox::dwio::common::TypeWithId>& type)
-      : FieldWriter{context, context.schemaBuilder().createSlidingWindowMapTypeBuilder()},
+      : FieldWriter{context, context.schemaBuilder().createMapWithOffsetsTypeBuilder()},
         offsetsStream_{context.createNullableContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().offsetsDescriptor(),
+            typeBuilder_->asMapWithOffsets().offsetsDescriptor(),
             type->id())},
         lengthsStream_{context.createContentStreamData<uint32_t>(
-            typeBuilder_->asSlidingWindowMap().lengthsDescriptor(),
+            typeBuilder_->asMapWithOffsets().lengthsDescriptor(),
             type->id())},
         currentOffset_(0),
         cached_{false},
@@ -928,7 +949,7 @@ class SlidingWindowMapFieldWriter : public FieldWriter {
     NIMBLE_DCHECK_EQ(type->size(), 2, "Invalid map type.");
     keys_ = FieldWriter::create(context, type->childAt(0));
     values_ = FieldWriter::create(context, type->childAt(1));
-    typeBuilder_->asSlidingWindowMap().setChildren(
+    typeBuilder_->asMapWithOffsets().setChildren(
         keys_->typeBuilder(), values_->typeBuilder());
     cachedValue_ = velox::MapVector::create(
         type->type(), 1, context.bufferMemoryPool().get());
@@ -1339,6 +1360,7 @@ class FlatMapValueFieldWriter {
 
   void reset() {
     inMapStream_.reset();
+    ranges_.clear();
     // File stats collection is done sequentially onto
     // the same underlying object.
     // We will allocate additional stat builders per value writer
@@ -2026,20 +2048,74 @@ class FlatMapFieldWriter : public FieldWriter {
   SharedStatisticsCollector* keyStatisticsCollector_{nullptr};
 };
 
+// Returns the Hybrid FlatMap configuration of node `nodeId`. Fails when the
+// node has none.
+const HybridFlatMap& configuredHybridFlatMap(
+    FieldWriterContext& context,
+    uint32_t nodeId) {
+  const auto* hybridMap = context.hybridFlatMapNode(nodeId);
+  NIMBLE_CHECK_NOT_NULL(
+      hybridMap, "Hybrid FlatMap grouping is missing for node {}.", nodeId);
+  return *hybridMap;
+}
+
 template <velox::TypeKind K>
 class HybridFlatMapFieldWriter : public FieldWriter {
   using KeyType = typename velox::TypeTraits<K>::NativeType;
+  // String keys are copied into the context string buffer, which lives until
+  // the batch is serialized.
+  using StreamKeyType = std::
+      conditional_t<K == velox::TypeKind::VARCHAR, std::string_view, KeyType>;
 
-  // Keys live in the type builder so the schema catalog and key-presence
-  // bitmaps share one order.
+  // Grouped keys live in hybridMap_, and the type builder reads them in place.
+  // With a bitmap, the Default keys live in defaultKeys_, which the type
+  // builder also views, so the schema catalog and the key-presence bitmaps
+  // share one order. A Default group that lists its keys per batch writes them
+  // to its key-presence stream instead.
   struct Group {
-    uint32_t groupId{};
-    ContentStreamData<bool>& keyPresenceStream;
+    Group(
+        uint32_t groupId,
+        ContentStreamData<bool>* keyPresenceBitmap,
+        ContentStreamData<StreamKeyType>* keyPresenceList,
+        ContentStreamData<bool>& inMapStream,
+        std::unique_ptr<FieldWriter> valueWriter)
+        : groupId{groupId},
+          keyPresenceBitmap{keyPresenceBitmap},
+          keyPresenceList{keyPresenceList},
+          inMapStream{inMapStream},
+          valueWriter{std::move(valueWriter)} {
+      NIMBLE_CHECK_NE(
+          keyPresenceBitmap == nullptr,
+          keyPresenceList == nullptr,
+          "Hybrid FlatMap group must have exactly one key-presence stream: {}.",
+          groupId);
+      if (keyPresenceBitmap == nullptr) {
+        NIMBLE_CHECK_EQ(
+            groupId,
+            HybridFlatMap::kDefaultGroupId,
+            "Only the Hybrid FlatMap Default group lists its keys.");
+      }
+    }
+
+    uint32_t groupId;
+    // Key-presence stream as a bitmap over schema keys; null for a group
+    // that lists its keys.
+    ContentStreamData<bool>* keyPresenceBitmap;
+    // Key-presence stream as the batch's present keys, in first-seen order;
+    // set only for a group that lists its keys.
+    ContentStreamData<StreamKeyType>* keyPresenceList;
+    // Key-major row-presence bits of the group's present keys.
     ContentStreamData<bool>& inMapStream;
+    // Writes the values of every present key into the group's value subtree.
     std::unique_ptr<FieldWriter> valueWriter;
 
     void reset() {
-      keyPresenceStream.reset();
+      if (keyPresenceBitmap != nullptr) {
+        keyPresenceBitmap->reset();
+      }
+      if (keyPresenceList != nullptr) {
+        keyPresenceList->reset();
+      }
       inMapStream.reset();
       valueWriter->reset();
     }
@@ -2047,6 +2123,8 @@ class HybridFlatMapFieldWriter : public FieldWriter {
 
   struct KeyBatch {
     size_t groupIndex{0};
+    // Position of a listed Default key in the batch's first-seen order.
+    uint32_t defaultKeyGroupOrdinal{0};
     std::vector<bool> inMap;
     std::vector<velox::vector_size_t> valueIndices;
   };
@@ -2058,9 +2136,47 @@ class HybridFlatMapFieldWriter : public FieldWriter {
       : FieldWriter(
             context,
             context.schemaBuilder().createHybridFlatMapTypeBuilder(
-                NimbleTypeTraits<K>::scalarKind)),
+                NimbleTypeTraits<K>::scalarKind,
+                configuredHybridFlatMap(context, type->id())
+                    .defaultGroupKeyPresenceMode(),
+                /*projection=*/false,
+                context.hybridFlatMapGroupKeysLayout())),
         valueType_{type->childAt(1)},
+        hasDictionaryArrayValues_{[&] {
+          const auto& valueType = *type->childAt(1);
+          for (auto id = valueType.id(); id <= valueType.maxId(); ++id) {
+            if (context.hasDictionaryArrayNodeId(id)) {
+              return true;
+            }
+          }
+          return false;
+        }()},
         nodeId_{type->id()},
+        hybridMap_{[&] {
+          const auto& hybridFlatMap =
+              configuredHybridFlatMap(context, type->id());
+
+          // The writer appends the Default keys it sees, so it needs a Default
+          // group that lists none, as every writer configuration has. A
+          // schema's groups may leave Default out or list its recorded keys.
+          // A configuration must come from the writer constructor, the only
+          // one that checks keys are canonical. This guard checks only the
+          // Default group and the key kind. Copies share the groups and the
+          // key index.
+          const auto& defaultGroup = hybridFlatMap.groups().back();
+          NIMBLE_USER_CHECK(
+              HybridFlatMap::isDefaultGroup(defaultGroup.groupId),
+              "Hybrid FlatMap configuration must have a Default group.");
+          NIMBLE_USER_CHECK(
+              defaultGroup.groupKeys.empty(),
+              "Hybrid FlatMap configuration cannot list Default keys.");
+          NIMBLE_USER_CHECK_EQ(
+              hybridFlatMap.keyKind(),
+              NimbleTypeTraits<K>::scalarKind,
+              "Hybrid FlatMap configuration is for keys of another type.");
+          return hybridFlatMap;
+        }()},
+        hybridTypeBuilder_{typeBuilder_->asHybridFlatMap()},
         nullsStream_{context_.createNullsStreamData(
             typeBuilder_->asHybridFlatMap().nullsDescriptor(),
             type->id())} {
@@ -2070,6 +2186,11 @@ class HybridFlatMapFieldWriter : public FieldWriter {
 
   void write(const velox::VectorPtr& vector, const OrderedRanges& ranges)
       override {
+    // A write without rows ends no stripe, so nothing would reset it, and it
+    // must not use up the stripe's one write.
+    if (ranges.size() == 0) {
+      return;
+    }
     ingestMap(vector, ranges);
   }
 
@@ -2146,109 +2267,76 @@ class HybridFlatMapFieldWriter : public FieldWriter {
   }
 
   std::string canonicalKey(std::string_view key) const {
-    NIMBLE_USER_CHECK(
-        !key.empty(),
-        "Hybrid FlatMap key cannot be empty for node {}.",
-        nodeId_);
-    if constexpr (K == velox::TypeKind::VARCHAR) {
-      return std::string(key);
-    } else {
-      const auto parsed = folly::tryTo<KeyType>(key);
-      NIMBLE_USER_CHECK(
-          parsed.hasValue(),
-          "Hybrid FlatMap key '{}' cannot be parsed for node {}.",
-          key,
-          nodeId_);
-      const auto canonical = flatMapKeyToString(parsed.value());
-      NIMBLE_USER_CHECK_EQ(
-          canonical,
-          key,
-          "Hybrid FlatMap key '{}' is not canonical for node {}.",
-          key,
-          nodeId_);
-      return canonical;
-    }
+    return HybridFlatMap::canonicalKey(NimbleTypeTraits<K>::scalarKind, key);
+  }
+
+  // Returns the keys the schema lists for group `groupIndex` of hybridMap_:
+  // the grouped keys of an explicit group, or the Default keys this writer
+  // appends to defaultKeys_.
+  const std::vector<std::string>& groupKeys(size_t groupIndex) const {
+    const auto& group = hybridMap_.groups()[groupIndex];
+    return HybridFlatMap::isDefaultGroup(group.groupId) ? defaultKeys_
+                                                        : group.groupKeys;
   }
 
   // Materializes the fixed group topology and its physical stream descriptors.
-  // reset() retains only this immutable grouping state.
+  // reset() keeps this grouping state and the Default keys in defaultKeys_,
+  // which the schema views.
   void initGroups() {
-    auto* configuredHybridMap = context_.hybridFlatMapNode(nodeId_);
-    NIMBLE_CHECK_NOT_NULL(
-        configuredHybridMap,
-        "Hybrid FlatMap grouping is missing for node {}.",
-        nodeId_);
-
-    HybridFlatMap& hybridMap = *configuredHybridMap;
-    for (auto& group : hybridMap.groups) {
-      for (auto& key : group.groupKeys) {
-        key = canonicalKey(key);
-      }
-      std::sort(group.groupKeys.begin(), group.groupKeys.end());
-    }
+    const auto& hybridGroups = hybridMap_.groups();
     auto& hybridTypeBuilder = typeBuilder_->asHybridFlatMap();
 
-    groups_.reserve(hybridMap.groups.size());
-    const auto configuredGroupKeyCount = std::accumulate(
-        hybridMap.groups.begin(),
-        hybridMap.groups.end(),
-        size_t{0},
-        [](size_t count, const auto& group) {
-          return count + group.groupKeys.size();
-        });
-    groupByKey_.reserve(configuredGroupKeyCount);
+    groups_.reserve(hybridGroups.size());
 
     // Each group owns a complete value subtree; the schema node carries its
-    // key-presence and in-map descriptors.
-    const auto addGroup = [&](uint32_t groupId,
-                              std::vector<std::string> groupKeys) {
+    // key-presence and in-map descriptors. The schema views the grouped
+    // keys in hybridMap_ and the Default keys in defaultKeys_.
+    const auto addGroup = [&](size_t groupIndex) {
+      const auto& group = hybridGroups[groupIndex];
+      const auto groupId = group.groupId;
       auto valueWriter = FieldWriter::create(context_, valueType_);
       const auto descriptors = hybridTypeBuilder.addGroup(
-          groupId, std::move(groupKeys), valueWriter->typeBuilder());
-      auto& keyPresenceStream = context_.createContentStreamData<bool>(
-          descriptors.keyPresenceDescriptor, nodeId_);
+          groupId, groupKeys(groupIndex), valueWriter->typeBuilder());
+      // The reader consumes each group's key-presence and in-map metadata
+      // atomically. Streams are created in offset order, key presence first.
+      ContentStreamData<bool>* keyPresenceBitmap{nullptr};
+      ContentStreamData<StreamKeyType>* keyPresenceList{nullptr};
+      if (hybridTypeBuilder.useKeyPresentList(groupId)) {
+        keyPresenceList = &context_.createContentStreamData<StreamKeyType>(
+            descriptors.keyPresenceDescriptor, nodeId_);
+        keyPresenceList->disableChunking();
+      } else {
+        keyPresenceBitmap = &context_.createContentStreamData<bool>(
+            descriptors.keyPresenceDescriptor, nodeId_);
+        keyPresenceBitmap->disableChunking();
+      }
       auto& inMapStream = context_.createContentStreamData<bool>(
           descriptors.inMapDescriptor, nodeId_);
-      // The reader consumes each group's key-presence and in-map metadata
-      // atomically.
-      keyPresenceStream.disableChunking();
       inMapStream.disableChunking();
 
       groups_.emplace_back(
-          Group{
-              .groupId = groupId,
-              .keyPresenceStream = keyPresenceStream,
-              .inMapStream = inMapStream,
-              .valueWriter = std::move(valueWriter),
-          });
+          groupId,
+          keyPresenceBitmap,
+          keyPresenceList,
+          inMapStream,
+          std::move(valueWriter));
     };
 
-    // Build the writer-lifetime lookup for configured keys. Default keys join
-    // this lookup when first observed and retain that schema ordinal.
-    for (const auto& configuredGroup : hybridMap.groups) {
-      const auto groupIndex = groups_.size();
-      const bool isDefault =
-          configuredGroup.groupId == HybridFlatMap::kDefaultGroupId;
-      NIMBLE_USER_CHECK(
-          !isDefault || configuredGroup.groupKeys.empty(),
-          "Hybrid FlatMap Default group keys are appended in first-seen "
-          "order and cannot be configured for node {}.",
-          nodeId_);
-      addGroup(configuredGroup.groupId, configuredGroup.groupKeys);
-      if (isDefault) {
+    // Groups are added in hybridMap_'s order, so its group indexes are groups_
+    // indexes, and hybridMap_ finds the group of each grouped key.
+    for (size_t groupIndex = 0; groupIndex < hybridGroups.size();
+         ++groupIndex) {
+      addGroup(groupIndex);
+      if (HybridFlatMap::isDefaultGroup(hybridGroups[groupIndex].groupId)) {
         defaultGroupIndex_ = groupIndex;
-        continue;
-      }
-      for (const auto& key : configuredGroup.groupKeys) {
-        const bool uniqueKey = groupByKey_.emplace(key, groupIndex).second;
-        NIMBLE_CHECK(uniqueKey, "Duplicate Hybrid FlatMap key: '{}'.", key);
       }
     }
 
-    // ingestMap() reads group i's keys from type builder group i.
+    // Type builder group i views hybridGroups[i]'s keys, or defaultKeys_ for
+    // Default. ingestMap() reads the same keys for groups_[i].
     NIMBLE_CHECK_EQ(hybridTypeBuilder.groupCount(), groups_.size());
 
-    NIMBLE_USER_CHECK(
+    NIMBLE_CHECK(
         defaultGroupIndex_.has_value(),
         "Hybrid FlatMap requires a Default group for node {}.",
         nodeId_);
@@ -2257,23 +2345,83 @@ class HybridFlatMapFieldWriter : public FieldWriter {
   KeyBatch& getOrCreateKeyBatch(
       const std::string& key,
       uint32_t nonNullCount,
-      folly::F14FastMap<std::string, KeyBatch>& batches) {
+      folly::F14FastMap<std::string, KeyBatch>& batches,
+      uint32_t& numDefaultGroupKeys) {
     auto [batch, inserted] = batches.try_emplace(key);
     if (!inserted) {
       return batch->second;
     }
-    auto group = groupByKey_.find(key);
-    if (group == groupByKey_.end()) {
+    auto groupIndex = hybridMap_.findGroup(key);
+    if (!groupIndex.has_value()) {
       NIMBLE_CHECK(
           defaultGroupIndex_.has_value(),
           "Hybrid FlatMap Default group is not initialized.");
-      typeBuilder_->asHybridFlatMap().appendDefaultGroupKey(key);
-      group = groupByKey_.emplace(key, *defaultGroupIndex_).first;
+      // hybridMap_ holds every grouped key, so a Default key never belongs to
+      // an explicit group. Readers rely on this.
+      if (hybridTypeBuilder_.useKeyPresentList(
+              HybridFlatMap::kDefaultGroupId)) {
+        batch->second.groupIndex = *defaultGroupIndex_;
+        batch->second.defaultKeyGroupOrdinal = numDefaultGroupKeys++;
+        batch->second.inMap.resize(nonNullCount, false);
+        return batch->second;
+      }
+      // With a bitmap, Default keys join the schema when first observed, in
+      // defaultKeys_, which the type builder views, and retain that schema
+      // ordinal.
+      if (defaultKeySet_.insert(key).second) {
+        defaultKeys_.push_back(key);
+      }
+      groupIndex = *defaultGroupIndex_;
     }
-    const auto groupIndex = group->second;
-    batch->second.groupIndex = groupIndex;
+    batch->second.groupIndex = *groupIndex;
     batch->second.inMap.resize(nonNullCount, false);
     return batch->second;
+  }
+
+  // Returns the listed Default keys of one batch in first-seen order. The
+  // batch map's iteration order is unspecified, so each key is placed by its
+  // ordinal.
+  std::vector<const std::pair<const std::string, KeyBatch>*> defaultKeyBatches(
+      const folly::F14FastMap<std::string, KeyBatch>& batches,
+      uint32_t numDefaultGroupKeys) const {
+    std::vector<const std::pair<const std::string, KeyBatch>*> defaultBatches(
+        numDefaultGroupKeys, nullptr);
+    for (const auto& entry : batches) {
+      if (entry.second.groupIndex == *defaultGroupIndex_) {
+        NIMBLE_CHECK_LT(
+            entry.second.defaultKeyGroupOrdinal, numDefaultGroupKeys);
+        defaultBatches[entry.second.defaultKeyGroupOrdinal] = &entry;
+      }
+    }
+    return defaultBatches;
+  }
+
+  // Appends one present key's row-presence bits and value positions to the
+  // group's streams.
+  void appendPresentKey(
+      const KeyBatch& batch,
+      Group& group,
+      std::vector<velox::vector_size_t>& groupValueIndices) {
+    auto& inMap = group.inMapStream.mutableData();
+    for (const auto present : batch.inMap) {
+      inMap.push_back(present);
+    }
+    groupValueIndices.insert(
+        groupValueIndices.end(),
+        batch.valueIndices.begin(),
+        batch.valueIndices.end());
+  }
+
+  // Lists one present Default key in Default's key-presence stream. `key` is
+  // the canonical string form, so integer keys parse back to their value.
+  void appendDefaultGroupKeyList(std::string_view key, Group& group) {
+    if constexpr (K == velox::TypeKind::VARCHAR) {
+      group.keyPresenceList->mutableData().push_back(
+          context_.stringBuffer().writeString(key));
+      group.keyPresenceList->extraMemory() += key.size();
+    } else {
+      group.keyPresenceList->mutableData().push_back(folly::to<KeyType>(key));
+    }
   }
 
   // Presents values to the group's writer in catalog-key order through a
@@ -2283,6 +2431,19 @@ class HybridFlatMapFieldWriter : public FieldWriter {
       const velox::VectorPtr& values,
       const std::vector<velox::vector_size_t>& valueIndices) {
     if (valueIndices.empty()) {
+      return;
+    }
+
+    // A dictionary array writer takes a dictionary whose indices never
+    // decrease as already deduplicated, so it would keep repeated arrays.
+    // Positions in increasing order go to it as ranges of the flat values.
+    if (hasDictionaryArrayValues_ &&
+        std::is_sorted(valueIndices.begin(), valueIndices.end())) {
+      OrderedRanges ranges;
+      for (const auto index : valueIndices) {
+        ranges.add(index, 1);
+      }
+      group.valueWriter->write(values, ranges);
       return;
     }
     // The indices are key-major positions in the original MapVector value
@@ -2303,10 +2464,17 @@ class HybridFlatMapFieldWriter : public FieldWriter {
   }
 
   // Builds per-key state for one MapVector batch, then emits each group's key
-  // presence bitmap in schema order. Row ordinals exclude null maps. Default
-  // keys remain in the schema catalog across resets in first-seen order.
+  // presence bitmap in schema order. Row ordinals exclude null maps. With a
+  // bitmap, Default keys remain in defaultKeys_, the schema catalog, across
+  // resets in first-seen order; a Default group that lists its keys emits each
+  // batch's keys in first-seen order within the batch instead.
   void ingestMap(const velox::VectorPtr& vector, const OrderedRanges& ranges) {
-    NIMBLE_CHECK(!written_, "Hybrid FlatMap supports one write per reset.");
+    // The streams of a stripe hold one key-major batch, which a second write
+    // cannot extend.
+    NIMBLE_USER_CHECK(
+        !written_,
+        "A stripe with a Hybrid FlatMap column must hold the rows of one "
+        "write. Call flush() after each write().");
     written_ = true;
     NIMBLE_USER_CHECK_EQ(
         vector->type()->kind(),
@@ -2332,6 +2500,11 @@ class HybridFlatMapFieldWriter : public FieldWriter {
     } else {
       auto decodingContext = context_.decodingContext();
       auto& decodedMap = decodingContext.decode(vector, ranges);
+      if (decodedMap.base()->encoding() ==
+          velox::VectorEncoding::Simple::FLAT_MAP) {
+        NIMBLE_NOT_IMPLEMENTED(
+            "FlatMapVector input to a Hybrid FlatMap column is not implemented yet.");
+      }
       map = decodedMap.base()->template as<velox::MapVector>();
       NIMBLE_USER_CHECK_NOT_NULL(
           map, "Hybrid FlatMap requires MapVector-backed MAP input.");
@@ -2350,22 +2523,31 @@ class HybridFlatMapFieldWriter : public FieldWriter {
     // row ordinals back to positions in the original batch.
     const auto nonNullCount = static_cast<uint32_t>(nonNullRows.size());
     folly::F14FastMap<std::string, KeyBatch> batches;
-    batches.reserve(groupByKey_.size());
+    batches.reserve(hybridMap_.numGroupedKeys() + defaultKeySet_.size());
+    uint32_t numDefaultGroupKeys{0};
     uint64_t totalKeyCount{0};
     uint64_t totalKeyStringSize{0};
     auto processMap = [&](velox::vector_size_t row,
                           const auto& keysVector,
                           uint32_t rowOrdinal) {
       totalKeyCount += lengths[row];
+      const bool keysMayHaveNulls = keysVector.hasNulls();
       for (auto entry = offsets[row], end = entry + lengths[row]; entry < end;
            ++entry) {
+        if (keysMayHaveNulls) {
+          NIMBLE_USER_CHECK(
+              !keysVector.isNullAt(entry),
+              "Hybrid FlatMap keys cannot be null for node {}.",
+              nodeId_);
+        }
         const auto keyValue = keysVector.valueAt(entry);
         const auto key = canonicalKey(flatMapKeyToString(keyValue));
         if constexpr (K == velox::TypeKind::VARCHAR) {
           totalKeyStringSize += key.size();
         }
 
-        auto& batch = getOrCreateKeyBatch(key, nonNullCount, batches);
+        auto& batch = getOrCreateKeyBatch(
+            key, nonNullCount, batches, numDefaultGroupKeys);
         NIMBLE_CHECK(
             !batch.inMap[rowOrdinal],
             "Duplicate key: {} at hybrid FlatMap with node id {}",
@@ -2397,36 +2579,40 @@ class HybridFlatMapFieldWriter : public FieldWriter {
     NIMBLE_CHECK(
         defaultGroupIndex_.has_value(),
         "Hybrid FlatMap Default group is not initialized.");
-    const auto& hybridTypeBuilder = typeBuilder_->asHybridFlatMap();
     for (size_t groupIndex = 0; groupIndex < groups_.size(); ++groupIndex) {
       auto& group = groups_[groupIndex];
-      const auto& groupKeys = hybridTypeBuilder.groupAt(groupIndex).groupKeys;
+      std::vector<velox::vector_size_t> groupValueIndices;
+      if (group.keyPresenceList != nullptr) {
+        NIMBLE_CHECK_EQ(
+            groupIndex,
+            *defaultGroupIndex_,
+            "Only the Hybrid FlatMap Default group lists its keys.");
+        for (const auto* entry :
+             defaultKeyBatches(batches, numDefaultGroupKeys)) {
+          appendDefaultGroupKeyList(entry->first, group);
+          appendPresentKey(entry->second, group, groupValueIndices);
+        }
+        writeGroupValues(group, values, groupValueIndices);
+        continue;
+      }
+      const auto& keys = groupKeys(groupIndex);
       const bool hasPresentKey =
-          std::any_of(groupKeys.begin(), groupKeys.end(), [&](const auto& key) {
+          std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
             return batches.contains(key);
           });
       if (!hasPresentKey) {
         continue;
       }
-      std::vector<velox::vector_size_t> groupValueIndices;
-      auto& keyPresence = group.keyPresenceStream.mutableData();
-      for (const auto& key : groupKeys) {
+      auto& keyPresence = group.keyPresenceBitmap->mutableData();
+      for (const auto& key : keys) {
         const auto batchIt = batches.find(key);
         const bool keyPresent = batchIt != batches.end();
         keyPresence.push_back(keyPresent);
         if (batchIt == batches.end()) {
           continue;
         }
-        const auto& batch = batchIt->second;
-        NIMBLE_DCHECK_EQ(batch.groupIndex, groupIndex);
-        auto& inMap = group.inMapStream.mutableData();
-        for (const auto present : batch.inMap) {
-          inMap.push_back(present);
-        }
-        groupValueIndices.insert(
-            groupValueIndices.end(),
-            batch.valueIndices.begin(),
-            batch.valueIndices.end());
+        NIMBLE_DCHECK_EQ(batchIt->second.groupIndex, groupIndex);
+        appendPresentKey(batchIt->second, group, groupValueIndices);
       }
       writeGroupValues(group, values, groupValueIndices);
     }
@@ -2440,10 +2626,26 @@ class HybridFlatMapFieldWriter : public FieldWriter {
   }
 
   const std::shared_ptr<const velox::dwio::common::TypeWithId>& valueType_;
+
+  // Whether the value subtree has dictionary arrays. writeGroupValues() then
+  // passes increasing positions as ranges of the flat values.
+  const bool hasDictionaryArrayValues_;
   const uint32_t nodeId_;
+  // The column's Hybrid FlatMap for its key type: a copy of the one in the
+  // writer options, which shares its groups and the lookup that finds the
+  // group of each grouped key. The type builder and ingestMap() read the
+  // grouped keys in these shared groups.
+  const HybridFlatMap hybridMap_;
+  const HybridFlatMapTypeBuilder& hybridTypeBuilder_;
   NullsStreamData& nullsStream_;
   std::vector<Group> groups_;
-  folly::F14FastMap<std::string, size_t> groupByKey_;
+  // The schema's Default keys. Its type builder views them in every mode, so
+  // the schema is read only while this writer lives. They hold keys only with
+  // a bitmap, in first-seen order, which is the order of the Default
+  // key-presence bits. reset() keeps them.
+  std::vector<std::string> defaultKeys_;
+  // The keys of defaultKeys_, so a known Default key costs one hash.
+  folly::F14FastSet<std::string> defaultKeySet_;
   std::optional<size_t> defaultGroupIndex_;
   SharedStatisticsCollector* statisticsCollector_{nullptr};
   SharedStatisticsCollector* keyStatisticsCollector_{nullptr};
@@ -2509,41 +2711,35 @@ std::unique_ptr<FieldWriter> createHybridFlatMapFieldWriter(
       velox::TypeKind::MAP,
       "Unexpected hybrid FlatMap field type.");
   NIMBLE_DCHECK_EQ(type->size(), 2, "Invalid hybrid FlatMap field type.");
-  const auto kind = type->childAt(0)->type()->kind();
-  switch (kind) {
-    case velox::TypeKind::TINYINT:
+  const auto keyKind = hybridFlatMapKeyKind(*type->childAt(0)->type());
+  switch (keyKind) {
+    case ScalarKind::Int8:
       return createTypedHybridFlatMapFieldWriter<velox::TypeKind::TINYINT>(
           context, type);
-    case velox::TypeKind::SMALLINT:
+    case ScalarKind::Int16:
       return createTypedHybridFlatMapFieldWriter<velox::TypeKind::SMALLINT>(
           context, type);
-    case velox::TypeKind::INTEGER:
+    case ScalarKind::Int32:
       return createTypedHybridFlatMapFieldWriter<velox::TypeKind::INTEGER>(
           context, type);
-    case velox::TypeKind::BIGINT:
+    case ScalarKind::Int64:
       return createTypedHybridFlatMapFieldWriter<velox::TypeKind::BIGINT>(
           context, type);
-    case velox::TypeKind::VARCHAR:
+    case ScalarKind::String:
       return createTypedHybridFlatMapFieldWriter<velox::TypeKind::VARCHAR>(
           context, type);
-    case velox::TypeKind::BOOLEAN:
-    case velox::TypeKind::VARBINARY:
-    case velox::TypeKind::REAL:
-    case velox::TypeKind::DOUBLE:
-    case velox::TypeKind::TIMESTAMP:
-    case velox::TypeKind::HUGEINT:
-    case velox::TypeKind::ARRAY:
-    case velox::TypeKind::MAP:
-    case velox::TypeKind::ROW:
-    case velox::TypeKind::UNKNOWN:
-    case velox::TypeKind::FUNCTION:
-    case velox::TypeKind::OPAQUE:
-    case velox::TypeKind::INVALID:
-      NIMBLE_UNSUPPORTED(
-          "Unsupported hybrid FlatMap key type {}.",
-          type->childAt(0)->type()->toString());
+    case ScalarKind::UInt8:
+    case ScalarKind::UInt16:
+    case ScalarKind::UInt32:
+    case ScalarKind::UInt64:
+    case ScalarKind::Float:
+    case ScalarKind::Double:
+    case ScalarKind::Bool:
+    case ScalarKind::Binary:
+    case ScalarKind::Undefined:
+      break;
   }
-  NIMBLE_UNREACHABLE("Unknown hybrid FlatMap key type: {}.", kind);
+  NIMBLE_UNREACHABLE("Unexpected hybrid FlatMap key kind: {}.", keyKind);
 }
 
 template <velox::TypeKind K>
@@ -3077,7 +3273,420 @@ std::unique_ptr<FieldWriter> createArrayWithOffsetsFieldWriter(
   }
 }
 
+// Writes the ARRAY columns in WriterOptions::slidingWindowArrayColumns. See
+// SlidingWindowArrayTypeBuilder for the layout.
+//
+// Keeps the base window: the window of the last row that appended elements.
+// The base always ends at the last element written in the stripe. A row
+// reuses the base when the base, slid forward by k values, and the row agree
+// on their common prefix. If the row is longer, it appends only its values
+// past the end of the base and becomes the new base. If not, it appends
+// nothing. Any other row appends all its values and becomes the new base. For
+// example, rows [1, 2, 3], [2, 3, 4] and [3] give elements [1, 2, 3, 4],
+// offsets [0, 1, 2] and lengths [3, 3, 1].
+//
+// The slide never makes a row start before the previous row, so offsets never
+// decrease within a stripe and the reader reads the elements stream forward
+// only. Values compare by bit pattern, so -0.0 and NaN payloads round trip.
+template <velox::TypeKind K>
+class SlidingWindowArrayFieldWriter : public FieldWriter {
+  using SourceType = typename velox::TypeTraits<K>::NativeType;
+
+  // Holds the bit pattern of an element, or nothing for a null element.
+  using Element =
+      std::optional<typename nimble::TypeTraits<SourceType>::physicalType>;
+
+ public:
+  SlidingWindowArrayFieldWriter(
+      FieldWriterContext& context,
+      const std::shared_ptr<const velox::dwio::common::TypeWithId>& type)
+      : FieldWriter{context, context.schemaBuilder().createSlidingWindowArrayTypeBuilder()},
+        elements_{FieldWriter::create(context, type->childAt(0))},
+        statisticsCollector_{context.getStatsCollector(type->id())},
+        elementStatisticsCollector_{
+            context.getStatsCollector(type->childAt(0)->id())},
+        offsetsStream_{context.createNullableContentStreamData<uint32_t>(
+            typeBuilder_->asSlidingWindowArray().offsetsDescriptor(),
+            type->id())},
+        lengthsStream_{context.createContentStreamData<uint32_t>(
+            typeBuilder_->asSlidingWindowArray().lengthsDescriptor(),
+            type->id())},
+        ingestRows_{context.bufferMemoryPool().get()},
+        borderLengths_{context.bufferMemoryPool().get()},
+        baseRows_{context.bufferMemoryPool().get()} {
+    typeBuilder_->asSlidingWindowArray().setChildren(elements_->typeBuilder());
+  }
+
+  void write(const velox::VectorPtr& vector, const OrderedRanges& ranges)
+      override {
+    // Reads an array vector in place and decodes only a wrapped one, as
+    // MultiValueFieldWriter::ingestLengths() does.
+    if (const auto* array = vector->as<velox::ArrayVector>()) {
+      writeArrays(vector, ranges, *array, FlatAdapter<>{vector});
+      return;
+    }
+    auto decodingContext = context_.decodingContext();
+    auto& decoded = decodingContext.decode(vector, ranges);
+    const auto* array = decoded.base()->template as<velox::ArrayVector>();
+    NIMBLE_CHECK_NOT_NULL(array, "Unexpected vector type");
+    writeArrays(vector, ranges, *array, DecodedAdapter<>{decoded});
+  }
+
+  void reset() override {
+    offsetsStream_.reset();
+    lengthsStream_.reset();
+    elements_->reset();
+    // Frees the scratch buffers at the end of a stripe. Rows of one stripe
+    // reuse them.
+    ingestRows_.clear();
+    borderLengths_.clear();
+    baseRows_.clear();
+    baseStart_ = 0;
+    lastRowStart_ = 0;
+    numStoredElements_ = 0;
+  }
+
+  void close() override {
+    elements_->close();
+  }
+
+ private:
+  // Reads flat elements in place and decodes only other encodings. Decoding
+  // covers the whole elements vector, and under a flat map the rows of every
+  // key share one elements vector, so each key would pay for the elements of
+  // all keys.
+  template <typename Arrays>
+  void writeArrays(
+      const velox::VectorPtr& vector,
+      const OrderedRanges& ranges,
+      const velox::ArrayVector& arrayBase,
+      const Arrays& array) {
+    const auto& elements = arrayBase.elements();
+    if (elements->template asFlatVector<SourceType>() != nullptr) {
+      writeRows(
+          vector, ranges, arrayBase, array, FlatAdapter<SourceType>{elements});
+      return;
+    }
+    auto decodingContext = context_.decodingContext();
+    auto& decodedElements = decodingContext.decode(
+        elements, OrderedRanges::of(0, elements->size()));
+    writeRows(
+        vector,
+        ranges,
+        arrayBase,
+        array,
+        DecodedAdapter<SourceType>{decodedElements});
+  }
+
+  // Writes the rows in 'ranges'. 'array' reads the rows of 'vector' as rows
+  // of 'arrayBase', and 'elements' reads the elements of 'arrayBase'.
+  template <typename Arrays, typename Elements>
+  void writeRows(
+      const velox::VectorPtr& vector,
+      const OrderedRanges& ranges,
+      const velox::ArrayVector& arrayBase,
+      const Arrays& array,
+      const Elements& elements) {
+    const auto* rawOffsets = arrayBase.rawOffsets();
+    const auto* rawSizes = arrayBase.rawSizes();
+    offsetsStream_.ensureAdditionalNullsCapacity(
+        array.hasNulls(), ranges.size());
+    auto& offsets = offsetsStream_.mutableData();
+    auto& lengths = lengthsStream_.mutableData();
+    OrderedRanges appendedRanges;
+    // Counts the elements of all rows, and those that are null, including
+    // the elements the base already holds.
+    uint64_t numElements{0};
+    uint64_t numNullElements{0};
+    uint64_t numAppendedNullElements{0};
+    const bool mayHaveNullElements = elements.hasNulls();
+    const auto numNonNulls = iterateNonNullIndices<true>(
+        ranges,
+        offsetsStream_.mutableNonNulls(),
+        array,
+        [&](velox::vector_size_t index) {
+          const auto rowOffset = rawOffsets[index];
+          const auto rowLength = rawSizes[index];
+          loadRows(elements, rowOffset, rowLength);
+          const auto numAppended =
+              static_cast<velox::vector_size_t>(ingestRows(offsets, lengths));
+          // The appended values are the last ones of the row.
+          const auto firstAppended = rowLength - numAppended;
+          numElements += rowLength;
+          if (mayHaveNullElements) {
+            for (velox::vector_size_t i = 0; i < rowLength; ++i) {
+              if (!ingestRows_[i].has_value()) {
+                ++numNullElements;
+                if (i >= firstAppended) {
+                  ++numAppendedNullElements;
+                }
+              }
+            }
+          }
+          if (numAppended > 0) {
+            appendedRanges.add(rowOffset + firstAppended, numAppended);
+          }
+        });
+
+    if (appendedRanges.size() > 0) {
+      elements_->write(arrayBase.elements(), appendedRanges);
+    }
+
+    // The elements writer sees only the appended elements. Add the elements
+    // that rows share with the base, so the element statistics count every
+    // element of every row.
+    const uint64_t numSharedElements = numElements - appendedRanges.size();
+    if (numSharedElements > 0 && elementStatisticsCollector_ != nullptr) {
+      const uint64_t numSharedNullElements =
+          numNullElements - numAppendedNullElements;
+      elementStatisticsCollector_->addCounts(
+          numSharedElements, numSharedNullElements);
+      elementStatisticsCollector_->addLogicalSize(
+          (numSharedElements - numSharedNullElements) * sizeof(SourceType) +
+          numSharedNullElements);
+    }
+
+    if (statisticsCollector_ != nullptr) {
+      RawSizeContext rawSizeContext;
+      statisticsCollector_->addCounts(
+          ranges.size(), ranges.size() - numNonNulls);
+      statisticsCollector_->addLogicalSize(
+          getRawSizeFromVector(vector, ranges, rawSizeContext));
+    }
+  }
+
+  // Loads the elements of one row into 'ingestRows_'.
+  template <typename Elements>
+  void loadRows(
+      const Elements& elements,
+      velox::vector_size_t offset,
+      velox::vector_size_t length) {
+    // resize(0) keeps the buffer for the next row. nimble::Vector::clear()
+    // frees it, so each row would allocate it again from the memory pool.
+    ingestRows_.resize(0);
+    if (!elements.hasNulls()) {
+      for (auto i = offset; i < offset + length; ++i) {
+        ingestRows_.emplace_back(
+            std::bit_cast<typename Element::value_type>(elements.valueAt(i)));
+      }
+      return;
+    }
+    for (auto i = offset; i < offset + length; ++i) {
+      if (elements.isNullAt(i)) {
+        ingestRows_.emplace_back();
+      } else {
+        ingestRows_.emplace_back(
+            std::bit_cast<typename Element::value_type>(elements.valueAt(i)));
+      }
+    }
+  }
+
+  // Appends the offset and length of the row in 'ingestRows_' and updates the
+  // base. Returns the number of trailing row values that the caller appends to
+  // the elements stream. The stored elements already hold the others.
+  uint32_t ingestRows(
+      nimble::Vector<uint32_t>& offsets,
+      nimble::Vector<uint32_t>& lengths) {
+    const auto length = static_cast<uint32_t>(ingestRows_.size());
+    lengths.push_back(length);
+    if (length == 0) {
+      offsets.push_back(lastRowStart_);
+      return 0;
+    }
+
+    const auto slide = findSlide();
+    if (!slide.has_value()) {
+      lastRowStart_ = numStoredElements_;
+      baseStart_ = numStoredElements_;
+      offsets.push_back(lastRowStart_);
+      appendRows(length);
+      baseRows_.resize(0);
+      baseRows_.insert(baseRows_.end(), ingestRows_.begin(), ingestRows_.end());
+      return length;
+    }
+
+    lastRowStart_ = baseStart_ + slide.value();
+    offsets.push_back(lastRowStart_);
+    const auto baseLength = static_cast<uint32_t>(baseRows_.size());
+    const auto numShared = std::min(baseLength - slide.value(), length);
+    if (numShared == length) {
+      return 0;
+    }
+
+    // The base ends at the last stored element, so the rest of the row appends
+    // right after it, and the row stays one contiguous range of the elements
+    // stream.
+    const auto numAppended = length - numShared;
+    appendRows(numAppended);
+    baseStart_ = lastRowStart_;
+    baseRows_.resize(0);
+    baseRows_.insert(baseRows_.end(), ingestRows_.begin(), ingestRows_.end());
+    return numAppended;
+  }
+
+  // Returns the smallest number of values by which the base slides forward to
+  // hold the row in 'ingestRows_' or start it, or std::nullopt if there is
+  // none. The base slid forward by k values is the base without its first k
+  // values. Slides by at least 'lastRowStart_ - baseStart_' values, so the row
+  // never starts before the previous row and offsets don't decrease. Skips
+  // slides that cannot match, as Knuth-Morris-Pratt does, so the time is linear
+  // in the base and row lengths, also on long runs of one value.
+  std::optional<uint32_t> findSlide() {
+    const auto length = static_cast<uint32_t>(ingestRows_.size());
+    const auto baseLength = static_cast<uint32_t>(baseRows_.size());
+    borderLengths_.resize(0);
+    borderLengths_.push_back(0);
+
+    // Counts the leading row values known to match the slid base.
+    uint32_t numMatched{0};
+    for (auto slide = lastRowStart_ - baseStart_; slide < baseLength;) {
+      const auto numShared = std::min(baseLength - slide, length);
+      const auto mismatch = std::mismatch(
+          ingestRows_.begin() + numMatched,
+          ingestRows_.begin() + numShared,
+          baseRows_.begin() + slide + numMatched);
+      numMatched = static_cast<uint32_t>(mismatch.first - ingestRows_.begin());
+      if (numMatched == numShared) {
+        return slide;
+      }
+      if (numMatched == 0) {
+        ++slide;
+        continue;
+      }
+
+      // A match at a shorter slide would need a border of the matched row
+      // values longer than their longest one. The next candidate keeps the
+      // longest border matched.
+      const auto border = borderLength(numMatched);
+      slide += numMatched - border;
+      numMatched = border;
+    }
+    return std::nullopt;
+  }
+
+  // Returns the length of the longest border of the first 'size' row values.
+  // A border is a proper prefix that is also a suffix: the longest border of
+  // [1, 2, 1, 2] is [1, 2]. Extends 'borderLengths_' only as far as the search
+  // in findSlide() falls back.
+  uint32_t borderLength(uint32_t size) {
+    for (auto i = static_cast<uint32_t>(borderLengths_.size()); i < size; ++i) {
+      auto border = borderLengths_[i - 1];
+      while (border > 0 && ingestRows_[i] != ingestRows_[border]) {
+        border = borderLengths_[border - 1];
+      }
+      if (ingestRows_[i] == ingestRows_[border]) {
+        ++border;
+      }
+      borderLengths_.push_back(border);
+    }
+    return borderLengths_[size - 1];
+  }
+
+  // Counts 'count' more elements appended to the elements stream of the
+  // stripe.
+  void appendRows(uint32_t count) {
+    NIMBLE_CHECK_LE(
+        static_cast<uint64_t>(numStoredElements_) + count,
+        std::numeric_limits<uint32_t>::max(),
+        "Too many sliding window array elements in one stripe");
+    numStoredElements_ += count;
+  }
+
+  const std::unique_ptr<FieldWriter> elements_;
+  StatisticsCollector* const statisticsCollector_;
+  StatisticsCollector* const elementStatisticsCollector_;
+
+  NullableContentStreamData<uint32_t>& offsetsStream_;
+  ContentStreamData<uint32_t>& lengthsStream_;
+  // Holds the elements of the row being written. Reused across rows.
+  nimble::Vector<Element> ingestRows_;
+  // Holds, at index i, the length of the longest border of the first i + 1
+  // values in 'ingestRows_'. Filled on demand by borderLength().
+  nimble::Vector<uint32_t> borderLengths_;
+  // Holds the elements of the base window.
+  nimble::Vector<Element> baseRows_;
+  // Start of the base window in the elements stream of the stripe. The base
+  // window ends at 'numStoredElements_'.
+  uint32_t baseStart_{0};
+  // Start of the window of the last non-null, non-empty row. That row is the
+  // base or a window inside it, so baseStart_ <= lastRowStart_ <=
+  // numStoredElements_. The next row never starts before it, so its slide is
+  // at least 'lastRowStart_ - baseStart_'.
+  uint32_t lastRowStart_{0};
+  // Number of elements written to the elements stream in the stripe.
+  uint32_t numStoredElements_{0};
+};
+
+std::unique_ptr<FieldWriter> createSlidingWindowArrayFieldWriter(
+    FieldWriterContext& context,
+    const std::shared_ptr<const velox::dwio::common::TypeWithId>& type) {
+  NIMBLE_CHECK_EQ(
+      type->type()->kind(),
+      velox::TypeKind::ARRAY,
+      "Sliding window array field must be an ARRAY.");
+  NIMBLE_CHECK_EQ(
+      type->size(), 1, "Sliding window array field must have one child.");
+  const auto kind = type->childAt(0)->type()->kind();
+  switch (kind) {
+    case velox::TypeKind::TINYINT:
+      return std::make_unique<
+          SlidingWindowArrayFieldWriter<velox::TypeKind::TINYINT>>(
+          context, type);
+    case velox::TypeKind::SMALLINT:
+      return std::make_unique<
+          SlidingWindowArrayFieldWriter<velox::TypeKind::SMALLINT>>(
+          context, type);
+    case velox::TypeKind::INTEGER:
+      return std::make_unique<
+          SlidingWindowArrayFieldWriter<velox::TypeKind::INTEGER>>(
+          context, type);
+    case velox::TypeKind::BIGINT:
+      return std::make_unique<
+          SlidingWindowArrayFieldWriter<velox::TypeKind::BIGINT>>(
+          context, type);
+    case velox::TypeKind::REAL:
+      return std::make_unique<
+          SlidingWindowArrayFieldWriter<velox::TypeKind::REAL>>(context, type);
+    case velox::TypeKind::DOUBLE:
+      return std::make_unique<
+          SlidingWindowArrayFieldWriter<velox::TypeKind::DOUBLE>>(
+          context, type);
+    default:
+      // TODO: Support string and complex element types. The writer matches
+      // windows by comparing fixed-width bit patterns, which those types do
+      // not have.
+      NIMBLE_NOT_IMPLEMENTED(
+          "Sliding window arrays of this element type are not supported: {}",
+          kind);
+  }
+}
+
 } // namespace
+
+void FieldWriterContext::addHybridFlatMapColumns(
+    const velox::dwio::common::TypeWithId& root,
+    const folly::F14FastMap<std::string, HybridFlatMap>& columns) {
+  reserveHybridFlatMapNodes(columns.size());
+  for (const auto& [columnName, hybridMap] : columns) {
+    const auto childIndex =
+        root.type()->asRow().getChildIdxIfExists(columnName);
+    NIMBLE_USER_CHECK(
+        childIndex.has_value(),
+        "Hybrid FlatMap column does not exist: {}.",
+        columnName);
+    const auto& child = *root.childAt(*childIndex);
+    NIMBLE_USER_CHECK(
+        !hasFlatMapNodeId(child.id()),
+        "Column cannot use both FlatMap and Hybrid FlatMap options: {}.",
+        columnName);
+    NIMBLE_USER_CHECK_EQ(
+        child.type()->kind(),
+        velox::TypeKind::MAP,
+        "Hybrid FlatMap column must be a MAP: {}.",
+        columnName);
+    addHybridFlatMapNode(child.id(), hybridMap);
+  }
+}
 
 DecodingContextPool::DecodingContext::DecodingContext(
     DecodingContextPool& pool,
@@ -3218,9 +3827,13 @@ std::unique_ptr<FieldWriter> FieldWriter::create(
       break;
     }
     case velox::TypeKind::ARRAY: {
-      field = context.hasDictionaryArrayNodeId(type->id())
-          ? createArrayWithOffsetsFieldWriter(context, type)
-          : std::make_unique<ArrayFieldWriter>(context, type);
+      if (context.hasSlidingWindowArrayNodeId(type->id())) {
+        field = createSlidingWindowArrayFieldWriter(context, type);
+      } else if (context.hasDictionaryArrayNodeId(type->id())) {
+        field = createArrayWithOffsetsFieldWriter(context, type);
+      } else {
+        field = std::make_unique<ArrayFieldWriter>(context, type);
+      }
       break;
     }
     case velox::TypeKind::MAP: {
@@ -3229,7 +3842,7 @@ std::unique_ptr<FieldWriter> FieldWriter::create(
       } else if (context.hasFlatMapNodeId(type->id())) {
         field = createFlatMapFieldWriter(context, type);
       } else if (context.hasDeduplicatedMapNodeId(type->id())) {
-        field = std::make_unique<SlidingWindowMapFieldWriter>(context, type);
+        field = std::make_unique<MapWithOffsetsFieldWriter>(context, type);
       } else {
         field = std::make_unique<MapFieldWriter>(context, type);
       }

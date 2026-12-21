@@ -152,6 +152,180 @@ struct WaveConfig {
   // actual thread block clock distribution.
   bool autoAdjustCost{true};
 
+  // With autoAdjustCost, measures an op by its blocks' whole run times,
+  // including time spent waiting at its grid barriers. When false, the waits
+  // are left out, so an op given more blocks than it can use does not look
+  // more expensive for the blocks that only wait.
+  bool costCountsBarrierWait{true};
+
+  // A concat result that the allocation plan put in a lifetime group takes its
+  // slot there: the concat sizes it into the step's collector and writes its
+  // operands' bands once the group is carved. When false, every such result is
+  // allocated on its own, as the plan's group then holds no slot for it.
+  bool concatResultSlots{true};
+
+  // Groups the values that are never released, and are not graph outputs, with
+  // the others produced at the same point. They all live until the frame is
+  // cleared, so sharing a buffer holds nothing longer than before.
+  bool groupUnreleasedValues{true};
+
+  // Lets a value join a group when its own node only takes a table-derived
+  // view of it. The view is derived for its shape while the step is sized and
+  // again, with storage, once the group is carved.
+  bool groupViewedValues{true};
+
+  // Carves lifetime groups out of one persistent buffer, laid out from the
+  // previous execution's lifetimes, instead of one allocator call per group.
+  bool groupArena{true};
+
+  // Groups of at least this many bytes are allocated on their own rather than
+  // given an arena slot. A few such allocations cost little, and leaving them
+  // to the allocator lets other buffers use their space while they are dead,
+  // which a slot of the arena never does.
+  int64_t groupArenaMaxBytes{16 << 20};
+
+  // Runs the steps that would wait for an integer the device returns on a
+  // capacity for it, with the device fixing up the real dims. See
+  // DeviceSymbols. Needs the export's symbolic shapes.
+  bool deviceSymbols{true};
+
+  // Checks, at every grid, that the GridDescriptor gives each launch the
+  // element count the host sized it for.
+  bool checkGridDescriptor{false};
+
+  // Compares, after the setup of each step off the device path, every export
+  // slot it wrote with the host's Tensor of the value: dims, strides, element
+  // count and storage.
+  bool checkExports{false};
+
+  // Gives each launch of a step blocks in proportion to its estimated work,
+  // input elements times cost per element times the measured cost
+  // adjustment, so that all launches complete at the same time. See
+  // assignBlocksEqualFinish.
+  bool gridEqualFinish{false};
+
+  // Computes each step's grid on the device from the element counts the
+  // device holds, with the gridEqualFinish rule, and updates the cost
+  // multipliers there from the previous execution's clocks. See DeviceGrid.
+  bool deviceGrid{false};
+
+  // With deviceGrid, false keeps the device from reading the previous
+  // execution's clocks, so the cost multipliers do not learn and a step's grid
+  // depends on its counts alone.
+  bool deviceGridLearn{true};
+
+  // Debug: when non-zero, the seed of random scalings of the previous
+  // execution's block clocks at the start of each execution, so that the
+  // device grids give ops a different number of blocks every time.
+  int32_t deviceGridJitter{0};
+
+  // With deviceGrid, the device keeps a step's previous block table instead of
+  // computing the grid when every launch's count is within gridSkipTolerance
+  // (a fraction) of its count at the last full grid, and computes the grid at
+  // least every gridSkipRefresh executions, which applies the cost feedback.
+  // A gridSkipRefresh of 0 or 1 always computes the grid.
+  int32_t gridSkipRefresh{0};
+  float gridSkipTolerance{0.1f};
+
+  // Test hook: blocks the device grid adds to its last launch before it fits
+  // the grid to the target.
+  int32_t deviceGridTestExtraBlocks{0};
+
+  // With deviceSizing and devicePlacement, a step whose every parameter word
+  // comes from its setup kernel keeps its parameters on the device: after its
+  // first execution the host copies only the block table part of the block.
+  // Always on for the steps on the device path.
+  bool residentBlocks{false};
+
+  // For testing the failure words: when >= 0, each execution starts with
+  // this step marked failed, so it and every later step return at entry.
+  int32_t testFailedStep{-1};
+
+  // At the end of each execution, compares each group's demand, as its setup
+  // computed it, with the bytes of the buffer the host carved for it.
+  bool checkDemands{false};
+
+  // The device path for memory. A step whose outputs only steps on the device
+  // path read skips host sizing: its groups get the demand its setup recorded
+  // in an earlier execution, plus deviceAllocMarginPct percent. Implies
+  // deviceSizeCheck, deviceSizing, devicePlacement and deviceGrid.
+  bool deviceAlloc{false};
+  int32_t deviceAllocMarginPct{25};
+
+  // Under deviceAlloc: how a step off the path gets the table entry of a
+  // value a step on the path makes. 0 waits for the descriptor the setup
+  // wrote. 1 computes it on the host from the capacity layout, as the host
+  // path lays memory out, and does not wait. 2 computes it, waits, and
+  // compares the two.
+  int32_t hostFetch{0};
+
+  // Under deviceAlloc: a group whose demand the host computes from the
+  // capacities and input sizes gets that size, and its setup cannot fail, so
+  // nothing waits to learn whether it did.
+  bool hostSizedGroups{true};
+
+  // Copies a device-grid step's parameters and runs its setup kernel on a
+  // second stream, so that the setup overlaps the steps before it. A step
+  // whose setup reads symbols the device holds waits for the step before it.
+  bool setupStream{false};
+
+  // Under deviceAlloc: runs the setups of consecutive steps on the device
+  // path as the blocks of one kernel before the first of them, when no setup
+  // reads what a kernel in the run leaves. The host fills and allocates for
+  // the later steps when the first one runs. See
+  // DeviceSymbols::planSetupBatches.
+  bool setupBatches{false};
+
+  // Evaluates the programs of a device setup grouped by shape, so that the
+  // threads of a warp run the same instructions over different operands. See
+  // DeviceSymbols::prepareFixups.
+  bool convergedSetup{false};
+
+  // With convergedSetup, runs a step's setup on several blocks: one places
+  // the allocation group members, others update the tensor parameters, and
+  // one computes the grid. See buildWidePlan in DeviceSymbols.cpp.
+  bool wideSetup{false};
+
+  // Checks that the export's symbolic shapes give the dims the host sizes
+  // every tensor parameter with. See DeviceSymbols::checkSizeExprs.
+  bool checkSizeExprs{false};
+
+  // With checkSizeExprs: derive every shape from graph-input dims taken as
+  // symbols, in place of the export's expressions.
+  bool sizeExprsFromInputs{false};
+
+  // Evaluates the sizes derived from graph-input dims in each step's setup
+  // kernel and counts where they differ from the host's. See
+  // DeviceSymbols::bindSizeChecks.
+  bool deviceSizeCheck{false};
+
+  // With deviceSizeCheck: the setup kernel writes the dims and strides it
+  // computes in place of checking them.
+  bool deviceSizing{false};
+
+  // With deviceSizing: zeroes the host's dims of the tensor parameters the
+  // setup kernel writes, so wrong results show where it does not.
+  bool deviceSizingPoison{false};
+
+  // Debug: fills every group buffer with 0xff bytes when it is allocated and
+  // the group arena at the start of each execution, so a read of a group
+  // member before its producer writes it shows in every execution, not only
+  // when the previous execution left different data there.
+  bool poisonGroups{false};
+
+  // Debug: when an execution takes longer than this many seconds, logs the
+  // steps whose wave work has not completed. 0 is off.
+  int32_t stallReportSeconds{0};
+
+  // Test hook: records half of each group's demand, so that every execution
+  // finds the groups of the device path under capacity and restarts.
+  bool testShrinkDemands{false};
+
+  // With deviceSizing: the setup kernel writes the data pointers of the
+  // members of allocation groups, from the group's base and the members'
+  // sizes. With deviceSizingPoison the host's pointers are zeroed.
+  bool devicePlacement{false};
+
   // Ablation knobs.  Each switches one optimization off so its contribution
   // can be measured by comparing runtimes; none is meant for production use.
 
@@ -181,11 +355,49 @@ struct WaveConfig {
   // the post-partition in-place rewrite alone.
   bool elideClones{true};
 
-  // If true, merge copies into the columns 0..k-1 of one tensor into a single
-  // copy of the stacked sources (rewriteDisjointCopies). Each copy mutates the
-  // target, which otherwise orders every copy after the previous one and cuts
-  // the graph into three partition layers per copy. On by default.
+  // If true, merge copies into each run of consecutive columns of one tensor
+  // into a single copy of the stacked sources (rewriteDisjointCopies). Each
+  // copy mutates the target, which otherwise orders every copy after the
+  // previous one and cuts the graph into three partition layers per copy. On by
+  // default.
   bool recognizeDisjointCopies{true};
+
+  // If true, write a functional chain of select_scatter / slice_scatter /
+  // index_put / scatter_add into a tensor nothing else reads as in-place writes
+  // into that tensor (reinplaceScatterChains). The column merge and the
+  // disjoint-write ordering then apply to it as to an in-place graph, and no
+  // scatter copies the whole tensor first. On by default.
+  bool reinplaceScatters{true};
+
+  // If true, an in-place write is not ordered against a touch of the same
+  // storage whose region is provably disjoint from the written one (constant
+  // selects and slices). A view, which reads no data, touches only the region
+  // it selects. Disjoint writes into one tensor can then run side by side. On
+  // by default.
+  bool disjointWriteOrdering{true};
+
+  // Reads an elementwise leaf whose shape and the expression's are both fixed
+  // by the graph at an index with literal divisors, instead of decomposing
+  // 'idx' through the leaf's descriptor at run time.
+  bool staticLeafIndex{true};
+
+  // Computes once, at bind, each sizing call whose operands all have shapes
+  // fixed by the graph, and skips the call at run time.
+  bool constantSizes{true};
+
+  // With constantSizes, still runs those sizing calls and fails when a result
+  // differs from the one computed at bind. For validation runs.
+  bool verifyStaticSizes{false};
+
+  // Computes the elementwise producer of a reshaping view inline in the view's
+  // elementwise consumer, at the consumer's index, instead of writing the
+  // producer's result to memory (see CompileCtx::fusesThroughView).
+  bool fuseThroughViews{true};
+
+  // Evaluates the elementwise input of a row reduction such as tw.any_rows in
+  // the reduction's row loop instead of writing it to memory (see
+  // CompileCtx::fusesRowReduction).
+  bool fuseRowReductions{true};
 
   // Force a launch boundary after a multi-block (non-cooperative) scan so every
   // cross-block consumer of its output reads a fully materialized buffer from a
@@ -257,21 +469,6 @@ struct WaveConfig {
   // meaningful with freeIntermediates, which is what makes the frees delayable.
   int64_t maxDelayedFree{1LL << 30};
 
-  // If true, hold a released wave-kernel buffer instead of returning it to the
-  // caching allocator, and hand it to a later wave kernel that needs exactly
-  // the same number of bytes. Allocation costs roughly the same per call at any
-  // size, so skipping the call is the win, not the memory. Safe without a sync
-  // because the wave stream is in order and the buffer is never unowned. Off by
-  // default.
-  bool donateBuffers{false};
-
-  // Bytes of donatable buffers carried between executions. The pool is trimmed
-  // to this at the end of each run. Distinct from maxDelayedFree, which bounds
-  // freeing held up by run-ahead within a run: carrying buffers across runs
-  // keeps them out of the caching allocator entirely, so hoarding the big ones
-  // makes every allocation the pool does NOT serve more expensive.
-  int64_t donationCarryBytes{64LL << 20};
-
   // If true, run the pre-partition metadata-duplication pass: rematerialize a
   // multiply-used metadata getter (sym_size / sym_numel) once per use site so
   // it stops being a shared value. A value with more than one user is a CSE
@@ -331,6 +528,23 @@ struct WaveConfig {
   // TorchWave CUDA variant (the "_tw" operator) when the graph is prepared for
   // wave. The _tw operator must be registered before the graph compiles.
   bool twMad{false};
+
+  // Rewrite each packed input (PackedInput.h) before the graph compiles: an
+  // input whose values the graph splits into one view per feature then
+  // arrives encoded, each feature at its narrowest width, and the graph
+  // decodes it per feature. The caller encodes such inputs with the recipes
+  // that the compiled model keeps.
+  bool packInputs{false};
+
+  // With packInputs, let the registered pack rewrites move row trimming into
+  // the recipes: the host trims the rows of a slot before encoding it, and the
+  // op that trimmed them (a length guard, a truncation) leaves the graph.
+  bool packWindows{true};
+
+  // With packInputs, let a gather that reads a packed slot read it in place
+  // rather than through a tw.unpack_slot copy. Saves the copy at the price of
+  // the decode's registers in the gather.
+  bool packAbsorbGetter{false};
 
   // Split merge-and-dedup into the fused TorchWave head and final ops instead
   // of running a standalone operator (sparsenn's or, with twMad, TorchWave's).
@@ -404,41 +618,6 @@ struct WaveConfig {
   // cg grid because each names its predecessor through inputFromPreviousKernel,
   // which breaks that producer into its own kernel whatever the grid mode.
   bool mkSelect{false};
-
-  // If true, allocate the outputs that share a lifetime out of one buffer
-  // instead of one allocator call each. Allocation costs roughly the same per
-  // call at any size, so the win is the call count: a step's outputs that all
-  // die at the same later step become one allocation carved into views. Only
-  // consulted in the cooperative-grid mode, where the grid -- and with it the
-  // step boundaries an allocation's lifetime is expressed in -- is settled
-  // before the first execution. Selects a separate execute path
-  // (executeAllocGroups) rather than branching inside the per-op one, and turns
-  // off buffer donation, whose size-matched reuse assumes per-output
-  // allocations.
-  bool enableAllocGroup{true};
-
-  // If true, a fused cat / stack of more than two operands gets an allocation
-  // group of its own: the whole result is allocated at the step that produces
-  // its operands, and each operand's frame slot is the region of the result it
-  // occupies, so the kernel that produces it writes in place and the concat
-  // copies nothing. Separate from enableAllocGroup, which it rides on, so the
-  // two can be measured apart.
-  bool enableConcatAllocGroup{true};
-
-  // If false, the lifetime grouping is skipped and only the concat groups are
-  // formed. Both still ride on enableAllocGroup, which they need for the plan
-  // to be installed at all; this splits the two apart so the concat grouping's
-  // own cost and benefit can be read off without the lifetime grouping's much
-  // larger numbers on top of it.
-  bool enableLifetimeAllocGroup{true};
-
-  // If true, a fused cat / stack of more than two operands stops emitting one
-  // copy per operand into its own kernel and instead pushes every operand into
-  // a kernel op of its own in the previous step. Each of those is sized by the
-  // operand it writes and gets its own share of the grid, so the operands fill
-  // the result side by side instead of walking a chain of __concatCopy calls in
-  // one block. The concat then becomes a kernel break that copies nothing.
-  bool parallelConcatFill{false};
 
   // If true, alongside each composite kernel also compile one single-op kernel
   // per op it contains, named <composite>_op_<opCode>. Diagnostic only: the
@@ -551,6 +730,11 @@ struct WaveConfig {
   /// default. Used in the performance report so a run's active configuration is
   /// self-documenting.
   std::string toString() const;
+
+  /// Turns on device-side setup in its tested configuration: deviceAlloc
+  /// with the device sizing, placement and grid it needs, converged and wide
+  /// setups, and host-computed fetches. Setup batches stay a separate option.
+  void enableDeviceSetup();
 };
 
 } // namespace torch::wave

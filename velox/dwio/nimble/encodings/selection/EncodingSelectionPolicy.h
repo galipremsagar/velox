@@ -28,7 +28,6 @@
 #include <vector>
 #include "velox/common/base/SuccinctPrinter.h"
 #include "velox/dwio/nimble/common/Constants.h"
-#include "velox/dwio/nimble/encodings/BitRangeSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingIdentifier.h"
@@ -314,16 +313,16 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
           encodingType,
           numValues,
           statistics,
-          options,
-          nestedEncodingReadFactors);
+          nestedEncodingReadFactors,
+          options);
     } else {
       estimatedSize = Estimator::estimateSize(
           *this,
           encodingType,
           sampledValues,
           statistics,
-          options,
-          nestedEncodingReadFactors);
+          nestedEncodingReadFactors,
+          options);
     }
     // Unsupported encodings, unsuitable data, or encoding limits can prevent
     // a size estimate. Skip the candidate when no estimate is available.
@@ -357,11 +356,7 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
         : candidateEncodingReadFactors_;
     nestedEncodingReadFactors.reserve(sourceEncodingReadFactors.size());
     for (const auto& entry : sourceEncodingReadFactors) {
-      const bool isCandidate = parentEncodingType == EncodingType::BitRangeSplit
-          ? detail::BitRangeSplitEncodingBase::isValidSectionEncodingCandidate(
-                entry.first)
-          : entry.first != parentEncodingType;
-      if (isCandidate) {
+      if (entry.first != parentEncodingType) {
         nestedEncodingReadFactors.emplace_back(entry);
       }
     }
@@ -399,6 +394,20 @@ class ManualEncodingSelectionPolicyFactory {
   /// TODO: Add ALP once it is production-ready for default manual selection.
   static std::vector<std::pair<EncodingType, float>>
   defaultEncodingReadFactors();
+
+  /// Returns the candidates for file metadata (stripe groups, chunk stats,
+  /// file stats).
+  ///
+  /// - Each supports constant-time point reads through an EncodingView, unlike
+  ///   RLE and Varint.
+  static std::vector<std::pair<EncodingType, float>>
+  metadataEncodingReadFactors();
+
+  /// Returns a factory with metadata defaults:
+  ///
+  /// - Candidates from metadataEncodingReadFactors().
+  /// - No compression, so readers can read one value without decompressing.
+  static ManualEncodingSelectionPolicyFactory createForMetadata();
 
   /// Parses semicolon-delimited runtime read-factor config.
   /// Allows explicit opt-in to parseable encodings that are not part of

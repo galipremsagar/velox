@@ -292,24 +292,22 @@ struct BenchmarkState : public velox::test::VectorTestBase {
     auto readFile = std::make_shared<InMemoryReadFile>(file);
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions options(pool());
-    options.setScanSpec(scanSpec);
+    dwio::common::ReaderOptions options(pool(), scanSpec);
     options.setDataIoStats(ioStats_);
     options.setMetadataIoStats(ioStats_);
 
     Readers readers;
     readers.reader = factory->createReader(
-        std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+        std::make_unique<dwio::common::BufferedInput>(
+            readFile, FileIoContext{.pool = pool()}),
         options);
 
     dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(
         std::dynamic_pointer_cast<const RowType>(rowType));
     rowOptions.setEagerFirstStripeLoad(false);
     // zeroCopy=true uses nimble::EncodingFactory (not legacy), which forwards
     // Encoding::Options including decodingStats to encoding constructors.
-    rowOptions.setStringDecoderZeroCopy(true);
     rowOptions.setCollectColumnStats(true);
     readers.rowReader = readers.reader->createRowReader(rowOptions);
     return readers;

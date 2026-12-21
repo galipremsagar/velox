@@ -63,8 +63,8 @@ void ensureBuiltinExpressionEvaluatorsRegistered() {
   registerCudfExpressionEvaluator(
       "function",
       kFunctionPriority,
-      [](const core::TypedExprPtr& expr) {
-        return FunctionExpression::canEvaluate(expr);
+      [](const core::TypedExprPtr& expr, const core::QueryConfig& config) {
+        return FunctionExpression::canEvaluate(expr, config);
       },
       [](const core::TypedExprPtr& expr,
          const RowTypePtr& row,
@@ -72,6 +72,17 @@ void ensureBuiltinExpressionEvaluatorsRegistered() {
          const core::QueryConfig& config) {
         return FunctionExpression::create(expr, row, pool, config);
       },
+      /*overwrite=*/false);
+
+  // Above the function evaluator, which would evaluate every operand over every
+  // row. The AST and JIT evaluators turn down the calls this one takes.
+  const int kSpecialFormPriority = 60;
+
+  registerCudfExpressionEvaluator(
+      "specialForm",
+      kSpecialFormPriority,
+      canEvaluateSpecialForm,
+      createSpecialFormExpression,
       /*overwrite=*/false);
 
   registeredBuiltins = true;

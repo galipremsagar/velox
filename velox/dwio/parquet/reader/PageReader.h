@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/Function.h>
 #include <folly/lang/Bits.h>
 
 #include "velox/common/compression/Compression.h"
@@ -24,6 +25,7 @@
 #include "velox/dwio/common/SelectiveColumnReader.h"
 #include "velox/dwio/common/compression/Compression.h"
 #include "velox/dwio/parquet/common/RleEncodingInternal.h"
+#include "velox/dwio/parquet/reader/BigEndianDecimal.h"
 #include "velox/dwio/parquet/reader/BooleanDecoder.h"
 #include "velox/dwio/parquet/reader/ByteStreamSplitDecoder.h"
 #include "velox/dwio/parquet/reader/DeltaBpDecoder.h"
@@ -33,6 +35,18 @@
 #include "velox/dwio/parquet/reader/StringDecoder.h"
 
 namespace facebook::velox::parquet {
+
+/// Decompresses the 'compressedSize' bytes at 'input', compressed with 'codec',
+/// into the 'uncompressedSize' bytes at 'output'. 'streamName' returns the name
+/// of the data for errors of the stream based codecs, LZ4 and LZO.
+void decompressPage(
+    common::CompressionKind codec,
+    const char* input,
+    uint32_t compressedSize,
+    char* output,
+    uint32_t uncompressedSize,
+    memory::MemoryPool& pool,
+    folly::FunctionRef<std::string()> streamName);
 
 /// Manages access to pages inside a ColumnChunk. Interprets page headers and
 /// encodings and presents the combination of pages and encoded values as a
@@ -261,6 +275,11 @@ class PageReader {
       uint32_t compressedSize,
       uint32_t uncompressedSize);
 
+  // Copies 'numBytes' of the current dictionary page into 'dest', from the
+  // decompressed page if the column is compressed, otherwise from the input
+  // stream.
+  void readDictionaryBytes(char* dest, int32_t numBytes);
+
   template <typename T>
   T readField(const char* FOLLY_NONNULL& ptr) {
     T data = folly::loadUnaligned<T>(ptr);
@@ -320,6 +339,9 @@ class PageReader {
       } else if (encoding_ == thrift::Encoding::DELTA_BINARY_PACKED) {
         nullsFromFastPath = false;
         deltaBpDecoder_->readWithVisitor<true>(nulls, visitor);
+      } else if (type_->parquetType_ == thrift::Type::FIXED_LEN_BYTE_ARRAY) {
+        nullsFromFastPath = false;
+        readFixedLenDecimals<true>(nulls, visitor);
       } else {
         directDecoder_->readWithVisitor<true>(
             nulls, visitor, nullsFromFastPath);
@@ -330,6 +352,8 @@ class PageReader {
         dictionaryIdDecoder_->readWithVisitor<false>(nullptr, dictVisitor);
       } else if (encoding_ == thrift::Encoding::DELTA_BINARY_PACKED) {
         deltaBpDecoder_->readWithVisitor<false>(nulls, visitor);
+      } else if (type_->parquetType_ == thrift::Type::FIXED_LEN_BYTE_ARRAY) {
+        readFixedLenDecimals<false>(nulls, visitor);
       } else {
         directDecoder_->readWithVisitor<false>(
             nulls,
@@ -337,6 +361,24 @@ class PageReader {
             !(this->type_->type()->isShortDecimal() &&
               type_->parquetType_ != thrift::Type::INT64));
       }
+    }
+  }
+
+  // Reads a PLAIN or DELTA_BYTE_ARRAY page of a FIXED_LEN_BYTE_ARRAY column
+  // with a non-string visitor. Such a column is a decimal, read as int64_t or
+  // int128_t, and makeDecoder() rejects other encodings for it.
+  template <bool hasNulls, typename Visitor>
+  void readFixedLenDecimals(const uint64_t* nulls, Visitor visitor) {
+    VELOX_DCHECK(type_->type()->isDecimal());
+    if constexpr (kIsDecimalValueType<typename Visitor::DataType>) {
+      if (encoding_ == thrift::Encoding::DELTA_BYTE_ARRAY) {
+        deltaByteArrDecoder_->readWithVisitor<hasNulls>(nulls, visitor);
+      } else {
+        VELOX_DCHECK_EQ(encoding_, thrift::Encoding::PLAIN);
+        stringDecoder_->readWithVisitor<hasNulls>(nulls, visitor);
+      }
+    } else {
+      VELOX_UNREACHABLE();
     }
   }
 
@@ -560,7 +602,9 @@ class PageReader {
 
   const tz::TimeZone* sessionTimezone_{nullptr};
 
-  // Decoders. Only one will be set at a time.
+  // Decoders. A decoder set up for a page is kept for later pages of the column
+  // chunk, so more than one is set if the pages use different encodings.
+  // 'encoding_' selects the decoder of the current page.
   std::unique_ptr<dwio::common::DirectDecoder<true>> directDecoder_;
   std::unique_ptr<RleBpDataDecoder> dictionaryIdDecoder_;
   std::unique_ptr<StringDecoder> stringDecoder_;

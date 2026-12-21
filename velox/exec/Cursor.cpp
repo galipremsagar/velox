@@ -255,7 +255,7 @@ class TaskCursorBase : public TaskCursor {
       const CursorParameters& params,
       const std::shared_ptr<folly::Executor>& executor) {
     static std::atomic<int32_t> cursorId;
-    taskId_ = fmt::format("test_cursor_{}", ++cursorId);
+    taskId_ = fmt::format("{}_{}", params.taskIdPrefix, ++cursorId);
 
     if (params.queryCtx) {
       queryCtx_ = params.queryCtx;
@@ -293,6 +293,7 @@ class TaskCursorBase : public TaskCursor {
         params.numSplitGroups,
         params.groupedExecutionLeafNodeIds};
     planFragment_.taskUniqueId = params.taskUniqueId;
+    planFragment_.outputTransportOptions = params.outputTransportOptions;
     beforeTaskStart_ = params.beforeTaskStart;
 
     if (!params.spillDirectory.empty()) {
@@ -398,6 +399,7 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
           }
           queue->close();
         },
+        params.onObserved,
         params.fixedPointOptions);
 
     if (beforeTaskStart_) {
@@ -572,6 +574,7 @@ class SingleThreadedTaskCursor : public TaskCursorBase {
         0,
         std::move(spillDiskOpts),
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
 
     VELOX_CHECK(
@@ -920,6 +923,7 @@ class TaskDebuggerSerialCursor : public TaskDebuggerCursorBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
   }
 
@@ -1038,6 +1042,7 @@ class TaskDebuggerParallelCursor : public TaskDebuggerCursorBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        params.onObserved,
         params.fixedPointOptions);
   }
 
@@ -1143,6 +1148,14 @@ bool RowCursor::next() {
   return true;
 }
 
+uint64_t TaskCursor::countRows() {
+  uint64_t numRows{0};
+  while (moveNext()) {
+    numRows += current()->size();
+  }
+  return numRows;
+}
+
 std::unique_ptr<TaskCursor> TaskCursor::create(const CursorParameters& params) {
   if (!params.breakpoints.empty()) {
     if (params.serialExecution) {
@@ -1160,21 +1173,15 @@ std::unique_ptr<TaskCursor> TaskCursor::create(const CursorParameters& params) {
 
 bool waitForTaskDriversToFinish(exec::Task* task, uint64_t maxWaitMicros) {
   VELOX_USER_CHECK(!task->isRunning());
-  uint64_t waitMicros = 0;
-  while ((task->numFinishedDrivers() != task->numTotalDrivers()) &&
-         (waitMicros < maxWaitMicros)) {
-    const uint64_t kWaitMicros = 1000;
-    std::this_thread::sleep_for(std::chrono::microseconds(kWaitMicros));
-    waitMicros += kWaitMicros;
+  if (task->allDriversClosedFuture().wait(
+          std::chrono::microseconds(maxWaitMicros))) {
+    return true;
   }
-
-  if (task->numFinishedDrivers() != task->numTotalDrivers()) {
-    LOG(ERROR) << "Timed out waiting for all drivers of task " << task->taskId()
-               << " to finish. Finished drivers: " << task->numFinishedDrivers()
-               << ". Total drivers: " << task->numTotalDrivers();
-  }
-
-  return task->numFinishedDrivers() == task->numTotalDrivers();
+  const auto stats = task->taskStats();
+  LOG(ERROR) << "Timed out waiting for all drivers of task " << task->taskId()
+             << " to close. Open drivers: "
+             << stats.numTotalDrivers - stats.numCompletedDrivers;
+  return false;
 }
 
 } // namespace facebook::velox::exec

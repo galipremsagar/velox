@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <vector>
@@ -44,6 +45,7 @@
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndexConfig.h"
+#include "velox/dwio/nimble/index/KeyCursor.h"
 #include "velox/dwio/nimble/index/NimbleIterator.h"
 #include "velox/dwio/nimble/index/StripeStreams.h"
 #include "velox/dwio/nimble/index/tests/ClusterIndexTestUtils.h"
@@ -77,7 +79,6 @@
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/row/CompactRow.h"
-#include "velox/row/UnsafeRowFast.h"
 #include "velox/serializers/KeyEncoder.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
@@ -107,12 +108,6 @@ std::optional<std::string> readEmbeddedResumeKey(const folly::IOBuf& slice) {
   return readEmbeddedTabletChunkHeader(slice).resumeKey;
 }
 
-std::string nextTestOutputRowFormat(std::string_view prefix) {
-  static std::atomic<std::size_t> nextFormatId{0};
-  return fmt::format(
-      "{}_{}", prefix, nextFormatId.fetch_add(1, std::memory_order_relaxed));
-}
-
 // Coalesces the chunk slice IOBuf chain into a single contiguous buffer for
 // passing to Deserializer. The Deserializer reads the per-slice header
 // natively (consuming the row range and resume-key fields) and honors the
@@ -124,23 +119,52 @@ folly::IOBuf coalesceChunkSlice(const folly::IOBuf& slice) {
 }
 
 HybridFlatMap makeHybridFlatMapConfig(
+    ScalarKind keyKind,
     const std::vector<std::vector<std::string>>& explicitGroups) {
-  HybridFlatMap hybridMap;
-  hybridMap.groups.reserve(explicitGroups.size() + 1);
+  std::vector<HybridFlatMap::Group> groups;
+  groups.reserve(explicitGroups.size() + 1);
   for (uint32_t groupId = 0; groupId < explicitGroups.size(); ++groupId) {
-    hybridMap.groups.push_back(
+    groups.push_back(
         {.groupId = groupId, .groupKeys = explicitGroups[groupId]});
   }
-  hybridMap.groups.push_back(
+  groups.push_back(
       {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}});
-  return hybridMap;
+  return HybridFlatMap{
+      keyKind, std::move(groups), HybridFlatMap::KeyPresenceMode::kBitmap};
 }
 
 NimbleIndexProjector::RowProjectionResult projectRows(
     NimbleIndexProjector& projector,
-    const NimbleIndexProjector::Request& request,
+    const index::IndexLookup::LookupRequest& request,
     const NimbleIndexProjector::Options& options) {
   return folly::coro::blockingWait(projector.co_projectRows(request, options));
+}
+
+std::vector<RowVectorPtr> makeEvenKeyBatches(
+    velox::test::VectorMaker& vectorMaker,
+    int64_t numBatches) {
+  std::vector<RowVectorPtr> batches;
+  for (int64_t batchIndex{0}; batchIndex < numBatches; ++batchIndex) {
+    const auto firstKey = batchIndex * kEvenKeyBatchRows * 2;
+    batches.push_back(vectorMaker.rowVector(
+        {"key", "value"},
+        {vectorMaker.flatVector<int64_t>(
+             kEvenKeyBatchRows,
+             [firstKey](auto row) { return firstKey + 2 * row; }),
+         vectorMaker.flatVector<int32_t>(
+             kEvenKeyBatchRows, [firstKey](auto row) {
+               return static_cast<int32_t>((firstKey + 2 * row) * 10);
+             })}));
+  }
+  return batches;
+}
+
+std::vector<int32_t> evenKeyValues(int64_t lowerKey, int64_t upperKey) {
+  std::vector<int32_t> values;
+  for (auto key = lowerKey + lowerKey % 2; key < upperKey; key += 2) {
+    values.push_back(static_cast<int32_t>(key * 10));
+  }
+  return values;
 }
 
 void NimbleIndexProjectorTestBase::SetUpTestCase() {
@@ -241,6 +265,7 @@ void NimbleIndexProjectorTestBase::writeData(
   };
   options.skipConstantFlatMapInMapStreams = skipConstantFlatMapInMapStreams;
   options.clusterIndexConfig = makeClusterIndexConfig(indexColumns);
+  options.clusterIndexKeyStreamLayout = currentTestParam().keyStreamLayout;
 
   options.flushPolicyFactory = [stripeSize]() {
     return std::make_unique<LambdaFlushPolicy>(
@@ -263,6 +288,21 @@ NimbleIndexProjectorTestBase::makeClusterIndexConfig(
       .withEnforceKeyOrder(true)
       .withNoDuplicateKey(true)
       .build();
+}
+
+void NimbleIndexProjectorTestBase::writeStripeKeyStreamData(
+    const std::vector<RowVectorPtr>& batches,
+    bool enableStreamChecksums) {
+  WriterOptions options;
+  options.encodingSelectionPolicyCreator = encodingViewSelectionPolicy();
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = index::KeyStreamLayout::kStripe;
+  options.enableStreamChecksums = enableStreamChecksums;
+  options.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress& /*progress*/) { return true; });
+  };
+  writeBatches(batches, std::move(options));
 }
 
 void NimbleIndexProjectorTestBase::writeBatches(
@@ -293,12 +333,36 @@ void NimbleIndexProjectorTestBase::resetReaders() {
 std::shared_ptr<TabletReader> NimbleIndexProjectorTestBase::openSinkTablet() {
   auto readFile =
       std::make_shared<InMemoryReadFile>(std::string_view(sinkData_));
-  dwio::common::ReaderOptions tabletReaderOptions(leafPool_.get());
+  dwio::common::ReaderOptions tabletReaderOptions(leafPool_.get(), nullptr);
   tabletReaderOptions.setFileFormat(FileFormat::NIMBLE);
   return TabletReader::create(
       readFile,
       leafPool_.get(),
       TabletReader::configureOptions(tabletReaderOptions));
+}
+
+uint64_t NimbleIndexProjectorTestBase::indexBytesRead() {
+  const auto cachedTablet =
+      velox::checkedNotNull(tabletReaderCache_.get())
+          ->testingGet(InMemoryReadFile(std::string_view(sinkData_)).getName());
+  NIMBLE_CHECK_NOT_NULL(
+      cachedTablet, "Create a projector before counting its index reads");
+  // The entry exposes its statistics read-only, and reading a counter needs a
+  // mutable copy.
+  io::IoStatistics stats;
+  stats.merge(cachedTablet->indexIoStats());
+  return stats.rawBytesRead();
+}
+
+std::string_view NimbleIndexProjectorTestBase::stripeKeyStream(
+    uint32_t keyStreamId,
+    uint32_t stripe) {
+  const auto tablet = openSinkTablet();
+  std::vector<TabletReader::StreamMetadata> locations(1);
+  tablet->streamLocations(
+      tablet->stripeIdentifier(stripe), {&keyStreamId, 1}, locations);
+  return std::string_view(sinkData_).substr(
+      tablet->stripeOffset(stripe) + locations[0].offset, locations[0].size);
 }
 
 std::vector<TestParam> NimbleIndexProjectorTestBase::getTestParams() {
@@ -319,6 +383,22 @@ std::vector<TestParam> NimbleIndexProjectorTestBase::getIteratorTestParams() {
           {readerParam.cacheMetadata,
            readerParam.pinMetadata,
            cacheEncodingView});
+    }
+  }
+  return params;
+}
+
+std::vector<TestParam>
+NimbleIndexProjectorTestBase::getKeyStreamLayoutTestParams() {
+  std::vector<TestParam> params;
+  for (const auto& readerParam : getTestParams()) {
+    for (const auto keyStreamLayout :
+         {index::KeyStreamLayout::kPartition,
+          index::KeyStreamLayout::kStripe}) {
+      params.push_back(
+          {.cacheMetadata = readerParam.cacheMetadata,
+           .pinMetadata = readerParam.pinMetadata,
+           .keyStreamLayout = keyStreamLayout});
     }
   }
   return params;
@@ -404,6 +484,7 @@ velox::FileHandle NimbleIndexProjectorTestBase::makeFileHandle(
 std::unique_ptr<NimbleIndexProjector>
 NimbleIndexProjectorTestBase::createProjector(
     const std::vector<Subfield>& projectedSubfields,
+    bool coLoadKeyStreams,
     bool setDataIoStats,
     bool setMetadataIoStats,
     bool setIndexIoStats) {
@@ -412,22 +493,78 @@ NimbleIndexProjectorTestBase::createProjector(
       makeFileHandle(),
       setDataIoStats,
       setMetadataIoStats,
-      setIndexIoStats);
+      setIndexIoStats,
+      /*cacheData=*/false,
+      /*verifyStreamChecksums=*/false,
+      coLoadKeyStreams);
+}
+
+NimbleIterator::EntryDecoder NimbleIndexProjectorTestBase::compactRowDecoder() {
+  return [](const velox::RowVectorPtr& rows,
+            nimble::index::KeyCursor& keyCursor,
+            folly::IOBufQueue& keyStorage,
+            folly::IOBufQueue& valueStorage,
+            std::vector<std::string_view>& keys,
+            std::vector<std::string_view>& values) {
+    const auto numRows = rows->size();
+    // Copies the keys, which the cursor reuses its buffer for.
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      const auto key = keyCursor.next();
+      auto [buffer, capacity] = keyStorage.preallocate(
+          key.size(), std::max<size_t>(key.size(), 4'096));
+      NIMBLE_CHECK_GE(capacity, key.size());
+      std::memcpy(buffer, key.data(), key.size());
+      keyStorage.postallocate(key.size());
+      keys.emplace_back(static_cast<const char*>(buffer), key.size());
+    }
+
+    velox::row::CompactRow compactRow{rows};
+    const auto fixedRowSize =
+        velox::row::CompactRow::fixedRowSize(rows->rowType());
+    std::vector<size_t> offsets(static_cast<size_t>(numRows) + 1, 0);
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      offsets[row + 1] = offsets[row] +
+          (fixedRowSize.has_value() ? *fixedRowSize : compactRow.rowSize(row));
+    }
+    const auto numBytes = offsets[numRows];
+    auto [buffer, capacity] = valueStorage.preallocate(numBytes, numBytes);
+    NIMBLE_CHECK_GE(capacity, numBytes);
+    auto* data = static_cast<char*>(buffer);
+    // CompactRow needs a zeroed buffer.
+    std::memset(data, 0, numBytes);
+    compactRow.serialize(/*offset=*/0, numRows, offsets.data(), data);
+    valueStorage.postallocate(numBytes);
+    for (velox::vector_size_t row = 0; row < numRows; ++row) {
+      values.emplace_back(data + offsets[row], offsets[row + 1] - offsets[row]);
+    }
+  };
 }
 
 std::unique_ptr<NimbleIterator> NimbleIndexProjectorTestBase::createRowIterator(
     const std::vector<Subfield>& projectedSubfields,
-    const NimbleIterator::Options& options) {
-  return createIterator(
-      NimbleIterator::createRowIterator, projectedSubfields, options);
+    const NimbleIterator::Options& options,
+    bool coLoadKeyStreams) {
+  return createEntryIterator(
+      projectedSubfields, compactRowDecoder(), options, coLoadKeyStreams);
 }
 
 std::unique_ptr<NimbleIterator>
-NimbleIndexProjectorTestBase::createBatchIterator(
+NimbleIndexProjectorTestBase::createEntryIterator(
     const std::vector<Subfield>& projectedSubfields,
-    const NimbleIterator::Options& options) {
+    const NimbleIterator::EntryDecoder& entryDecoder,
+    const NimbleIterator::Options& options,
+    bool coLoadKeyStreams) {
   return createIterator(
-      NimbleIterator::createBatchIterator, projectedSubfields, options);
+      [&entryDecoder](
+          std::unique_ptr<NimbleIndexProjector> projector,
+          velox::memory::MemoryPool* pool,
+          const NimbleIterator::Options& iteratorOptions) {
+        return NimbleIterator::createRowIterator(
+            std::move(projector), pool, entryDecoder, iteratorOptions);
+      },
+      projectedSubfields,
+      options,
+      coLoadKeyStreams);
 }
 
 std::unique_ptr<NimbleIndexProjector>
@@ -438,8 +575,9 @@ NimbleIndexProjectorTestBase::createProjectorWithFileHandle(
     bool setMetadataIoStats,
     bool setIndexIoStats,
     bool cacheData,
-    bool verifyStreamChecksums) {
-  dwio::common::ReaderOptions readerOptions(leafPool_.get());
+    bool verifyStreamChecksums,
+    bool coLoadKeyStreams) {
+  dwio::common::ReaderOptions readerOptions(leafPool_.get(), nullptr);
   configureReaderOptions(
       readerOptions,
       setDataIoStats,
@@ -447,6 +585,7 @@ NimbleIndexProjectorTestBase::createProjectorWithFileHandle(
       setIndexIoStats,
       cacheData,
       verifyStreamChecksums);
+  readerOptions.setCoLoadKeyStreams(coLoadKeyStreams);
   ensureTabletReaderCache();
   if (cacheData && blockCache_ == nullptr) {
     blockCache_ = getBlockCache(velox::checkedNotNull(dataCache()));
@@ -455,6 +594,7 @@ NimbleIndexProjectorTestBase::createProjectorWithFileHandle(
       *tabletReaderCache_,
       fileHandle,
       projectedSubfields,
+      /*readFlatMapFieldAsStruct=*/{},
       cacheData ? blockCache_ : nullptr,
       readerOptions);
 }
@@ -531,9 +671,8 @@ NimbleIndexProjectorTestBase::makeWindowedSlice() {
   subfields.emplace_back("value");
   auto projector = createProjector(subfields);
   auto bounds = makeRangeLookup(rowType, {"key"}, kWindowStart, kWindowEnd);
-  NimbleIndexProjector::Request request;
-  request.keyBounds = {bounds};
-  auto result = projector->projectStreams(request, {});
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({bounds});
+  auto result = projector->projectStreams(*request, {});
   return {std::move(projector), std::move(result), std::move(values)};
 }
 

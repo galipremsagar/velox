@@ -21,6 +21,7 @@
 #include "velox/expression/ExprConstants.h"
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/expression/SpecialForm.h"
+#include "velox/vector/FlatMapVector.h"
 
 namespace facebook::velox::exec {
 
@@ -108,10 +109,22 @@ class CastExpr : public SpecialForm {
       const TypePtr& toType,
       VectorPtr& result);
 
+ protected:
+  void appendToString(std::string& out, ToStringContext& ctx) const override;
+
  private:
   VectorPtr applyMap(
       const SelectivityVector& rows,
       const MapVector* input,
+      exec::EvalCtx& context,
+      const MapType& fromType,
+      const MapType& toType);
+
+  // Casts a flat map into a flat map. Each distinct key and the values of
+  // each key are cast once.
+  VectorPtr applyFlatMap(
+      const SelectivityVector& rows,
+      const FlatMapVector* input,
       exec::EvalCtx& context,
       const MapType& fromType,
       const MapType& toType);
@@ -437,6 +450,15 @@ class CastCallToSpecialForm : public FunctionCallToSpecialForm {
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
+
+  VectorFunctionMetadata metadata() const override {
+    return VectorFunctionMetadata{};
+  }
+
+  /// Returns an empty list: the caller sets the result type.
+  SpecialFormSignatures signatures() const override {
+    return {};
+  }
 };
 
 class TryCastCallToSpecialForm : public FunctionCallToSpecialForm {
@@ -448,6 +470,15 @@ class TryCastCallToSpecialForm : public FunctionCallToSpecialForm {
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
+
+  VectorFunctionMetadata metadata() const override {
+    return VectorFunctionMetadata{};
+  }
+
+  /// Returns an empty list: the caller sets the result type.
+  SpecialFormSignatures signatures() const override {
+    return {};
+  }
 };
 } // namespace facebook::velox::exec
 

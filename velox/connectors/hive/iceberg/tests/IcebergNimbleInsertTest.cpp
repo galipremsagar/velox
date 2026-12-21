@@ -24,20 +24,19 @@
 #include "velox/connectors/hive/HiveConfig.h"
 #include "velox/connectors/hive/iceberg/IcebergColumnHandle.h"
 #include "velox/connectors/hive/iceberg/tests/IcebergTestBase.h"
+#include "velox/connectors/hive/iceberg/tests/utils/IcebergPlanBuilder.h"
 #include "velox/dwio/nimble/reader/NimbleReaderFactory.h"
 #include "velox/dwio/nimble/writer/WriterFactory.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
-#include "velox/exec/tests/utils/PlanBuilder.h"
 
 using namespace facebook::velox::common::testutil;
 
 namespace facebook::velox::connector::hive::iceberg {
 namespace {
 
-// Iceberg field-id column resolution under schema evolution only runs in the
-// batch NimbleReader, not the selective reader. The connector session property
-// "selective_nimble_reader_enabled" defaults to true, so the field-id read
-// queries below set it to false to exercise the batch path.
+// Connector session property that picks the selective NIMBLE reader, the
+// default, or the batch NIMBLE reader. The two resolve field ids separately, so
+// the field-id reads below run with both.
 constexpr const char* kSelectiveNimbleReaderEnabled{
     "selective_nimble_reader_enabled"};
 
@@ -45,8 +44,8 @@ constexpr const char* kSelectiveNimbleReaderEnabled{
 // file format, mirroring IcebergDwrfInsertTest. Exercises the full write path
 // (IcebergDataSink -> NIMBLE writer, which stamps iceberg.id attributes via
 // NimbleWriterOptionsAdapter) and the full read path (IcebergSplitReader ->
-// batch NimbleReader, which resolves columns by Iceberg field id and null-
-// fills added columns).
+// selective or batch NIMBLE reader, which resolve columns by Iceberg field id
+// and null-fill added columns).
 class IcebergNimbleInsertTest : public test::IcebergTestBase {
  protected:
   void SetUp() override {
@@ -75,13 +74,31 @@ class IcebergNimbleInsertTest : public test::IcebergTestBase {
 
     auto splits = createSplitsForDirectory(dataPath);
     ASSERT_EQ(splits.size(), commitTasks.size());
-    auto plan = exec::test::PlanBuilder()
+    auto plan = test::IcebergPlanBuilder()
                     .startTableScan()
-                    .connectorId(test::kIcebergConnectorId)
                     .outputType(rowType)
                     .endTableScan()
                     .planNode();
     exec::test::AssertQueryBuilder(plan).splits(splits).assertResults(vectors);
+  }
+
+  // Checks that 'plan' reads 'expected' from the files in 'dataPath' with both
+  // the selective and the batch NIMBLE readers. Each read takes new splits,
+  // since a split takes the data source of the read that it is added to.
+  void assertFieldIdReads(
+      const core::PlanNodePtr& plan,
+      const std::string& dataPath,
+      const RowVectorPtr& expected) {
+    for (const bool selective : {true, false}) {
+      SCOPED_TRACE(fmt::format("selective {}", selective));
+      exec::test::AssertQueryBuilder(plan)
+          .connectorSessionProperty(
+              test::kIcebergConnectorId,
+              kSelectiveNimbleReaderEnabled,
+              selective ? "true" : "false")
+          .splits(createSplitsForDirectory(dataPath))
+          .assertResults({expected});
+    }
   }
 };
 
@@ -124,9 +141,9 @@ TEST_F(IcebergNimbleInsertTest, commitMessageFormat) {
 std::shared_ptr<const connector::ColumnHandle> makeIcebergColumnHandle(
     const std::string& name,
     const TypePtr& type,
-    const parquet::ParquetFieldId& field) {
+    const dwio::common::FieldId& field) {
   return std::make_shared<const IcebergColumnHandle>(
-      name, FileColumnHandle::ColumnType::kRegular, type, field);
+      name, connector::FileColumnHandle::ColumnType::kRegular, type, field);
 }
 
 // Schema evolution: a top-level column is renamed (c -> c2, id 3) and
@@ -143,7 +160,6 @@ TEST_F(IcebergNimbleInsertTest, fieldIdRenameReorderDropAdd) {
   const auto dir = TempDirectoryPath::create();
   const auto path = dir->getPath();
   createDataSinkAndAppendData({writeVector}, path)->close();
-  auto splits = createSplitsForDirectory(path);
 
   // Written field ids (assigned depth-first from 1): a=1, b=2, c=3.
   auto readSchema = ROW({"c2", "a", "d"}, {VARCHAR(), BIGINT(), INTEGER()});
@@ -154,9 +170,8 @@ TEST_F(IcebergNimbleInsertTest, fieldIdRenameReorderDropAdd) {
               {"a", makeIcebergColumnHandle("a", BIGINT(), {1, {}})},
               {"d", makeIcebergColumnHandle("d", INTEGER(), {9, {}})}};
 
-  auto plan = exec::test::PlanBuilder()
+  auto plan = test::IcebergPlanBuilder()
                   .startTableScan()
-                  .connectorId(test::kIcebergConnectorId)
                   .outputType(readSchema)
                   .dataColumns(readSchema)
                   .assignments(assignments)
@@ -168,11 +183,7 @@ TEST_F(IcebergNimbleInsertTest, fieldIdRenameReorderDropAdd) {
       {makeFlatVector<std::string>({"x", "y", "z"}),
        makeFlatVector<int64_t>({1, 2, 3}),
        makeNullConstant(TypeKind::INTEGER, 3)});
-  exec::test::AssertQueryBuilder(plan)
-      .connectorSessionProperty(
-          test::kIcebergConnectorId, kSelectiveNimbleReaderEnabled, "false")
-      .splits(splits)
-      .assertResults({expected});
+  assertFieldIdReads(plan, path, expected);
 }
 
 // Schema evolution: column c (id 1) is dropped and a new column with the same
@@ -181,12 +192,12 @@ TEST_F(IcebergNimbleInsertTest, fieldIdRenameReorderDropAdd) {
 // file column to a non-colliding sentinel so the connector's by-name null-fill
 // correctly null-fills the re-added column instead of binding to stale data.
 TEST_F(IcebergNimbleInsertTest, fieldIdDropReaddSameName) {
-  auto writeVector = makeRowVector({"c"}, {makeFlatVector<int32_t>({1, 2, 3})});
+  auto writeVector =
+      makeNamedRowVector("c", makeFlatVector<int32_t>({1, 2, 3}));
 
   const auto dir = TempDirectoryPath::create();
   const auto path = dir->getPath();
   createDataSinkAndAppendData({writeVector}, path)->close();
-  auto splits = createSplitsForDirectory(path);
 
   // Written field id: c=1. The re-added c has id 9.
   auto readSchema = ROW({"c"}, {INTEGER()});
@@ -194,9 +205,8 @@ TEST_F(IcebergNimbleInsertTest, fieldIdDropReaddSameName) {
       unordered_map<std::string, std::shared_ptr<const connector::ColumnHandle>>
           assignments{{"c", makeIcebergColumnHandle("c", INTEGER(), {9, {}})}};
 
-  auto plan = exec::test::PlanBuilder()
+  auto plan = test::IcebergPlanBuilder()
                   .startTableScan()
-                  .connectorId(test::kIcebergConnectorId)
                   .outputType(readSchema)
                   .dataColumns(readSchema)
                   .assignments(assignments)
@@ -204,33 +214,28 @@ TEST_F(IcebergNimbleInsertTest, fieldIdDropReaddSameName) {
                   .planNode();
 
   auto expected =
-      makeRowVector({"c"}, {makeNullConstant(TypeKind::INTEGER, 3)});
-  exec::test::AssertQueryBuilder(plan)
-      .connectorSessionProperty(
-          test::kIcebergConnectorId, kSelectiveNimbleReaderEnabled, "false")
-      .splits(splits)
-      .assertResults({expected});
+      makeNamedRowVector("c", makeNullConstant(TypeKind::INTEGER, 3));
+  assertFieldIdReads(plan, path, expected);
 }
 
 // Schema evolution inside a struct: a nested field is dropped (y) and the
 // remaining nested fields are reordered (z before x). Field-id resolution must
-// match nested columns by id, not position. The batch NimbleReader reshapes
-// nested struct columns to the requested (table) field order/selection (see
-// projectStructToSpec in NimbleReader.cpp), so the struct comes back as the
-// requested ROW<z,x> rather than the file-order ROW<x,y,z>.
+// match nested columns by id, not position. Both readers return the struct as
+// the requested ROW<z,x> rather than the file-order ROW<x,y,z>: the batch
+// NimbleReader reshapes nested struct columns to the requested (table) field
+// order/selection (see projectStructToSpec in NimbleReader.cpp).
 TEST_F(IcebergNimbleInsertTest, fieldIdNestedStructReorderDrop) {
-  auto writeVector = makeRowVector(
-      {"s"},
-      {makeRowVector(
+  auto writeVector = makeNamedRowVector(
+      "s",
+      makeRowVector(
           {"x", "y", "z"},
           {makeFlatVector<int32_t>({1, 2, 3}),
            makeFlatVector<int32_t>({4, 5, 6}),
-           makeFlatVector<int32_t>({7, 8, 9})})});
+           makeFlatVector<int32_t>({7, 8, 9})}));
 
   const auto dir = TempDirectoryPath::create();
   const auto path = dir->getPath();
   createDataSinkAndAppendData({writeVector}, path)->close();
-  auto splits = createSplitsForDirectory(path);
 
   // Written field ids (depth-first): s=1, x=2, y=3, z=4.
   auto readSchema = ROW({"s"}, {ROW({"z", "x"}, {INTEGER(), INTEGER()})});
@@ -243,26 +248,21 @@ TEST_F(IcebergNimbleInsertTest, fieldIdNestedStructReorderDrop) {
                    ROW({"z", "x"}, {INTEGER(), INTEGER()}),
                    {1, {{4, {}}, {2, {}}}})}};
 
-  auto plan = exec::test::PlanBuilder()
+  auto plan = test::IcebergPlanBuilder()
                   .startTableScan()
-                  .connectorId(test::kIcebergConnectorId)
                   .outputType(readSchema)
                   .dataColumns(readSchema)
                   .assignments(assignments)
                   .endTableScan()
                   .planNode();
 
-  auto expected = makeRowVector(
-      {"s"},
-      {makeRowVector(
+  auto expected = makeNamedRowVector(
+      "s",
+      makeRowVector(
           {"z", "x"},
           {makeFlatVector<int32_t>({7, 8, 9}),
-           makeFlatVector<int32_t>({1, 2, 3})})});
-  exec::test::AssertQueryBuilder(plan)
-      .connectorSessionProperty(
-          test::kIcebergConnectorId, kSelectiveNimbleReaderEnabled, "false")
-      .splits(splits)
-      .assertResults({expected});
+           makeFlatVector<int32_t>({1, 2, 3})}));
+  assertFieldIdReads(plan, path, expected);
 }
 
 // No schema evolution, complex types: array, map, struct, and array-of-struct
@@ -293,12 +293,11 @@ TEST_F(IcebergNimbleInsertTest, fieldIdRenameInsideArrayStruct) {
       {makeFlatVector<std::string>({"a", "b", "c"}),
        makeFlatVector<int32_t>({1, 2, 3})});
   auto items = makeArrayVector({0, 2}, elements);
-  auto writeVector = makeRowVector({"items"}, {items});
+  auto writeVector = makeNamedRowVector("items", items);
 
   const auto dir = TempDirectoryPath::create();
   const auto path = dir->getPath();
   createDataSinkAndAppendData({writeVector}, path)->close();
-  auto splits = createSplitsForDirectory(path);
 
   // Written field ids (depth-first pre-order): items=1, element struct=2,
   // name=3, age=4. The read schema renames name->label and age->years but keeps
@@ -313,9 +312,8 @@ TEST_F(IcebergNimbleInsertTest, fieldIdRenameInsideArrayStruct) {
                makeIcebergColumnHandle(
                    "items", readItemsType, {1, {{2, {{3, {}}, {4, {}}}}}})}};
 
-  auto plan = exec::test::PlanBuilder()
+  auto plan = test::IcebergPlanBuilder()
                   .startTableScan()
-                  .connectorId(test::kIcebergConnectorId)
                   .outputType(readSchema)
                   .dataColumns(readSchema)
                   .assignments(assignments)
@@ -327,12 +325,8 @@ TEST_F(IcebergNimbleInsertTest, fieldIdRenameInsideArrayStruct) {
       {makeFlatVector<std::string>({"a", "b", "c"}),
        makeFlatVector<int32_t>({1, 2, 3})});
   auto expected =
-      makeRowVector({"items"}, {makeArrayVector({0, 2}, expectedElements)});
-  exec::test::AssertQueryBuilder(plan)
-      .connectorSessionProperty(
-          test::kIcebergConnectorId, kSelectiveNimbleReaderEnabled, "false")
-      .splits(splits)
-      .assertResults({expected});
+      makeNamedRowVector("items", makeArrayVector({0, 2}, expectedElements));
+  assertFieldIdReads(plan, path, expected);
 }
 
 } // namespace

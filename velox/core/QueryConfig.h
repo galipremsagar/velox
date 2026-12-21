@@ -128,20 +128,33 @@ class QueryConfig {
       false,
       "Adjust timezone-less timestamp conversions to session timezone and cast TIMESTAMP WITH TIME ZONE to TIMESTAMP as a UTC instant.")
 
-  /// If true, operations that render a TIMESTAMP WITH TIME ZONE use the session
-  /// time zone, so values that compare equal produce equal results. If false,
-  /// they use each value's embedded time zone. The timezone_hour and
-  /// timezone_minute functions always report the offset stored in the value.
-  /// When adjust_timestamp_to_session_timezone is false, casts to TIMESTAMP use
-  /// the session zone when this property is true and the embedded zone when it
-  /// is false.
-  VELOX_QUERY_CONFIG(
-      kUseSessionTimezoneForTimestampWithTimezone,
-      useSessionTimezoneForTimestampWithTimezone,
-      "use_session_timezone_for_timestamp_with_timezone",
+  /// If true, operations that render a TIMESTAMP WITH TIME ZONE ignore the
+  /// stored time zone label and use the session time zone, so values that
+  /// compare equal produce equal results. If false, they use each value's
+  /// stored time zone label. When adjust_timestamp_to_session_timezone is
+  /// false, casts to TIMESTAMP use the session zone when this property is true
+  /// and the stored zone when it is false.
+  VELOX_QUERY_CONFIG_PROPERTY(
+      kIgnoreTimeZoneLabel,
+      "ignore_time_zone_label",
       bool,
       false,
-      "Render TIMESTAMP WITH TIME ZONE values in the session timezone (true) or each value's embedded zone (false); when adjust_timestamp_to_session_timezone is false, casts to TIMESTAMP use the session zone (true) or embedded zone (false).")
+      "Ignore TIMESTAMP WITH TIME ZONE labels and render values in the session timezone (true), or render each value using its stored label (false); when adjust_timestamp_to_session_timezone is false, casts to TIMESTAMP use the session zone (true) or stored zone (false).")
+
+  /// Returns the explicitly configured value, or the deprecated property's
+  /// value when the new property is absent.
+  bool ignoreTimeZoneLabel() const;
+
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+  /// Deprecated config key retained while downstream callers migrate.
+  static constexpr const char* kUseSessionTimezoneForTimestampWithTimezone =
+      "use_session_timezone_for_timestamp_with_timezone";
+
+  /// Legacy API. Prefer ignoreTimeZoneLabel().
+  bool useSessionTimezoneForTimestampWithTimezone() const {
+    return ignoreTimeZoneLabel();
+  }
+#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
 
   /// Whether to use the simplified expression evaluation path. False by
   /// default.
@@ -284,14 +297,15 @@ class QueryConfig {
       "Maximum compiled regex patterns per function instance per thread.")
 
   /// Used for backpressure to block local exchange producers when the local
-  /// exchange buffer reaches or exceeds this size.
+  /// exchange buffer reaches or exceeds this size. Must be at least 1.
   VELOX_QUERY_CONFIG(
       kMaxLocalExchangeBufferSize,
       maxLocalExchangeBufferSize,
       "max_local_exchange_buffer_size",
       uint64_t,
       32UL << 20,
-      "Max local exchange buffer size in bytes for backpressure.")
+      "Max local exchange buffer size in bytes for backpressure. Must be at "
+      "least 1.")
 
   /// Limits the number of partitions created by a local exchange.
   VELOX_QUERY_CONFIG(
@@ -343,14 +357,14 @@ class QueryConfig {
       "Maximum vectors buffered in each local merge source.")
 
   /// Maximum size in bytes to accumulate in ExchangeQueue. Enforced
-  /// approximately, not strictly.
+  /// approximately, not strictly. Must be at least 1.
   VELOX_QUERY_CONFIG(
       kMaxExchangeBufferSize,
       maxExchangeBufferSize,
       "exchange.max_buffer_size",
       uint64_t,
       32UL << 20,
-      "Maximum bytes to accumulate in ExchangeQueue.")
+      "Maximum bytes to accumulate in ExchangeQueue. Must be at least 1.")
 
   /// Maximum size in bytes to accumulate among all sources of the merge
   /// exchange. Enforced approximately, not strictly.
@@ -371,6 +385,21 @@ class QueryConfig {
       uint64_t,
       2UL << 20,
       "Minimum bytes to accumulate before unblocking an exchange consumer.")
+
+  /// The number of rows the Exchange operator fills each output batch to.
+  /// When positive, it replaces the target the operator derives from
+  /// preferred_output_batch_bytes and an estimate of the row size. A batch
+  /// holds only pages taken from the exchange queue together, at most
+  /// preferred_output_batch_bytes, so it can have fewer rows. A Presto page is
+  /// never split, so a batch can exceed this by part of a page. 0 keeps the
+  /// derived target.
+  VELOX_QUERY_CONFIG(
+      kExchangeOutputBatchRows,
+      exchangeOutputBatchRows,
+      "exchange_output_batch_rows",
+      uint32_t,
+      0,
+      "Rows per Exchange output batch, replacing the target derived from preferred_output_batch_bytes and the estimated row size. 0 keeps the derived target.")
 
   VELOX_QUERY_CONFIG(
       kMaxPartialAggregationMemory,
@@ -496,14 +525,16 @@ class QueryConfig {
       32UL << 20,
       "Maximum bytes to buffer in PartitionedOutput operator.")
 
-  /// The maximum size in bytes for the task's buffered output.
+  /// The maximum size in bytes for the task's buffered output. Must be at
+  /// least 1.
   VELOX_QUERY_CONFIG(
       kMaxOutputBufferSize,
       maxOutputBufferSize,
       "max_output_buffer_size",
       uint64_t,
       32UL << 20,
-      "Maximum size in bytes for the task's buffered output.")
+      "Maximum size in bytes for the task's buffered output. Must be at least "
+      "1.")
 
   /// Preferred size of batches in bytes to be returned by operators from
   /// Operator::getOutput.
@@ -517,27 +548,30 @@ class QueryConfig {
 
   /// Preferred number of rows to be returned by operators from
   /// Operator::getOutput. Used when average row size is not known.
-  VELOX_QUERY_CONFIG_PROPERTY(
+  VELOX_QUERY_CONFIG(
       kPreferredOutputBatchRows,
+      preferredOutputBatchRows,
       "preferred_output_batch_rows",
-      uint32_t,
+      vector_size_t,
       1024,
       "Preferred number of rows in output batches.")
 
   /// Max number of rows that could be return by operators from
   /// Operator::getOutput.
-  VELOX_QUERY_CONFIG_PROPERTY(
+  VELOX_QUERY_CONFIG(
       kMaxOutputBatchRows,
+      maxOutputBatchRows,
       "max_output_batch_rows",
-      uint32_t,
-      10000,
+      vector_size_t,
+      10'000,
       "Maximum number of rows in output batches.")
 
   /// Initial output batch size in rows for MergeJoin operator.
-  VELOX_QUERY_CONFIG_PROPERTY(
+  VELOX_QUERY_CONFIG(
       kMergeJoinOutputBatchStartSize,
+      mergeJoinOutputBatchStartSize,
       "merge_join_output_batch_start_size",
-      uint32_t,
+      vector_size_t,
       0,
       "Initial output batch size in rows for MergeJoin. 0 disables dynamic adjustment.")
 
@@ -574,7 +608,7 @@ class QueryConfig {
       kTableScanOutputBatchRowsOverride,
       tableScanOutputBatchRowsOverride,
       "table_scan_output_batch_rows_override",
-      uint32_t,
+      vector_size_t,
       0,
       "Override number of rows in TableScan output batches. 0 means no override.")
 
@@ -718,9 +752,13 @@ class QueryConfig {
       "Enable LocalMerge spilling. Requires spill_enabled.")
 
   /// Specify the max number of local sources to merge at a time.
-  /// Uses std::numeric_limits<uint32_t>::max() as default.
-  static constexpr const char* kLocalMergeMaxNumMergeSources =
-      "local_merge_max_num_merge_sources";
+  VELOX_QUERY_CONFIG(
+      kLocalMergeMaxNumMergeSources,
+      localMergeMaxNumMergeSources,
+      "local_merge_max_num_merge_sources",
+      uint32_t,
+      std::numeric_limits<uint32_t>::max(),
+      "Maximum number of local sources to merge at a time.")
 
   /// The max row numbers to fill and spill for each spill run. Default is
   /// 12 million rows which uses ~128MB memory.
@@ -785,6 +823,16 @@ class QueryConfig {
       bool,
       false,
       "Enable prefix sort in spill instead of timsort.")
+
+  /// Maximum scratch memory in bytes per spill run for prefix-sort. 0 means no
+  /// byte limit.
+  VELOX_QUERY_CONFIG(
+      kSpillPrefixSortMaxBytes,
+      spillPrefixSortMaxBytes,
+      "spill_prefixsort_max_bytes",
+      uint64_t,
+      256ULL << 20,
+      "Maximum scratch bytes per spill run for prefix-sort. 0 means no limit.")
 
   /// Specifies spill write buffer size in bytes. 0 disables buffering.
   VELOX_QUERY_CONFIG(
@@ -913,6 +961,16 @@ class QueryConfig {
       bool,
       false,
       "Finish hash probe early on empty build table.")
+
+  /// If true, an inner nested loop join with no build rows finishes without
+  /// reading its probe side.
+  VELOX_QUERY_CONFIG(
+      kNestedLoopJoinFinishEarlyOnEmptyBuild,
+      nestedLoopJoinFinishEarlyOnEmptyBuild,
+      "nested_loop_join_finish_early_on_empty_build",
+      bool,
+      false,
+      "Finish an inner nested loop join early on an empty build side.")
 
   /// Whether hash probe can generate any dynamic filter and push down to
   /// upstream operators.
@@ -1188,7 +1246,7 @@ class QueryConfig {
       "",
       "Regex to match memory pools for allocation callsite tracking.")
 
-  /// Warning threshold in bytes for debug memory pools. Uses toCapacity
+  /// Warning threshold in bytes for debug memory pools. Uses tryToCapacity
   /// for parsing.
   VELOX_QUERY_CONFIG_PROPERTY(
       kDebugMemoryPoolWarnThresholdBytes,
@@ -1308,6 +1366,27 @@ class QueryConfig {
       false,
       "Throw exception on duplicate map keys.")
 
+  /// If true, map functions that support it build a flat map when every key is
+  /// constant.
+  VELOX_QUERY_CONFIG(
+      kGenerateConstantMapsAsFlatMaps,
+      generateConstantMapsAsFlatMaps,
+      "generate_constant_maps_as_flat_maps",
+      bool,
+      false,
+      "Build a flat map when every map key is constant.")
+
+  /// Max number of input batches a PythonCall operator sends its worker ahead
+  /// of their results, so the worker computes one batch while the next is
+  /// sent. At least 1.
+  VELOX_QUERY_CONFIG(
+      kPythonCallMaxPendingBatches,
+      pythonCallMaxPendingBatches,
+      "python_call_max_pending_batches",
+      uint32_t,
+      2,
+      "Maximum input batches a Python call operator sends ahead of results.")
+
   /// Max number of input batches to prefetch for index lookup. 0 = disabled.
   VELOX_QUERY_CONFIG(
       kIndexLookupJoinMaxPrefetchBatches,
@@ -1345,6 +1424,16 @@ class QueryConfig {
       int32_t,
       0,
       "Minimum rows to accumulate before producing streaming aggregation output. 0 uses default.")
+
+  /// The number of threads vector_index_train trains a codec on.
+  VELOX_QUERY_CONFIG(
+      kVectorIndexTrainThreads,
+      vectorIndexTrainThreads,
+      "vector_index_train_threads",
+      int32_t,
+      1,
+      "Number of threads vector_index_train trains a codec on, for both OpenMP "
+      "and MKL. Positive.")
 
   /// TODO: Remove after dependencies are cleaned up.
   VELOX_QUERY_CONFIG(
@@ -1541,6 +1630,35 @@ class QueryConfig {
       "cap. A positive value below the effective BATCH start window is raised "
       "to that start. The congestion max window remains the overall ceiling.")
 
+  /// Admission-window policy of the query's RPC rate limiters.
+  VELOX_QUERY_CONFIG(
+      kRpcFlowControlPolicy,
+      rpcFlowControlPolicy,
+      "rpc.flow_control_policy",
+      std::string,
+      "WINDOW_AIMD",
+      "RPC flow-control policy, case-insensitive: WINDOW_AIMD (default) or "
+      "CAPACITY_PROBING (experimental). CAPACITY_PROBING applies only to "
+      "adaptive PER_ROW functions that return capacity retries; other queries "
+      "run WINDOW_AIMD. It differs from WINDOW_AIMD as follows. Until the "
+      "first overload, or until responses slow down, the window doubles every "
+      "round. A rejection the function names as a lack of serving capacity "
+      "keeps 80% of the calls the backend held, as the round's rejections "
+      "show, even below rpc.ratelimiter.min_limit and below one call. The "
+      "window then grows "
+      "back to that level by half the distance each round and past it by a "
+      "step that doubles each round, at most 16 calls per round. The window "
+      "never grows past twice the most calls in flight in the round or the "
+      "one before, and rows "
+      "the transport answered only after retrying an overload in place earn "
+      "it no growth. Driver windows start "
+      "at the rate limiter's ceiling instead of 100 when that is higher, but "
+      "not above a ceiling the function declares, nor above 200 when only the "
+      "safety ceiling of rpc.ratelimiter.hard_limit=0 applies; a session's "
+      "rpc.congestion.max_window still sets them. A CAPACITY_PROBING query "
+      "gets its own rate limiter per backend, with its own ceiling. Any other "
+      "value fails the query.")
+
   /// Enables AIMD adaptation of each backend's rate-limit capacity.
   VELOX_QUERY_CONFIG(
       kRpcRateLimiterAdaptiveEnabled,
@@ -1555,11 +1673,12 @@ class QueryConfig {
       "drain, additive-increase on a clean drain. On by default because it is "
       "the protective behavior for shared, rate-limited inference backends; set "
       "false to keep a static cap. Unlike the per-driver congestion window, this "
-      "coordinates all drivers on the worker and reacts to the rate-limit signal "
+      "coordinates all drivers on the worker that run the same policy and "
+      "reacts to the rate-limit signal "
       "directly, not to RTT. Recovery doubles a fractional window until one, "
-      "then uses additive increase. The first query to reach a backend fixes "
-      "its policy for the life of the worker process; later queries contribute "
-      "their outcomes to the adaptation but cannot change the setting. ")
+      "then uses additive increase. "
+      "Queries that resolve to the same policy share a backend's rate "
+      "limiter, and each distinct policy gets its own.")
 
   /// Legacy integral override for the adaptive congestion-window floor.
   VELOX_QUERY_CONFIG(
@@ -1569,12 +1688,17 @@ class QueryConfig {
       int64_t,
       50,
       "Integral override for a backend's adaptive congestion-window floor. "
-      "Positive values preserve the legacy in-flight floor; zero delegates to "
-      "the backend policy, which may select a fractional floor and pace "
-      "discrete admissions using the learned service horizon. Only used when "
-      "rpc.ratelimiter.adaptive_enabled is true. The first query to reach a "
-      "backend fixes its policy for the life of the worker process; later "
-      "queries contribute outcomes but cannot change it.")
+      "While rpc.ratelimiter.hard_limit is -1, a positive value replaces the "
+      "function's floor. When rpc.ratelimiter.hard_limit is 0 or more, or this "
+      "property is 0, the function's floor applies; it may be fractional, "
+      "pacing discrete admissions using the learned service horizon. This "
+      "value, or 50 if it is 0, applies when the function declares no floor. "
+      "When rpc.ratelimiter.tighten_limit is true and this property is not "
+      "set, the floor is at most the ceiling times "
+      "rpc.ratelimiter.decrease_factor. Only used when "
+      "rpc.ratelimiter.adaptive_enabled is true. "
+      "Queries that resolve to the same policy share a backend's rate "
+      "limiter, and each distinct policy gets its own.")
 
   /// Multiplicative-decrease factor for the adaptive rate-limit capacity.
   VELOX_QUERY_CONFIG(
@@ -1587,7 +1711,9 @@ class QueryConfig {
       "on overload. Canonical typed overload completions from the same admitted "
       "epoch are coalesced; function-specific aggregate overload verdicts "
       "apply at driver consumption. Default 0.5 (halve). Clamped to "
-      "(0, 1). Only used when rpc.ratelimiter.adaptive_enabled is true. The first query to reach a backend fixes its policy for the life of the worker process; later queries contribute their outcomes to the adaptation but cannot change the setting. ")
+      "(0, 1). Only used when rpc.ratelimiter.adaptive_enabled is true. "
+      "Queries that resolve to the same policy share a backend's rate "
+      "limiter, and each distinct policy gets its own.")
 
   /// Legacy ceiling for a backend's rate-limit capacity.
   VELOX_QUERY_CONFIG(
@@ -1597,16 +1723,36 @@ class QueryConfig {
       int64_t,
       200,
       "Legacy session ceiling for the per-backend rate-limit capacity, shared "
-      "across drivers. Default 200. Zero defers to the function ceiling or the "
-      "built-in legacy limit. A positive value overrides the function ceiling. "
+      "across drivers. Default 200. A positive value overrides the function "
+      "ceiling. Zero defers to the function ceiling or, when the function "
+      "declares none, the limiter's default capacity (20). When "
+      "rpc.ratelimiter.tighten_limit is true, a positive value can only lower "
+      "the function ceiling: the smaller of the two applies. "
       "With admission-controlled dispatch this cap bounds in-flight work "
-      "against that backend across every driver on the worker; the adaptive "
+      "against that backend across every driver on the worker that runs the "
+      "same policy; the adaptive "
       "limiter shrinks from here toward rpc.ratelimiter.min_limit under "
       "overload. Superseded by rpc.ratelimiter.hard_limit when that property "
-      "is non-negative. The first "
-      "query to reach a backend fixes its policy for the life of the worker "
-      "process; later queries contribute their outcomes to the adaptation but "
-      "cannot change the setting.")
+      "is non-negative. "
+      "Queries that resolve to the same policy share a backend's rate "
+      "limiter, and each distinct policy gets its own.")
+
+  /// Whether rpc.ratelimiter.max_limit can only lower a function's ceiling
+  /// instead of replacing it, with the floor at most one decrease step below
+  /// the ceiling.
+  VELOX_QUERY_CONFIG(
+      kRpcRateLimiterTightenLimit,
+      rpcRateLimiterTightenLimit,
+      "rpc.ratelimiter.tighten_limit",
+      bool,
+      false,
+      "When true, a positive rpc.ratelimiter.max_limit can only lower the "
+      "function ceiling instead of replacing it: the smaller of the two "
+      "applies. Zero keeps its meaning. Unless rpc.ratelimiter.min_limit is "
+      "set, the floor is at most the resulting ceiling times "
+      "rpc.ratelimiter.decrease_factor, so the first overload can still lower "
+      "a ceiling below the default floor. Ignored when "
+      "rpc.ratelimiter.hard_limit is non-negative. Default false.")
 
   /// Versioned hard ceiling for a backend's rate-limit capacity.
   VELOX_QUERY_CONFIG(
@@ -1615,47 +1761,51 @@ class QueryConfig {
       "rpc.ratelimiter.hard_limit",
       int64_t,
       -1,
-      "Versioned session hard ceiling for the per-backend rate-limit capacity. "
-      "Minus one preserves rpc.ratelimiter.max_limit semantics for mixed-version "
-      "rollouts. Zero adds no session ceiling; a positive value is combined "
-      "with the function ceiling using the smaller positive value. With no "
-      "positive ceiling, adaptive mode starts at 200 with a 1,000,000 safety "
-      "ceiling and fixed mode uses 200.")
+      "Versioned session hard ceiling for the per-backend rate-limit capacity, "
+      "and the switch to the function's bounds. Minus one keeps the session's "
+      "precedence: rpc.ratelimiter.min_limit overrides the function's floor, "
+      "and rpc.ratelimiter.max_limit overrides its ceiling, or only lowers it "
+      "when rpc.ratelimiter.tighten_limit is true. Zero or more lets the "
+      "function's floor and ceiling win, since session properties apply to "
+      "every function in the query, and ignores rpc.ratelimiter.max_limit. A "
+      "positive value caps the function's ceiling, the smaller winning, and is "
+      "the ceiling when the function declares none. Zero adds no session "
+      "ceiling: with no function ceiling, adaptive mode starts at 200 and may "
+      "grow to a 1,000,000 safety ceiling, and fixed mode uses 200. To use the "
+      "function's bounds and keep a cap, set the cap here, e.g. 200. Queries that resolve to the same "
+      "policy share a backend's rate limiter, and each distinct policy gets "
+      "its own.")
+
+  /// Longest gap between paced probes of an overloaded backend.
+  VELOX_QUERY_CONFIG(
+      kRpcRateLimiterMaxProbeIntervalMs,
+      rpcRateLimiterMaxProbeIntervalMs,
+      "rpc.ratelimiter.max_probe_interval_ms",
+      int64_t,
+      60'000,
+      "Longest gap, in milliseconds, between paced calls to a backend that "
+      "rejects everything, when rejections return quickly; a call that hangs "
+      "until it times out holds the only paced slot until then. A shorter gap "
+      "notices recovery sooner; a longer one sends fewer calls to a backend "
+      "that is down. It is also a minimum load: each worker sends at least one "
+      "call per gap to the backend, and probes come up to 20% early at random, "
+      "about 11% more on average. Calls that take longer than half this gap "
+      "are probed every two call durations instead. Under CAPACITY_PROBING a "
+      "capacity rejection can cut below the function's floor, so this bound is "
+      "what still admits one call per gap while the backend rejects "
+      "everything. Zero removes the bound, so the window can fall to the "
+      "function's floor, or under CAPACITY_PROBING to a thousandth of a call: "
+      "a call every thousand service times. Only used when "
+      "rpc.ratelimiter.adaptive_enabled is true. The first query to reach a "
+      "backend fixes its policy for the life of the worker process.")
 
   // --- Hand-written accessors for properties that need custom logic ---
 
   // Generated by VELOX_QUERY_CONFIG for simple properties above.
 
   uint64_t queryMaxMemoryPerNode() const {
-    return config::toCapacity(
-        get<std::string>(kQueryMaxMemoryPerNode, "0B"),
-        config::CapacityUnit::BYTE);
-  }
-
-  vector_size_t preferredOutputBatchRows() const {
-    const uint32_t batchRows = get<uint32_t>(kPreferredOutputBatchRows, 1024);
-    VELOX_USER_CHECK_LE(batchRows, std::numeric_limits<vector_size_t>::max());
-    return batchRows;
-  }
-
-  vector_size_t maxOutputBatchRows() const {
-    const uint32_t maxBatchRows = get<uint32_t>(kMaxOutputBatchRows, 10'000);
-    VELOX_USER_CHECK_LE(
-        maxBatchRows, std::numeric_limits<vector_size_t>::max());
-    return maxBatchRows;
-  }
-
-  vector_size_t mergeJoinOutputBatchStartSize() const {
-    const uint32_t batchRows = get<uint32_t>(kMergeJoinOutputBatchStartSize, 0);
-    VELOX_USER_CHECK_LE(batchRows, std::numeric_limits<vector_size_t>::max());
-    return batchRows;
-  }
-
-  uint32_t localMergeMaxNumMergeSources() const {
-    const auto maxNumMergeSources = get<uint32_t>(
-        kLocalMergeMaxNumMergeSources, std::numeric_limits<uint32_t>::max());
-    VELOX_CHECK_GT(maxNumMergeSources, 0);
-    return maxNumMergeSources;
+    return config_->get<uint64_t>(
+        kQueryMaxMemoryPerNode, 0, config::toCapacityBytes);
   }
 
   uint8_t spillNumPartitionBits() const {
@@ -1676,20 +1826,29 @@ class QueryConfig {
   }
 
   uint64_t debugMemoryPoolWarnThresholdBytes() const {
-    return config::toCapacity(
-        get<std::string>(kDebugMemoryPoolWarnThresholdBytes, "0B"),
-        config::CapacityUnit::BYTE);
+    return config_->get<uint64_t>(
+        kDebugMemoryPoolWarnThresholdBytes, 0, config::toCapacityBytes);
   }
 
+  /// Which table scans track the size of the rows they read.
   enum class RowSizeTrackingMode {
-    DISABLED = 0,
-    EXCLUDE_DELTA_SPLITS = 1,
-    ENABLED_FOR_ALL = 2,
+    /// No table scan tracks row size.
+    kDisabled = 0,
+    /// Table scans track row size except for delta splits.
+    kExcludeDeltaSplits = 1,
+    /// Every table scan tracks row size.
+    kEnabledForAll = 2,
+#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
+    // TODO: Remove once Prestissimo migrates.
+    DISABLED = kDisabled,
+    EXCLUDE_DELTA_SPLITS = kExcludeDeltaSplits,
+    ENABLED_FOR_ALL = kEnabledForAll,
+#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
   };
 
   RowSizeTrackingMode rowSizeTrackingMode() const {
     return get<RowSizeTrackingMode>(
-        kRowSizeTrackingMode, RowSizeTrackingMode::ENABLED_FOR_ALL);
+        kRowSizeTrackingMode, RowSizeTrackingMode::kEnabledForAll);
   }
 
   template <typename T>
@@ -1707,7 +1866,8 @@ class QueryConfig {
   }
 
   /// Test-only method to override the current query config properties.
-  /// It is not thread safe.
+  /// Validates the values like the constructor and throws on an invalid one,
+  /// leaving the current properties in place. It is not thread safe.
   void testingOverrideConfigUnsafe(
       std::unordered_map<std::string, std::string>&& values);
 

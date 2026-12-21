@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <limits>
+#include <numeric>
 #include <utility>
 
 #include <folly/Random.h>
@@ -60,8 +62,8 @@ int64_t hintNanos(std::chrono::milliseconds duration) {
 
 // The wait before a row's next attempt, after its 'numAttempts'-th rejection:
 // the nominal wait starts at the hint's retryAfter and doubles for each
-// rejection after the first, up to its maxRetryAfter; with jitter, the wait is
-// drawn uniformly from [0, nominal wait].
+// rejection after the first, up to its maxRetryAfter; the hint's jitter then
+// draws the wait from [0, nominal wait] or [nominal wait / 2, nominal wait].
 int64_t retryWaitNanos(
     const velox::rpc::CapacityRetry& hint,
     int32_t numAttempts) {
@@ -70,11 +72,18 @@ int64_t retryWaitNanos(
   for (int32_t i = 1; i < numAttempts && nominal < cap; ++i) {
     nominal = std::min(cap, nominal * 2);
   }
-  if (!hint.jitter) {
-    return nominal;
+  switch (hint.jitter) {
+    case velox::rpc::CapacityRetryJitter::kNone:
+      return nominal;
+    case velox::rpc::CapacityRetryJitter::kFull:
+      return static_cast<int64_t>(
+          folly::Random::rand64(static_cast<uint64_t>(nominal) + 1));
+    case velox::rpc::CapacityRetryJitter::kEqual:
+      return nominal / 2 +
+          static_cast<int64_t>(
+                 folly::Random::rand64(static_cast<uint64_t>(nominal / 2) + 1));
   }
-  return static_cast<int64_t>(
-      folly::Random::rand64(static_cast<uint64_t>(nominal) + 1));
+  VELOX_UNREACHABLE();
 }
 
 // Wake blocked drivers by fulfilling their promises. Must run with no RPCState
@@ -89,8 +98,10 @@ void fulfillWaiters(std::vector<ContinuePromise>& waiters) {
 // Completion callbacks can safely classify protocol-level overload errors.
 // Function-specific payload interpretation remains on the driver thread.
 bool isHardOverload(const RPCResponse& response) {
-  return response.hasError() &&
-      velox::rpc::errorCategory(response.errorKind()) ==
+  // Only current backend observations justify backoff; replaying a materialized
+  // failure must not apply the original backoff again.
+  return response.isBackendOutcome() &&
+      velox::rpc::errorCategory(response.completionErrorKind()) ==
       velox::rpc::RPCErrorCategory::kOverload;
 }
 
@@ -203,6 +214,13 @@ void RPCState::setMaxWindow(int64_t maxWindow) {
   window_ = CongestionController{maxWindow, maxWindow};
 }
 
+void RPCState::raisePerRowMaxWindow(int64_t maxWindow) {
+  std::lock_guard<std::mutex> l(mutex_);
+  if (streamingMode_ == RPCStreamingMode::kPerRow) {
+    window_.raiseMaxWindow(maxWindow);
+  }
+}
+
 // ===== Input batch storage =====
 
 int32_t RPCState::storeInputBatch(
@@ -253,11 +271,14 @@ void RPCState::close() {
       return;
     }
     closed_ = true;
+    noMoreInput_ = true;
+    inFlight_ = 0;
     inputBatches = std::move(inputBatches_);
     readyRows = std::move(readyRows_);
     pendingBatches = std::move(pendingBatches_);
     pendingRows = std::move(pendingRows_);
     retryRows_.clear();
+    retryWakeDeadlineNs_ = 0;
     waiters = takeWaitersLocked();
     pool_.reset();
   }
@@ -374,6 +395,8 @@ void RPCState::addRetriedRow(
           .lease = std::move(admissionLease),
           .firstAttemptNs = retry.firstAttemptNs,
           .numAttempts = retry.numAttempts + 1,
+          .numCountLimitedRetries = retry.numCountLimitedRetries,
+          .numTimeLimitedRetries = retry.numTimeLimitedRetries,
       });
 }
 
@@ -386,6 +409,9 @@ void RPCState::addPendingRowImpl(
   auto dispatchTimeNs = steadyNowNs();
   {
     std::lock_guard<std::mutex> l(mutex_);
+    if (closed_) {
+      return;
+    }
     const auto [_, inserted] =
         pendingRows_.try_emplace(rowId, std::move(pendingRow));
     VELOX_CHECK(inserted, "Duplicate pending RPC row ID: {}", rowId);
@@ -397,47 +423,49 @@ void RPCState::addPendingRowImpl(
 
   // Attach completion callbacks that delegate to completeRow(). The dispatch
   // timestamp is captured so completion derives the round-trip latency for the
-  // gradient window. We capture selfPtr to keep this RPCState alive until the
-  // callback fires.
+  // gradient window.
+  const std::weak_ptr<RPCState> weakState = selfPtr;
   try {
-    auto stateForError = selfPtr;
     folly::futures::detachOn(
         folly::getKeepAliveToken(folly::InlineExecutor::instance()),
         std::move(future)
-            .deferValue([state = std::move(selfPtr),
-                         rowId,
-                         location,
-                         dispatchTimeNs](RPCResponse response) mutable {
-              const auto rttNs = steadyNowNs() - dispatchTimeNs;
-              state->completeRow(rowId, location, std::move(response), rttNs);
+            .deferValue([weakState, rowId, location, dispatchTimeNs](
+                            RPCResponse response) {
+              if (auto state = weakState.lock()) {
+                const auto rttNs = steadyNowNs() - dispatchTimeNs;
+                state->completeRow(rowId, location, std::move(response), rttNs);
+              }
             })
-            .deferError(
-                [state = std::move(stateForError),
-                 rowId,
-                 location,
-                 dispatchTimeNs](const folly::exception_wrapper& ew) mutable {
-                  const auto rttNs = steadyNowNs() - dispatchTimeNs;
-                  RPCResponse errorResponse;
-                  errorResponse.rowId = rowId;
-                  auto kind = velox::rpc::RPCErrorKind::kInternalError;
-                  try {
-                    kind = errorKindFor(ew);
-                    errorResponse.setError(kind, ew.what().toStdString());
-                  } catch (...) {
-                    // This detached continuation must always reach
-                    // completeRow(). Keep the fallback short enough for the
-                    // string's inline buffer.
-                    errorResponse.setError(kind, "rpc_failure");
-                  }
-                  state->completeRow(
-                      rowId, location, std::move(errorResponse), rttNs);
-                  try {
-                    RPC_STATE_LOG(ERROR) << "RPC failed for rowId=" << rowId
-                                         << ": " << ew.what();
-                  } catch (...) {
-                    // Logging is best-effort after the row has been retired.
-                  }
-                }));
+            .deferError([weakState, rowId, location, dispatchTimeNs](
+                            const folly::exception_wrapper& ew) {
+              auto state = weakState.lock();
+              if (!state) {
+                return;
+              }
+              const auto rttNs = steadyNowNs() - dispatchTimeNs;
+              RPCResponse errorResponse;
+              errorResponse.rowId = rowId;
+              auto kind = velox::rpc::RPCErrorKind::kInternalError;
+              try {
+                kind = errorKindFor(ew);
+                errorResponse.setError(kind, ew.what().toStdString());
+              } catch (...) {
+                // This detached continuation must always reach
+                // completeRow(). Keep the fallback short enough for the
+                // string's inline buffer.
+                errorResponse.setError(kind, "rpc_failure");
+              }
+              if (!state->completeRow(
+                      rowId, location, std::move(errorResponse), rttNs)) {
+                return;
+              }
+              try {
+                RPC_STATE_LOG(ERROR)
+                    << "RPC failed for rowId=" << rowId << ": " << ew.what();
+              } catch (...) {
+                // Logging is best-effort after the row has been retired.
+              }
+            }));
   } catch (...) {
     PendingRow pending;
     {
@@ -447,13 +475,15 @@ void RPCState::addPendingRowImpl(
         pending = std::move(it->second);
         pendingRows_.erase(it);
       }
-      --inFlight_;
+      if (!closed_) {
+        --inFlight_;
+      }
     }
     throw;
   }
 }
 
-void RPCState::completeRow(
+bool RPCState::completeRow(
     int64_t rowId,
     RowLocation location,
     RPCResponse response,
@@ -468,11 +498,17 @@ void RPCState::completeRow(
       .admissionEpoch = std::nullopt,
       .rttNs = rttNs,
   };
+  const int64_t numOverloadedAttempts = readyRow.response.numOverloadedAttempts;
+  const bool succeededAfterOverload =
+      !readyRow.response.hasError() && numOverloadedAttempts > 0;
   std::optional<PendingRow> pending;
   bool missingLease = false;
   bool capacityRetryEnabled = false;
   {
     std::lock_guard<std::mutex> l(mutex_);
+    if (closed_) {
+      return false;
+    }
     capacityRetryEnabled =
         capacityRetryEnabled_.load(std::memory_order_relaxed);
     const auto it = pendingRows_.find(rowId);
@@ -480,52 +516,102 @@ void RPCState::completeRow(
       pending = std::move(it->second);
       pendingRows_.erase(it);
     } else {
-      missingLease = !closed_;
+      missingLease = true;
     }
   }
   if (pending.has_value() && pending->lease != nullptr) {
-    const auto completion =
-        pending->lease->completeAndRelease(isHardOverload(readyRow.response));
+    const auto completion = pending->lease->completeAndRelease(
+        isHardOverload(readyRow.response),
+        readyRow.response.isCapacityRejection());
     readyRow.sharedOverloadHandled = completion.sharedOverloadHandled;
     readyRow.admissionEpoch = completion.overloadEpoch;
   }
 
+  // Recorded under mutex_ on both exits below, including a capacity retry.
+  const auto recordFeedbackLocked = [&]() {
+    numOverloadedAttempts_ += numOverloadedAttempts;
+    if (succeededAfterOverload) {
+      ++numSuccessesAfterOverload_;
+    }
+  };
+
   // A capacity rejection with a retry hint goes back for another admission
   // while its budget lasts. Completion already gave back its slot above.
   const auto& retryHint = readyRow.response.capacityRetry();
+  // Counted once, whether the rejection retries or becomes the row's output.
+  std::optional<velox::rpc::CapacityRetryCause> rejectionCause;
+  if (retryHint.has_value()) {
+    rejectionCause = retryHint->cause;
+  }
   if (capacityRetryEnabled && pending.has_value() && retryHint.has_value()) {
     const auto nowNs = steadyNowNs();
+    // Both kinds count the retries the transport made in place during each
+    // attempt, so the operator and the transport share one retry count. A
+    // count-limited hint limits the row by that count. A time-limited hint
+    // limits it by its budget, but grants at least its minRetries, so a budget
+    // too short for slow attempts cannot leave the row fewer retries than that.
+    // The two kinds count and back off their retries apart, as a transport
+    // keeps rate-limit retries apart from overload retries.
+    const auto& maxRetries = retryHint->maxRetries;
+    const bool countLimited = maxRetries.has_value();
+    const int32_t numKindRetries =
+        (countLimited ? pending->numCountLimitedRetries
+                      : pending->numTimeLimitedRetries) +
+        retryHint->numInPlaceRetries;
     const auto notBeforeNs =
-        nowNs + retryWaitNanos(*retryHint, pending->numAttempts);
-    const auto deadlineNs =
-        pending->firstAttemptNs + hintNanos(retryHint->budget);
-    if (notBeforeNs <= deadlineNs) {
+        nowNs + retryWaitNanos(*retryHint, numKindRetries + 1);
+    const bool withinRetryFloor =
+        !countLimited && numKindRetries < retryHint->minRetries;
+    // A floor outlasts the budget, but not the longest a single call may take.
+    const auto budget = withinRetryFloor
+        ? std::max(retryHint->budget, kMaxRetryFloorWindow)
+        : retryHint->budget;
+    const auto deadlineNs = countLimited
+        ? std::numeric_limits<int64_t>::max()
+        : pending->firstAttemptNs + hintNanos(budget);
+    const bool retriesLeft = !countLimited || numKindRetries < *maxRetries;
+    if (retriesLeft && notBeforeNs <= deadlineNs) {
+      const bool pastBudget = withinRetryFloor &&
+          notBeforeNs > pending->firstAttemptNs + hintNanos(retryHint->budget);
       std::vector<ContinuePromise> retryWaiters;
       {
         std::lock_guard<std::mutex> l(mutex_);
+        if (closed_) {
+          return false;
+        }
         inFlight_--;
         ++numCompletionsSignaled_;
-        if (!closed_) {
-          retryRows_.push_back(
-              RetryRow{
-                  .rowId = rowId,
-                  .location = location,
-                  .firstAttemptNs = pending->firstAttemptNs,
-                  .numAttempts = pending->numAttempts,
-                  .notBeforeNs = notBeforeNs,
-                  .deadlineNs = deadlineNs,
-                  .error = readyRow.response.error(),
-                  .admissionEpoch = readyRow.admissionEpoch,
-              });
-          retryFeedback_.overloaded = true;
-          retryFeedback_.sharedOverloadHandled |=
-              readyRow.sharedOverloadHandled;
+        countRejectionLocked(retryHint->cause);
+        if (pastBudget) {
+          ++numCapacityRetryFloorRetries_;
         }
+        recordFeedbackLocked();
+        retryRows_.push_back(
+            RetryRow{
+                .rowId = rowId,
+                .location = location,
+                .firstAttemptNs = pending->firstAttemptNs,
+                .numAttempts = pending->numAttempts,
+                .numCountLimitedRetries = countLimited
+                    ? numKindRetries + 1
+                    : pending->numCountLimitedRetries,
+                .numTimeLimitedRetries = countLimited
+                    ? pending->numTimeLimitedRetries
+                    : numKindRetries + 1,
+                .notBeforeNs = notBeforeNs,
+                .deadlineNs = deadlineNs,
+                .error = readyRow.response.error(),
+                .admissionEpoch = readyRow.admissionEpoch,
+            });
+        retryFeedback_.overloaded = true;
+        retryFeedback_.sharedOverloadHandled |= readyRow.sharedOverloadHandled;
+        retryFeedback_.nonCapacityOverload |=
+            retryHint->cause != velox::rpc::CapacityRetryCause::kCapacity;
         // Wake the driver so it applies the overload to its window now.
         retryWaiters = takeWaitersLocked();
       }
       fulfillWaiters(retryWaiters);
-      return;
+      return true;
     }
   }
 
@@ -538,6 +624,9 @@ void RPCState::completeRow(
 
   {
     std::lock_guard<std::mutex> l(mutex_);
+    if (closed_) {
+      return false;
+    }
     if (missingLease) {
       accountingFailed = true;
       RPC_STATE_LOG(ERROR) << "Missing admission lease for rowId=" << rowId;
@@ -548,13 +637,16 @@ void RPCState::completeRow(
     // remaining parked.
     inFlight_--;
     ++numCompletionsSignaled_;
-    if (!closed_ && !accountingFailed) {
+    if (rejectionCause.has_value()) {
+      countRejectionLocked(*rejectionCause);
+    }
+    if (!accountingFailed) {
       try {
         readyRows_.push_back(std::move(readyRow));
       } catch (...) {
         ++droppedRows_;
       }
-    } else if (!closed_ && accountingFailed) {
+    } else {
       ++droppedRows_;
     }
 
@@ -563,10 +655,12 @@ void RPCState::completeRow(
       rttMaxNs_ = std::max(rttMaxNs_, rttNs);
       ++numRttSamples_;
     }
+    recordFeedbackLocked();
 
     waiters = takeWaitersLocked();
   }
   fulfillWaiters(waiters);
+  return true;
 }
 
 RPCState::ClaimResult RPCState::tryClaimOrWait(
@@ -665,6 +759,11 @@ int64_t RPCState::numInFlight() const {
 
 // ===== BATCH mode API =====
 
+bool RPCState::hasFatalBatchFailure() const {
+  std::lock_guard<std::mutex> l(mutex_);
+  return fatalBatchFailure_;
+}
+
 void RPCState::addPendingBatch(
     std::shared_ptr<RPCState> selfPtr,
     folly::SemiFuture<std::vector<RPCResponse>> future,
@@ -690,11 +789,16 @@ void RPCState::addPendingBatch(
   auto completionTimeNs = std::make_shared<std::atomic<int64_t>>(0);
   std::weak_ptr<RPCRateLimiter::AdmissionLease> weakAdmissionLease =
       admissionLease;
+  const std::weak_ptr<RPCState> weakState = selfPtr;
   auto callbackFuture =
       std::move(future)
           .via(folly::getKeepAliveToken(folly::InlineExecutor::instance()))
-          .thenValue([state = selfPtr, completionTimeNs, weakAdmissionLease](
+          .thenValue([weakState, completionTimeNs, weakAdmissionLease](
                          std::vector<RPCResponse> responses) {
+            auto state = weakState.lock();
+            if (!state) {
+              return CompletedBatch{};
+            }
             const auto completedAtNs = steadyNowNs();
             CompletedBatch completed{
                 .charge = {},
@@ -702,7 +806,8 @@ void RPCState::addPendingBatch(
                 .admissionEpoch = std::nullopt};
             if (auto lease = weakAdmissionLease.lock()) {
               const auto completion = lease->completeAndRelease(
-                  containsHardOverload(completed.responses));
+                  containsHardOverload(completed.responses),
+                  /*capacityRejection=*/false);
               completed.sharedOverloadHandled =
                   completion.sharedOverloadHandled;
               completed.admissionEpoch = completion.overloadEpoch;
@@ -712,40 +817,68 @@ void RPCState::addPendingBatch(
             RPC_STATE_VLOG(1) << "Batch completed with "
                               << completed.responses.size() << " responses";
             completed.charge = state->chargePayloadBytes(retainedBytes);
-            completionTimeNs->store(completedAtNs, std::memory_order_relaxed);
+            const auto numOverloadedAttempts = std::accumulate(
+                completed.responses.begin(),
+                completed.responses.end(),
+                int64_t{0},
+                [](int64_t total, const RPCResponse& response) {
+                  return total + response.numOverloadedAttempts;
+                });
 
-            std::vector<ContinuePromise> waiters;
-            {
-              std::lock_guard<std::mutex> l(state->mutex_);
-              ++state->numCompletionsSignaled_;
-              waiters = state->takeWaitersLocked();
+            if (!state->signalBatchCompletion(
+                    *completionTimeNs, completedAtNs, numOverloadedAttempts)) {
+              return CompletedBatch{};
             }
-            fulfillWaiters(waiters);
             return completed;
           })
-          .thenError([state = selfPtr, completionTimeNs, weakAdmissionLease](
+          .thenError([weakState, completionTimeNs, weakAdmissionLease](
                          folly::exception_wrapper ew) {
-            if (auto lease = weakAdmissionLease.lock()) {
-              lease->completeAndRelease(false);
+            auto state = weakState.lock();
+            if (!state) {
+              return folly::makeSemiFuture(CompletedBatch{});
             }
-            completionTimeNs->store(steadyNowNs(), std::memory_order_relaxed);
-            std::vector<ContinuePromise> waiters;
-            {
+            const auto* fatalError = ew.get_exception<RpcFatalBatchError>();
+            const bool fatal = fatalError != nullptr;
+            CompletedBatch completed;
+            if (fatal) {
+              completed.fatalError = ew;
+              // Releasing admission can wake this driver before its batch
+              // waiter. Publish the stop before either wake is possible.
               std::lock_guard<std::mutex> l(state->mutex_);
-              ++state->numCompletionsSignaled_;
-              waiters = state->takeWaitersLocked();
+              if (state->closed_) {
+                return folly::makeSemiFuture(CompletedBatch{});
+              }
+              state->fatalBatchFailure_ = true;
+            }
+            if (auto lease = weakAdmissionLease.lock()) {
+              lease->completeAndRelease(
+                  fatalError && fatalError->isBackendOutcome() &&
+                      velox::rpc::errorCategory(errorKindFor(ew)) ==
+                          velox::rpc::RPCErrorCategory::kOverload,
+                  /*capacityRejection=*/false);
             }
             // Wake first, log second: logging allocates, and under the
             // allocation failure this path exists to report, a throw before
             // the wake leaves every blocked driver parked forever.
-            fulfillWaiters(waiters);
+            if (!state->signalBatchCompletion(
+                    *completionTimeNs,
+                    steadyNowNs(),
+                    /*numOverloadedAttempts=*/0)) {
+              return folly::makeSemiFuture(CompletedBatch{});
+            }
             RPC_STATE_LOG(ERROR) << "Batch failed: " << ew.what();
+            if (fatal) {
+              return folly::makeSemiFuture(std::move(completed));
+            }
             return folly::makeSemiFuture<CompletedBatch>(std::move(ew));
           })
           .semi();
 
   {
     std::lock_guard<std::mutex> l(mutex_);
+    if (closed_) {
+      return;
+    }
     auto batchId = nextBatchId_++;
     inFlight_++;
     peakInFlight_ = std::max(peakInFlight_, inFlight_);
@@ -762,6 +895,25 @@ void RPCState::addPendingBatch(
     RPC_STATE_VLOG(1) << "addPendingBatch: batchId=" << batchId
                       << ", totalPending=" << pendingBatches_.size();
   }
+}
+
+bool RPCState::signalBatchCompletion(
+    std::atomic<int64_t>& completionTimeNs,
+    int64_t completedAtNs,
+    int64_t numOverloadedAttempts) {
+  std::vector<ContinuePromise> waiters;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    if (closed_) {
+      return false;
+    }
+    completionTimeNs.store(completedAtNs, std::memory_order_relaxed);
+    ++numCompletionsSignaled_;
+    numBatchOverloadedAttempts_ += numOverloadedAttempts;
+    waiters = takeWaitersLocked();
+  }
+  fulfillWaiters(waiters);
+  return true;
 }
 
 RPCState::ReadyBatch RPCState::extractReadyBatchLocked(
@@ -783,6 +935,7 @@ RPCState::ReadyBatch RPCState::extractReadyBatchLocked(
     auto completed = std::move(it->future).get();
     result.charge = std::move(completed.charge);
     result.responses = std::move(completed.responses);
+    result.fatalError = std::move(completed.fatalError);
     result.sharedOverloadHandled = completed.sharedOverloadHandled;
     result.admissionEpoch = completed.admissionEpoch;
     RPC_STATE_VLOG(1) << "extractReadyBatchLocked: batchId=" << result.batchId
@@ -1128,6 +1281,9 @@ void RPCState::onRetryWake() {
   std::vector<ContinuePromise> waiters;
   {
     std::lock_guard<std::mutex> l(mutex_);
+    if (closed_) {
+      return;
+    }
     retryWakeDeadlineNs_ = 0;
     waiters = takeWaitersLocked();
   }
@@ -1136,6 +1292,19 @@ void RPCState::onRetryWake() {
 
 bool RPCState::allDispatchedWorkDoneLocked() const {
   return noMoreInput_ && inFlight_ == 0 && retryRows_.empty();
+}
+
+void RPCState::countRejectionLocked(velox::rpc::CapacityRetryCause cause) {
+  switch (cause) {
+    case velox::rpc::CapacityRetryCause::kQuota:
+      ++numQuotaRejections_;
+      return;
+    case velox::rpc::CapacityRetryCause::kCapacity:
+      ++numCapacityRejections_;
+      return;
+    case velox::rpc::CapacityRetryCause::kUnknown:
+      return;
+  }
 }
 
 std::vector<ContinuePromise> RPCState::takeWaitersLocked() {
@@ -1159,6 +1328,12 @@ RPCState::OperatorSnapshot RPCState::operatorSnapshot() const {
       .inFlight = inFlight_,
       .numCompletionsSignaled = numCompletionsSignaled_,
       .numCapacityRetries = numCapacityRetries_,
+      .numQuotaRejections = numQuotaRejections_,
+      .numCapacityRejections = numCapacityRejections_,
+      .numCapacityRetryFloorRetries = numCapacityRetryFloorRetries_,
+      .numOverloadedAttempts = numOverloadedAttempts_,
+      .numSuccessesAfterOverload = numSuccessesAfterOverload_,
+      .numBatchOverloadedAttempts = numBatchOverloadedAttempts_,
   };
 }
 

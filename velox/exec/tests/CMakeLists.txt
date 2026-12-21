@@ -90,15 +90,15 @@ set(
   FunctionResolutionTest.cpp
   SpillStatsTest.cpp
   MarkSortedTest.cpp
+  ObserveTest.cpp
   PartitionedOutputTest.cpp
-  # group3 (~584s): SpillerTest 584 + 9 lightweight
+  # group3 (~584s): SpillerTest 584 + 8 lightweight
   SpillerTest.cpp
   PlanNodeToSummaryStringTest.cpp
   CountingJoinTest.cpp
   CustomJoinTest.cpp
   TaskListenerTest.cpp
   SplitTest.cpp
-  SqlTest.cpp
   WindowFunctionRegistryTest.cpp
   StreamingEnforceDistinctTest.cpp
   HashBitRangeTest.cpp
@@ -106,7 +106,6 @@ set(
   HashJoinTest.cpp
   SpillTest.cpp
   WindowTest.cpp
-  PrefixSortTest.cpp
   MergerTest.cpp
   LocalPartitionTest.cpp
   PrintPlanWithStatsTest.cpp
@@ -129,6 +128,7 @@ set(
   # group6 (~467s): TableScanTest 189 + AggregationTest 105
   # + OrderBy 71 + HashTable 60 + RowNumber 42
   TableScanTest.cpp
+  DynamicFilterPushdownTest.cpp
   AggregationTest.cpp
   OrderByTest.cpp
   HashTableCacheTest.cpp
@@ -137,7 +137,6 @@ set(
   UnnestTest.cpp
   PlanNodeSerdeTest.cpp
   HashJoinBridgeTest.cpp
-  SortBufferTest.cpp
   VectorHasherTest.cpp
   # group7 (~449s): IndexLookupJoinTestExtra 188
   # + MergeJoin 111 + ScaleWriter 96 + Exchange 54
@@ -154,6 +153,8 @@ set(
   VectorWindowPartitionTest.cpp
   FileExchangeTest.cpp
   CursorTest.cpp
+  SplitLifecycleTest.cpp
+  PortsTest.cpp
 )
 
 set(
@@ -216,6 +217,21 @@ if(VELOX_ENABLE_GEO)
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   )
   target_link_libraries(velox_exec_SpatialJoinTest ${VELOX_EXEC_TEST_DEPS})
+endif()
+
+if(VELOX_ENABLE_FAISS)
+  add_executable(
+    velox_exec_VectorSearchJoinTest
+    VectorSearchJoinTest.cpp
+    VectorSearchTest.cpp
+    Main.cpp
+  )
+  add_test(
+    NAME velox_exec_VectorSearchJoinTest
+    COMMAND velox_exec_VectorSearchJoinTest
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_link_libraries(velox_exec_VectorSearchJoinTest ${VELOX_EXEC_TEST_DEPS} velox_vector_index)
 endif()
 
 add_executable(
@@ -516,23 +532,9 @@ target_link_libraries(
   velox_exec_test_lib
   fmt::fmt
   Folly::folly
-  GTest::gtest
-  GTest::gtest_main
-)
-
-add_executable(velox_fixed_point_test FixedPointTest.cpp FixedPointVerdictsTest.cpp Main.cpp)
-add_test(
-  NAME velox_fixed_point_test
-  COMMAND velox_fixed_point_test
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
-target_link_libraries(
-  velox_fixed_point_test
-  velox_exec
-  velox_exec_test_lib
-  velox_core
   GTest::gmock
   GTest::gtest
+  GTest::gtest_main
 )
 
 velox_add_library(velox_aggregate_registry_util INTERFACE HEADERS AggregateRegistryTestUtil.h)

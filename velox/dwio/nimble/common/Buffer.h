@@ -37,7 +37,9 @@ namespace facebook::nimble {
 
 /// Internally manages memory in chunks. Releases memory only upon destruction.
 ///
-/// NOTE: This class is not thread-safe. External locking is required.
+/// NOTE: reserve(), writeString(), takeOwnership() and transferBuffers() lock,
+/// so parallel encode tasks can share one buffer. Other calls, such as
+/// reset(), need external synchronization.
 class Buffer {
   using MemoryPool = facebook::velox::memory::MemoryPool;
 
@@ -65,9 +67,16 @@ class Buffer {
     return *pool_;
   }
 
+  /// Adopted chunks remain occupied until reset.
   std::string_view takeOwnership(velox::BufferPtr&& bufferPtr) {
+    std::scoped_lock<std::mutex> l(mutex_);
     std::string_view chunk{bufferPtr->as<char>(), bufferPtr->size()};
-    chunks_.push_back(std::move(bufferPtr));
+    if (chunks_.empty()) {
+      chunks_.push_back(std::move(bufferPtr));
+    } else {
+      chunks_.insert(chunks_.begin() + chunkIndex_, std::move(bufferPtr));
+      ++chunkIndex_;
+    }
     return chunk;
   }
 
@@ -76,7 +85,8 @@ class Buffer {
 
   /// Resets write pointers to the beginning of the first chunk.
   /// Keeps all allocated chunks around for reuse. Previously returned
-  /// pointers/string_views are invalidated.
+  /// pointers/string_views are invalidated, so reset() must not run alongside
+  /// any other call, and it does not lock.
   void reset();
 
   /// Returns the number of allocated chunks. Only for testing.
@@ -102,7 +112,7 @@ class Buffer {
   // --- Const members ---
   MemoryPool* const pool_;
 
-  // --- Mutable members (protected by mutex_) ---
+  // --- Mutable members (protected by mutex_, except in reset()) ---
 
   // NOTE: this is temporary fix, to quickly enable parallel access to the
   // buffer class. In the near future, we are going to templatize this class to
@@ -112,6 +122,12 @@ class Buffer {
   char* chunkEnd_;
   char* pos_;
   char* reserveEnd_;
+  // Occupied-prefix invariant: when chunks_ is non-empty, chunks at indices
+  // [0, chunkIndex_] are unavailable for reuse in the current reset epoch;
+  // chunks at [chunkIndex_ + 1, chunks_.size()) are retained reuse candidates.
+  // Reordering chunks_ can change which chunk is stored at a given index, but
+  // does not move the chunks' backing allocations or invalidate pointers into
+  // them.
   uint32_t chunkIndex_{0};
   std::vector<velox::BufferPtr> chunks_;
 };

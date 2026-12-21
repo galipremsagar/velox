@@ -15,6 +15,7 @@
  */
 #include "velox/dwio/nimble/encodings/common/EncodingLayout.h"
 #include <gtest/gtest.h>
+#include "velox/common/Casts.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 
 #include <fmt/format.h>
@@ -27,7 +28,6 @@
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/tests/EncodingLayoutTestHelper.h"
-#include "velox/dwio/nimble/encodings/tests/SharedDictionaryEncodingTestUtils.h"
 #include "velox/dwio/nimble/tools/EncodingUtilities.h"
 
 #include <optional>
@@ -332,6 +332,10 @@ TEST(EncodingLayoutTests, fsst) {
               nimble::EncodingType::Trivial,
               {},
               nimble::CompressionType::Uncompressed},
+          nimble::EncodingLayout{
+              nimble::EncodingType::Trivial,
+              {},
+              nimble::CompressionType::Uncompressed},
       }};
 
   testSerialization(fsstLayout);
@@ -351,11 +355,17 @@ TEST(EncodingLayoutTests, fsst) {
 
   auto captured = encodeAndCapture<std::string_view>(fsstLayout, data);
   ASSERT_EQ(captured.encodingType(), nimble::EncodingType::Fsst);
-  ASSERT_EQ(captured.childrenCount(), 1);
+  ASSERT_EQ(captured.childrenCount(), 2);
   ASSERT_TRUE(
       captured.child(nimble::EncodingIdentifiers::Fsst::Lengths).has_value());
   EXPECT_EQ(
       captured.child(nimble::EncodingIdentifiers::Fsst::Lengths)
+          ->encodingType(),
+      nimble::EncodingType::Trivial);
+  ASSERT_TRUE(captured.child(nimble::EncodingIdentifiers::Fsst::DecodedLengths)
+                  .has_value());
+  EXPECT_EQ(
+      captured.child(nimble::EncodingIdentifiers::Fsst::DecodedLengths)
           ->encodingType(),
       nimble::EncodingType::Trivial);
 }
@@ -389,6 +399,74 @@ TEST(EncodingLayoutTests, blockBitPacking) {
   EXPECT_TRUE(captured.child(0).has_value());
   EXPECT_TRUE(captured.child(1).has_value());
   EXPECT_TRUE(captured.child(2).has_value());
+}
+
+TEST(EncodingLayoutTests, blockBitPackingV2) {
+  // BlockBitPackingV2 nests the same three per-block metadata sub-streams as
+  // BlockBitPacking, and capture records each of them.
+  nimble::EncodingLayout layout{
+      nimble::EncodingType::BlockBitPackingV2,
+      {},
+      nimble::CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt, std::nullopt}};
+  testSerialization(layout);
+
+  std::vector<uint32_t> data;
+  data.reserve(1000);
+  for (uint32_t i = 0; i < 1000; ++i) {
+    data.push_back((i / 200) * 1000 + (i % 37));
+  }
+
+  auto captured = encodeAndCapture<uint32_t>(layout, data);
+  ASSERT_EQ(captured.encodingType(), nimble::EncodingType::BlockBitPackingV2);
+  ASSERT_EQ(captured.childrenCount(), 3);
+  EXPECT_TRUE(captured.child(0).has_value());
+  EXPECT_TRUE(captured.child(1).has_value());
+  EXPECT_TRUE(captured.child(2).has_value());
+}
+
+TEST(EncodingLayoutTests, partitionedEliasFano) {
+  // PartitionedEliasFano nests two directories (partition starts, partition
+  // bases). Its group streams are always EliasFano, so capture records only
+  // the directories.
+  nimble::EncodingLayout pefLayout{
+      nimble::EncodingType::PartitionedEliasFano,
+      {},
+      nimble::CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt}};
+  testSerialization(pefLayout);
+
+  // Three ascending runs of 300 rows, each starting below the previous end.
+  std::vector<uint32_t> data;
+  data.reserve(900);
+  for (uint32_t run = 0; run < 3; ++run) {
+    for (uint32_t i = 0; i < 300; ++i) {
+      data.push_back(run * 7 + i * 3);
+    }
+  }
+
+  auto captured = encodeAndCapture<uint32_t>(pefLayout, data);
+  ASSERT_EQ(
+      captured.encodingType(), nimble::EncodingType::PartitionedEliasFano);
+  ASSERT_EQ(captured.childrenCount(), 2);
+  EXPECT_TRUE(captured.child(0).has_value());
+  EXPECT_TRUE(captured.child(1).has_value());
+}
+
+TEST(EncodingLayoutTests, reversed) {
+  nimble::EncodingLayout expected{
+      nimble::EncodingType::Reversed,
+      {},
+      nimble::CompressionType::Uncompressed,
+      {
+          nimble::EncodingLayout{
+              nimble::EncodingType::EliasFano,
+              {},
+              nimble::CompressionType::Uncompressed},
+      }};
+
+  testSerialization(expected);
+  testCapture<uint32_t>(expected, {50, 40, 40, 7, 3, 0});
 }
 
 TEST(EncodingLayoutTests, sparseBool) {
@@ -491,7 +569,16 @@ TEST(EncodingLayoutTests, sharedDictionary) {
   auto defaultPool = velox::memory::deprecatedAddDefaultLeafMemoryPool();
   nimble::Buffer buffer{*defaultPool};
   const std::vector<uint32_t> indices{0, 1, 0, 2, 1, 2};
-  const auto encoded = nimble::test::encodeSharedDictionary(buffer, indices);
+  // Every row is in the dictionary, so the encoding stores none of the values.
+  const std::vector<int32_t> values(indices.size());
+  const nimble::ManualEncodingSelectionPolicyFactory factory{
+      {{nimble::EncodingType::FixedBitWidth, 1.0}}, std::nullopt};
+  const auto encoded = nimble::SharedDictionaryEncoding<int32_t>::encode(
+      velox::checkedPointerCast<nimble::EncodingSelectionPolicy<int32_t>>(
+          factory.createPolicy(nimble::DataType::Int32)),
+      nimble::SharedDictionaryEncodingInput{.indices = indices},
+      values,
+      buffer);
 
   verifyEncodingLayout(
       expected,

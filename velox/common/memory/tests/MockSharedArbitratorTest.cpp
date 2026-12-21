@@ -791,43 +791,67 @@ TEST_F(MockSharedArbitrationTest, extraConfigs) {
 
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::reservedCapacity(configs),
-      "Invalid capacity string 'invalid'");
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kReservedCapacity));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolInitialCapacity(configs),
-      "Invalid capacity string 'invalid'");
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolInitialCapacity));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolReservedCapacity(configs),
-      "Invalid capacity string 'invalid'");
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolReservedCapacity));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::maxMemoryArbitrationTimeNs(configs),
       "Invalid duration 'invalid'");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationEnabled(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationEnabled));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::checkUsageLeak(configs),
-      "Failed while parsing SharedArbitrator configs");
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kCheckUsageLeak));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolMinReclaimBytes(configs),
-      "Invalid capacity string 'invalid'");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolMinReclaimBytes));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolMinReclaimPct(configs),
-      "Failed while parsing SharedArbitrator configs");
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kMemoryPoolMinReclaimPct));
   VELOX_ASSERT_THROW(
       SharedArbitrator::ExtraConfig::memoryPoolAbortCapacityLimit(configs),
-      "Invalid capacity string 'invalid'");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - Invalid capacity string",
+          SharedArbitrator::ExtraConfig::kMemoryPoolAbortCapacityLimit));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationMemoryReclaimPct(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationMemoryReclaimPct));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::memoryReclaimThreadsHwMultiplier(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kMemoryReclaimThreadsHwMultiplier));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationWithoutSpill(configs),
-      "Failed while parsing SharedArbitrator configs");
-  VELOX_ASSERT_THROW(
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationWithoutSpill));
+  VELOX_ASSERT_USER_THROW(
       SharedArbitrator::ExtraConfig::globalArbitrationAbortTimeRatio(configs),
-      "Failed while parsing SharedArbitrator configs");
+      fmt::format(
+          "Invalid value for config {}: invalid - ",
+          SharedArbitrator::ExtraConfig::kGlobalArbitrationAbortTimeRatio));
   // Invalid memory reclaim executor hw multiplier.
   VELOX_ASSERT_THROW(
       setupMemory({.memoryReclaimThreadsHwMultiplier = -1}),
@@ -2087,6 +2111,43 @@ DEBUG_ONLY_TEST_F(MockSharedArbitrationTest, globalArbitrationAbortTimeRatio) {
       ASSERT_LE(deltaGlobalArbitrationRuns, 2);
     }
   }
+}
+
+// With global arbitration off there are no spill capacity tiers, and an
+// external shrink that allows spilling still spills: every reclaimable
+// participant is a candidate, a non-reclaimable one keeps its capacity, and
+// nothing is aborted.
+TEST_F(MockSharedArbitrationTest, localOnlyExternalShrinkSpills) {
+  const int64_t memoryCapacity = 256 << 20;
+  setupMemory(
+      {.memoryCapacity = memoryCapacity,
+       .memoryPoolMinReclaimBytes = 0,
+       .globalArtbitrationEnabled = false});
+  auto reclaimable = addTask(memoryCapacity);
+  reclaimable->addMemoryOp(true)->allocate(64 << 20);
+  auto other = addTask(memoryCapacity);
+  other->addMemoryOp(true)->allocate(32 << 20);
+  auto fixed = addTask(memoryCapacity);
+  fixed->addMemoryOp(false)->allocate(32 << 20);
+  // A root pool without a reclaimer has zero reclaimable used capacity and
+  // must not be admitted into spill candidate sorting.
+  auto noReclaimer =
+      manager_->addRootPool("noReclaimer", memoryCapacity, nullptr);
+  auto noReclaimerLeaf = noReclaimer->addLeafChild("leaf");
+  auto* rawBuf = noReclaimerLeaf->allocate(16 << 20);
+
+  const auto reclaimed = arbitrator_->shrinkCapacity(
+      96 << 20, /*allowSpill=*/true, /*force=*/false);
+
+  ASSERT_GE(reclaimed, 96 << 20);
+  ASSERT_EQ(reclaimable->capacity(), 0);
+  ASSERT_EQ(other->capacity(), 0);
+  ASSERT_EQ(fixed->capacity(), 32 << 20);
+  ASSERT_FALSE(reclaimable->pool()->aborted());
+  ASSERT_FALSE(other->pool()->aborted());
+  ASSERT_FALSE(fixed->pool()->aborted());
+  ASSERT_GE(arbitrator_->stats().reclaimedUsedBytes, 96 << 20);
+  noReclaimerLeaf->free(rawBuf, 16 << 20);
 }
 
 TEST_F(MockSharedArbitrationTest, globalArbitrationWithoutSpill) {

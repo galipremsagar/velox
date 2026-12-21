@@ -14,8 +14,13 @@
  * limitations under the License.
  */
 #include "velox/functions/lib/MapConcat.h"
-#include "velox/functions/lib/MapFromEntries.h"
+#include "velox/functions/lib/MapZipWith.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
+#include "velox/functions/sparksql/Map.h"
+#include "velox/functions/sparksql/MapFromArrays.h"
+#include "velox/functions/sparksql/MapFromEntries.h"
+#include "velox/functions/sparksql/MapSort.h"
+#include "velox/functions/sparksql/TransformKeys.h"
 
 namespace facebook::velox::functions {
 extern void registerElementAtFunction(
@@ -24,8 +29,7 @@ extern void registerElementAtFunction(
     std::string_view defaultOwner = {});
 
 void registerSparkMapFunctions(const std::string& prefix) {
-  registerMapFromEntriesFunction(
-      prefix + "map_from_entries", /*throwForNull=*/false);
+  sparksql::registerMapFromEntriesFunction(prefix + "map_from_entries");
   // Spark and Presto share map_filter and transform_values: the lambda
   // expression corresponds to the function body, arguments to the signature.
   VELOX_REGISTER_VECTOR_FUNCTION(udf_map_filter, prefix + "map_filter");
@@ -34,7 +38,7 @@ void registerSparkMapFunctions(const std::string& prefix) {
   VELOX_REGISTER_VECTOR_FUNCTION(udf_map_entries, prefix + "map_entries");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_map_keys, prefix + "map_keys");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_map_values, prefix + "map_values");
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_map_zip_with, prefix + "map_zip_with");
+  registerMapZipWithFunction(prefix + "map_zip_with", /*keepKeyOrder=*/true);
 
   registerMapConcatAllowSingleArg(prefix + "map_concat");
 }
@@ -42,10 +46,10 @@ void registerSparkMapFunctions(const std::string& prefix) {
 namespace sparksql {
 void registerMapFunctions(const std::string& prefix) {
   registerSparkMapFunctions(prefix);
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_map, prefix + "map");
-  VELOX_REGISTER_VECTOR_FUNCTION(
-      udf_map_from_arrays, prefix + "map_from_arrays");
-  VELOX_REGISTER_VECTOR_FUNCTION(udf_transform_keys, prefix + "transform_keys");
+  registerMapFunction(prefix + "map");
+  registerMapFromArraysFunction(prefix + "map_from_arrays");
+  registerMapSortFunction(prefix + "map_sort");
+  registerTransformKeysFunction(prefix + "transform_keys");
   // This is the semantics of spark.sql.ansi.enabled = false.
   registerElementAtFunction(prefix + "element_at", true);
 }

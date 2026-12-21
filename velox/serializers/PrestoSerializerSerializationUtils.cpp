@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
+#include <functional>
+
 #include "velox/serializers/PrestoSerializerSerializationUtils.h"
 
 #include "velox/vector/BiasVector.h"
 #include "velox/vector/DictionaryVector.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/VectorTypeUtils.h"
 
@@ -254,7 +257,7 @@ void serializeDictionaryVectorRanges(
   auto* mutableSelectedIndices =
       selectedIndicesHolder.get(dictionaryVector->valueVector()->size());
   auto numUsed = computeSelectedIndices(
-      dictionaryVector, ranges, scratch, mutableSelectedIndices);
+      dictionaryVector, ranges, scratch, selectedIndicesHolder.paddedData());
 
   if (!stream->preserveEncodings()) {
     // If the values are fixed width and we aren't getting enough reuse to
@@ -437,6 +440,10 @@ void serializeMapVectorRanges(
     const folly::Range<const IndexRange*>& ranges,
     VectorStream* stream,
     Scratch& scratch) {
+  VELOX_CHECK(
+      !stream->isFlatMapStream(),
+      "Cannot append a regular map to a stream that holds flat maps: {}",
+      vector->type()->toString());
   auto mapVector = vector->as<MapVector>();
   auto rawSizes = mapVector->rawSizes();
   auto rawOffsets = mapVector->rawOffsets();
@@ -464,6 +471,132 @@ void serializeMapVectorRanges(
       mapVector->mapValues(), childRanges, stream->childAt(1), scratch);
 }
 
+// Returns in 'present' a bit per row in 'rows' that is set if the map at that
+// row is not null and has the key at 'channel'. Returns the number of set
+// bits.
+int32_t flatMapKeyPresence(
+    const FlatMapVector& flatMap,
+    column_index_t channel,
+    folly::Range<const vector_size_t*> rows,
+    const raw_vector<uint64_t>& nonNull,
+    bool mayHaveNulls,
+    raw_vector<uint64_t>& present) {
+  const auto* inMap = flatMap.rawInMapsAt(channel);
+  if (inMap == nullptr) {
+    std::copy(nonNull.begin(), nonNull.end(), present.begin());
+  } else {
+    simd::gatherBits(inMap, rows, present.data());
+    if (mayHaveNulls) {
+      for (auto i = 0; i < present.size(); ++i) {
+        present[i] &= nonNull[i];
+      }
+    }
+  }
+  return bits::countBits(present.data(), 0, rows.size());
+}
+
+void serializeFlatMapVector(
+    const VectorPtr& vector,
+    folly::Range<const vector_size_t*> rows,
+    VectorStream* stream,
+    Scratch& scratch) {
+  stream->startFlatMap();
+  if (rows.empty()) {
+    return;
+  }
+  // raw_vector pads its end, so SIMD gathers may read past the last row.
+  raw_vector<vector_size_t> paddedRows(rows.size());
+  std::copy(rows.begin(), rows.end(), paddedRows.begin());
+  rows = folly::Range<const vector_size_t*>(paddedRows.data(), rows.size());
+
+  const auto& flatMap = *vector->asUnchecked<FlatMapVector>();
+  const int32_t firstRow = stream->numRows();
+  const int32_t numRows = rows.size();
+  const auto numWords = bits::nwords(numRows);
+
+  raw_vector<uint64_t> nonNull(numWords);
+  const bool mayHaveNulls = flatMap.rawNulls() != nullptr;
+  if (mayHaveNulls) {
+    simd::gatherBits(flatMap.rawNulls(), rows, nonNull.data());
+    stream->appendNulls(
+        nonNull.data(),
+        0,
+        numRows,
+        bits::countBits(nonNull.data(), 0, numRows));
+  } else {
+    std::fill(nonNull.begin(), nonNull.end(), ~uint64_t{0});
+    stream->appendNonNull(numRows);
+  }
+
+  const auto& keys = flatMap.distinctKeys();
+  raw_vector<uint64_t> present(numWords);
+  raw_vector<vector_size_t> newKeys(flatMap.numDistinctKeys());
+  vector_size_t numNewKeys{0};
+  raw_vector<int32_t> positions;
+  raw_vector<vector_size_t> sourceRows;
+  for (column_index_t channel = 0; channel < flatMap.numDistinctKeys();
+       ++channel) {
+    const auto& values = flatMap.mapValuesAt(channel);
+    if (values == nullptr) {
+      continue;
+    }
+    const auto numPresent = flatMapKeyPresence(
+        flatMap, channel, rows, nonNull, mayHaveNulls, present);
+    if (numPresent == 0) {
+      continue;
+    }
+    const auto [keyChannel, isNewKey] = stream->addFlatMapKey(keys, channel);
+    if (isNewKey) {
+      newKeys[numNewKeys++] = channel;
+    }
+    stream->setFlatMapPresence(keyChannel, present.data(), firstRow, numRows);
+
+    sourceRows.resize(numPresent);
+    if (numPresent == numRows) {
+      std::copy(rows.begin(), rows.end(), sourceRows.begin());
+    } else {
+      positions.resize(numPresent);
+      simd::indicesOfSetBits(
+          present.data(), 0, numRows, positions.paddedData());
+      simd::transpose(
+          rows.data(),
+          folly::Range<const vector_size_t*>(positions.data(), numPresent),
+          sourceRows.data());
+    }
+    serializeColumn(
+        values,
+        folly::Range<const vector_size_t*>(sourceRows.data(), numPresent),
+        stream->childAt(1 + keyChannel),
+        scratch);
+  }
+  if (numNewKeys > 0) {
+    serializeColumn(
+        keys,
+        folly::Range<const vector_size_t*>(newKeys.data(), numNewKeys),
+        stream->childAt(0),
+        scratch);
+  }
+}
+
+void serializeFlatMapVectorRanges(
+    const VectorPtr& vector,
+    const folly::Range<const IndexRange*>& ranges,
+    VectorStream* stream,
+    Scratch& scratch) {
+  std::vector<vector_size_t> rows;
+  rows.reserve(rangesTotalSize(ranges));
+  for (const auto& range : ranges) {
+    for (auto row = range.begin; row < range.begin + range.size; ++row) {
+      rows.push_back(row);
+    }
+  }
+  serializeFlatMapVector(
+      vector,
+      folly::Range<const vector_size_t*>(rows.data(), rows.size()),
+      stream,
+      scratch);
+}
+
 void appendTimestamps(
     const uint64_t* nulls,
     folly::Range<const vector_size_t*> rows,
@@ -481,7 +614,7 @@ void appendTimestamps(
   ScratchPtr<vector_size_t, 64> nonNullHolder(scratch);
   auto* nonNullRows = nonNullHolder.get(rows.size());
   const auto numNonNull =
-      simd::indicesOfSetBits(nulls, 0, rows.size(), nonNullRows);
+      simd::indicesOfSetBits(nulls, 0, rows.size(), nonNullHolder.paddedData());
   stream->appendNulls(nulls, 0, rows.size(), numNonNull);
   for (auto i = 0; i < numNonNull; ++i) {
     stream->appendOne(timestamps[rows[nonNullRows[i]]]);
@@ -509,7 +642,7 @@ void appendStrings(
   ScratchPtr<vector_size_t, 64> nonNullHolder(scratch);
   auto* nonNull = nonNullHolder.get(rows.size());
   const auto numNonNull =
-      simd::indicesOfSetBits(nulls, 0, rows.size(), nonNull);
+      simd::indicesOfSetBits(nulls, 0, rows.size(), nonNullHolder.paddedData());
   stream->appendLengths(
       nulls, rows, numNonNull, [&](auto row) { return views[row].size(); });
   for (auto i = 0; i < numNonNull; ++i) {
@@ -561,7 +694,7 @@ void serializeIPPrefix(
   }
 }
 
-template <typename T, typename Conv = folly::Identity>
+template <typename T, typename Conv = std::identity>
 void copyWords(
     uint8_t* destination,
     const int32_t* indices,
@@ -574,7 +707,7 @@ void copyWords(
   }
 }
 
-template <typename T, typename Conv = folly::Identity>
+template <typename T, typename Conv = std::identity>
 void copyWordsWithRows(
     uint8_t* destination,
     const int32_t* rows,
@@ -615,7 +748,8 @@ void appendNonNull(
     // Convert null flags to indices. This is much faster than checking bits one
     // by one, several bits per clock specially if mostly null or non-null. Even
     // worst case of half nulls is more than one row per clock.
-    numNonNull = simd::indicesOfSetBits(nulls, 0, numRows, mutableIndices);
+    numNonNull =
+        simd::indicesOfSetBits(nulls, 0, numRows, nonNullHolder.paddedData());
     nonNullIndices = numNonNull == numRows ? nullptr : mutableIndices;
   }
   stream->appendNulls(nulls, 0, rows.size(), numNonNull);
@@ -749,7 +883,8 @@ void serializeFlatVector<TypeKind::BOOLEAN>(
     simd::gatherBits(vector->rawNulls(), rows, nulls);
     ScratchPtr<vector_size_t, 64> nonNullsHolder(scratch);
     auto* nonNulls = nonNullsHolder.get(rows.size());
-    numValueBits = simd::indicesOfSetBits(nulls, 0, rows.size(), nonNulls);
+    numValueBits = simd::indicesOfSetBits(
+        nulls, 0, rows.size(), nonNullsHolder.paddedData());
     stream->appendNulls(nulls, 0, rows.size(), numValueBits);
     valueBits = nulls;
     simd::transpose(
@@ -897,8 +1032,8 @@ void serializeRowVector(
     auto nulls = nullsHolder.get(bits::nwords(rows.size()));
     simd::gatherBits(rawNulls, rows, nulls);
     auto* mutableInnerRows = innerRowsHolder.get(rows.size());
-    numInnerRows =
-        simd::indicesOfSetBits(nulls, 0, rows.size(), mutableInnerRows);
+    numInnerRows = simd::indicesOfSetBits(
+        nulls, 0, rows.size(), innerRowsHolder.paddedData());
     stream->appendLengths(nulls, rows, numInnerRows, [](int32_t) { return 1; });
     simd::transpose(
         rows.data(),
@@ -931,7 +1066,9 @@ void serializeArrayVector(
       arrayVector->rawNulls(),
       arrayVector->rawOffsets(),
       arrayVector->rawSizes(),
+      nullptr,
       rangesHolder,
+      nullptr,
       stream,
       scratch);
   if (numRanges == 0) {
@@ -949,6 +1086,10 @@ void serializeMapVector(
     const folly::Range<const vector_size_t*>& rows,
     VectorStream* stream,
     Scratch& scratch) {
+  VELOX_CHECK(
+      !stream->isFlatMapStream(),
+      "Cannot append a regular map to a stream that holds flat maps: {}",
+      vector->type()->toString());
   auto mapVector = vector->as<MapVector>();
 
   ScratchPtr<IndexRange> rangesHolder(scratch);
@@ -957,7 +1098,9 @@ void serializeMapVector(
       mapVector->rawNulls(),
       mapVector->rawOffsets(),
       mapVector->rawSizes(),
+      nullptr,
       rangesHolder,
+      nullptr,
       stream,
       scratch);
   if (numRanges == 0) {
@@ -1091,6 +1234,9 @@ void serializeColumn(
     case VectorEncoding::Simple::MAP:
       serializeMapVectorRanges(vector, ranges, stream, scratch);
       break;
+    case VectorEncoding::Simple::FLAT_MAP:
+      serializeFlatMapVectorRanges(vector, ranges, stream, scratch);
+      break;
     case VectorEncoding::Simple::LAZY:
       serializeColumn(
           BaseVector::loadedVectorShared(vector), ranges, stream, scratch);
@@ -1135,6 +1281,9 @@ void serializeColumn(
     case VectorEncoding::Simple::MAP:
       serializeMapVector(vector, rows, stream, scratch);
       break;
+    case VectorEncoding::Simple::FLAT_MAP:
+      serializeFlatMapVector(vector, rows, stream, scratch);
+      break;
     case VectorEncoding::Simple::LAZY:
       serializeColumn(
           BaseVector::loadedVectorShared(vector), rows, stream, scratch);
@@ -1149,11 +1298,14 @@ int32_t rowsToRanges(
     const uint64_t* rawNulls,
     const vector_size_t* offsets,
     const vector_size_t* sizes,
+    vector_size_t** sizesPtr,
     ScratchPtr<IndexRange>& rangesHolder,
+    ScratchPtr<vector_size_t*>* sizesHolder,
     VectorStream* stream,
     Scratch& scratch) {
   auto numRows = rows.size();
   auto* innerRows = rows.data();
+  auto* nonNullRows = innerRows;
   int32_t numInner = rows.size();
   ScratchPtr<vector_size_t, 64> nonNullHolder(scratch);
   ScratchPtr<vector_size_t, 64> innerRowsHolder(scratch);
@@ -1163,7 +1315,8 @@ int32_t rowsToRanges(
     simd::gatherBits(rawNulls, rows, nulls);
     auto* mutableNonNullRows = nonNullHolder.get(numRows);
     auto* mutableInnerRows = innerRowsHolder.get(numRows);
-    numInner = simd::indicesOfSetBits(nulls, 0, numRows, mutableNonNullRows);
+    numInner =
+        simd::indicesOfSetBits(nulls, 0, numRows, nonNullHolder.paddedData());
     if (stream) {
       stream->appendLengths(
           nulls, rows, numInner, [&](auto row) { return sizes[row]; });
@@ -1172,6 +1325,7 @@ int32_t rowsToRanges(
         rows.data(),
         folly::Range<const vector_size_t*>(mutableNonNullRows, numInner),
         mutableInnerRows);
+    nonNullRows = mutableNonNullRows;
     innerRows = mutableInnerRows;
   } else if (stream) {
     stream->appendNonNull(rows.size());
@@ -1179,11 +1333,22 @@ int32_t rowsToRanges(
       stream->appendLength(sizes[rows[i]]);
     }
   }
+  vector_size_t** sizesOut = nullptr;
+  if (sizesPtr) {
+    sizesOut = sizesHolder->get(numInner);
+  }
   auto ranges = rangesHolder.get(numInner);
   int32_t fill = 0;
   for (auto i = 0; i < numInner; ++i) {
+    // Add the size of the length.
+    if (sizesPtr) {
+      *sizesPtr[rawNulls ? nonNullRows[i] : i] += sizeof(int32_t);
+    }
     if (sizes[innerRows[i]] == 0) {
       continue;
+    }
+    if (sizesOut) {
+      sizesOut[fill] = sizesPtr[rawNulls ? nonNullRows[i] : i];
     }
     ranges[fill].begin = offsets[innerRows[i]];
     ranges[fill].size = sizes[innerRows[i]];

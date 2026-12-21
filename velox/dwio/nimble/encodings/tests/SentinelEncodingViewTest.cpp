@@ -15,12 +15,16 @@
  */
 #include "velox/dwio/nimble/encodings/tests/EncodingViewTestUtils.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <limits>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <vector>
+
+#include <gmock/gmock.h>
 
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
@@ -43,8 +47,8 @@ class SentinelEncodingViewTest : public EncodingViewTest {
   std::string encode(
       const std::vector<std::optional<T>>& rows,
       T sentinel,
-      const Encoding::Options& options,
-      CompressionType compression = CompressionType::Uncompressed) {
+      CompressionType compression,
+      const Encoding::Options& options) {
     Vector<T> values{pool_.get()};
     uint32_t numNulls{0};
     for (const auto& row : rows) {
@@ -91,7 +95,7 @@ class SentinelEncodingViewTest : public EncodingViewTest {
            {CompressionType::Uncompressed, CompressionType::Zstd}) {
         SCOPED_TRACE(fmt::format("compression={}", compression));
         const Encoding::Options options{.useVarintRowCount = useVarint};
-        const auto encoded = encode(rows, sentinel, options, compression);
+        const auto encoded = encode(rows, sentinel, compression, options);
         auto view = createEncodingView(encoded, pool_.get(), options);
         ASSERT_EQ(view->encodingType(), EncodingType::Sentinel);
         ASSERT_EQ(view->dataType(), TypeTraits<T>::dataType);
@@ -171,13 +175,19 @@ class SentinelEncodingViewTest : public EncodingViewTest {
           }
           verifySelected(indices, [&](auto setNull, void* output) {
             return length == 0
-                ? view->read(std::span<const RowRange>{}, setNull, output)
-                : view->read(range, setNull, output);
+                ? view->read(
+                      std::span<const RowRange>{},
+                      setNull,
+                      /*addStringBuffer=*/nullptr,
+                      output)
+                : view->read(
+                      range, setNull, /*addStringBuffer=*/nullptr, output);
           });
         }
         const std::vector<uint32_t> indices{numRows - 1, 0, 1, 1, 2};
         verifySelected(indices, [&](auto setNull, void* output) {
-          return view->read(indices, setNull, output);
+          return view->read(
+              indices, setNull, /*addStringBuffer=*/nullptr, output);
         });
         const std::array<RowRange, 2> ranges{
             RowRange{0, numRows / 2}, RowRange{numRows / 2 + 1, numRows}};
@@ -188,7 +198,8 @@ class SentinelEncodingViewTest : public EncodingViewTest {
           }
         }
         verifySelected(rangeIndices, [&](auto setNull, void* output) {
-          return view->read(ranges, setNull, output);
+          return view->read(
+              ranges, setNull, /*addStringBuffer=*/nullptr, output);
         });
       }
     }
@@ -237,6 +248,94 @@ TEST_P(SentinelEncodingViewTest, readsBooleanAndStringValues) {
       "<null>");
 }
 
+TEST_P(SentinelEncodingViewTest, readsPassBuffersThatHoldTheirStrings) {
+  // Long runs of one byte, so that Zstd compresses the strings rather than
+  // keeping them uncompressed.
+  const std::string first(100, 'a');
+  const std::string fourth(100, 'b');
+  const std::string sixth(100, 'c');
+  const std::vector<std::optional<std::string_view>> rows{
+      first,
+      std::nullopt,
+      "",
+      fourth,
+      std::nullopt,
+      sixth,
+  };
+  const std::vector<uint32_t> indices{5, 0, 1, 3, 2};
+  const std::array<RowRange, 2> ranges{RowRange{0, 2}, RowRange{3, 6}};
+  for (const auto compression :
+       {CompressionType::Uncompressed, CompressionType::Zstd}) {
+    for (const bool holdsInput : {false, true}) {
+      for (const bool readsIndices : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "compression={}, holdsInput={}, readsIndices={}",
+                compression,
+                holdsInput,
+                readsIndices));
+        const auto encoded =
+            encode<std::string_view>(rows, "<null>", compression, {});
+        ASSERT_EQ(
+            encoded.find(first) == std::string::npos,
+            compression != CompressionType::Uncompressed);
+
+        // The input of the view lies in a buffer, which the options of the
+        // view point to when 'holdsInput' is set.
+        const auto input =
+            velox::AlignedBuffer::allocate<char>(encoded.size(), pool_.get());
+        std::copy(encoded.begin(), encoded.end(), input->asMutable<char>());
+        Encoding::Options options{.cacheEncodingView = cacheEncodingView()};
+        if (holdsInput) {
+          options.inputStringBuffer = input.get();
+        }
+        const auto view = createEncodingView(
+            {input->as<char>(), input->size()}, pool_.get(), options);
+        std::vector<std::string_view> output(5);
+        std::vector<uint32_t> nullIndices;
+        std::vector<velox::BufferPtr> buffers;
+        const auto setNull = [&](uint32_t index) {
+          nullIndices.push_back(index);
+        };
+        const auto addStringBuffer = [&](velox::BufferPtr buffer) {
+          buffers.push_back(std::move(buffer));
+        };
+        if (readsIndices) {
+          EXPECT_EQ(
+              view->read(indices, setNull, addStringBuffer, output.data()), 4);
+          EXPECT_THAT(
+              output, testing::ElementsAre(sixth, first, "", fourth, ""));
+          EXPECT_THAT(nullIndices, testing::ElementsAre(2));
+        } else {
+          EXPECT_EQ(
+              view->read(ranges, setNull, addStringBuffer, output.data()), 3);
+          EXPECT_THAT(
+              output, testing::ElementsAre(first, "", fourth, "", sixth));
+          EXPECT_THAT(nullIndices, testing::ElementsAre(1, 3));
+        }
+
+        // An uncompressed child returns strings of the input, so the read
+        // passes the input string buffer, or copies the strings into a buffer
+        // that it passes. A compressed child passes its decompressed payload.
+        if (compression == CompressionType::Uncompressed && holdsInput) {
+          EXPECT_THAT(buffers, testing::ElementsAre(input));
+        } else {
+          ASSERT_EQ(buffers.size(), 1);
+          EXPECT_NE(buffers[0], input);
+        }
+        const auto* begin = buffers[0]->as<char>();
+        for (const auto value : output) {
+          EXPECT_TRUE(
+              value.empty() ||
+              (value.data() >= begin &&
+               value.data() + value.size() <= begin + buffers[0]->size()))
+              << value;
+        }
+      }
+    }
+  }
+}
+
 TEST_P(SentinelEncodingViewTest, readsZeroSentinel) {
   verifyReads<int64_t>({1, std::nullopt, 3, 4, std::nullopt}, 0);
 }
@@ -257,7 +356,8 @@ TEST_P(SentinelEncodingViewTest, validatesPayloadBounds) {
   for (const bool useVarint : {false, true}) {
     SCOPED_TRACE(useVarint);
     const Encoding::Options options{.useVarintRowCount = useVarint};
-    const auto encoded = encode<int64_t>(rows, -1, options);
+    const auto encoded =
+        encode<int64_t>(rows, -1, CompressionType::Uncompressed, options);
     const auto prefixSize = EncodingPrefix::serializedSize(3, useVarint);
     const auto truncated = encoded.substr(0, prefixSize + sizeof(uint32_t));
     NIMBLE_ASSERT_THROW(
@@ -288,7 +388,8 @@ TEST_P(SentinelEncodingViewTest, validatesPayloadBounds) {
 TEST_P(SentinelEncodingViewTest, validatesStringSentinelBounds) {
   const std::vector<std::optional<std::string_view>> rows{
       "alpha", std::nullopt, "beta"};
-  auto encoded = encode<std::string_view>(rows, "<null>", {});
+  auto encoded = encode<std::string_view>(
+      rows, "<null>", CompressionType::Uncompressed, {});
   char* position = encoded.data() + encoded.size() - sizeof(uint32_t) - 6;
   encoding::writeUint32(std::numeric_limits<uint32_t>::max(), position);
   NIMBLE_ASSERT_THROW(
@@ -307,7 +408,8 @@ TEST_P(SentinelEncodingViewTest, concurrentReads) {
   }
   Encoding::Options options;
   options.cacheEncodingView = cacheEncodingView();
-  const auto encoded = encode(rows, kSentinel, options);
+  const auto encoded =
+      encode(rows, kSentinel, CompressionType::Uncompressed, options);
   const auto view = createEncodingView(encoded, pool_.get(), options);
 
   expectConcurrent([&](int threadIndex) {
@@ -331,6 +433,7 @@ TEST_P(SentinelEncodingViewTest, concurrentReads) {
       view->read(
           indices,
           [&](uint32_t outputIndex) { nullIndices.push_back(outputIndex); },
+          /*addStringBuffer=*/nullptr,
           output.data());
       size_t numNulls{0};
       for (uint32_t i{0}; i < indices.size(); ++i) {

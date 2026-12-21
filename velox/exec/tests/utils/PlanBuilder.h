@@ -110,6 +110,11 @@ class PlanBuilder {
   explicit PlanBuilder(memory::MemoryPool* pool = nullptr)
       : PlanBuilder(std::make_shared<core::PlanNodeIdGenerator>(), pool) {}
 
+  /// How the plan's shuffles move data.  A plan uses one transport for all of
+  /// them.  Exchanges take the transport and serde; outputs take the
+  /// transport options too.
+  using ShuffleOptions = core::ShuffleOptions;
+
   /// Constructor that allows an initial plane node to be specified for testing
   /// this is useful when testing additional connectors that do not rely on the
   /// table scan node supported below.
@@ -122,6 +127,11 @@ class PlanBuilder {
         pool_{pool} {}
 
   virtual ~PlanBuilder() = default;
+
+  /// Returns an empty PlanBuilder that shares this builder's
+  /// PlanNodeIdGenerator, memory pool, parse options and shuffle options, to
+  /// build another input of the same plan, e.g. a join's build side.
+  PlanBuilder newPlan() const;
 
   static constexpr const std::string_view kHiveDefaultConnectorId{"test-hive"};
   static constexpr const std::string_view kTpchDefaultConnectorId{"test-tpch"};
@@ -237,9 +247,21 @@ class PlanBuilder {
   /// Uses the hive connector by default. Specify outputType, tableHandle, and
   /// assignments for other connectors. If these three are specified, all other
   /// builder arguments will be ignored.
+  ///
+  /// To produce scan nodes backed by a different connector, subclass
+  /// TableScanBuilder and override the two factory methods:
+  ///   - buildConnectorColumnHandle() — returns the ColumnHandle for each
+  ///   output
+  ///     column when no explicit assignments are provided.
+  ///   - buildConnectorTableHandle() — returns the ConnectorTableHandle after
+  ///     all filter parsing and alias resolution has been performed by build().
+  /// All shared logic in build() (filter parsing, alias resolution,
+  /// filtersAsNode handling) is inherited without duplication.
   class TableScanBuilder {
    public:
     TableScanBuilder(PlanBuilder& builder) : planBuilder_(builder) {}
+
+    virtual ~TableScanBuilder() = default;
 
     /// @param tableName The name of the table to scan.
     TableScanBuilder& tableName(std::string tableName) {
@@ -360,15 +382,72 @@ class PlanBuilder {
       return *this;
     }
 
+    /// @param requiredSubfieldsComplete Forwarded into the HiveTableHandle. See
+    /// FileTableHandle::requiredSubfieldsComplete().
+    TableScanBuilder& requiredSubfieldsComplete(
+        bool requiredSubfieldsComplete) {
+      requiredSubfieldsComplete_ = requiredSubfieldsComplete;
+      return *this;
+    }
+
     /// Stop the TableScanBuilder.
     PlanBuilder& endTableScan() {
       planBuilder_.planNode_ = build(planBuilder_.nextPlanNodeId());
       return planBuilder_;
     }
 
+   protected:
+    /// Read-only accessors for subclasses that override the connector
+    /// factory methods below.
+    const std::string& tableName() const {
+      return tableName_;
+    }
+
+    const std::string& connectorId() const {
+      return connectorId_;
+    }
+
+    double sampleRate() const {
+      return sampleRate_;
+    }
+
+    const RowTypePtr& dataColumns() const {
+      return dataColumns_;
+    }
+
+    const std::vector<std::string>& indexColumns() const {
+      return indexColumns_;
+    }
+
+    const std::vector<int32_t>& dataColumnFieldIds() const {
+      return dataColumnFieldIds_;
+    }
+
+    const std::vector<connector::hive::HiveColumnHandlePtr>&
+    filterColumnHandles() const {
+      return filterColumnHandles_;
+    }
+
+    const connector::ColumnHandleMap& assignments() const {
+      return assignments_;
+    }
+
    private:
     /// Build the plan node TableScanNode.
     core::PlanNodePtr build(core::PlanNodeId id);
+
+    /// Factory called by build() to create the connector table handle from
+    /// already-parsed filter state.
+    virtual connector::ConnectorTableHandlePtr buildConnectorTableHandle(
+        common::SubfieldFilters subfieldFilters,
+        const core::TypedExprPtr& remainingFilter);
+
+    /// Factory called by build() to create a column handle for one output
+    /// column when no explicit assignments were provided.
+    virtual connector::ColumnHandlePtr buildConnectorColumnHandle(
+        const std::string& name,
+        const TypePtr& type,
+        uint32_t outputIndex);
 
     PlanBuilder& planBuilder_;
     std::string tableName_{"hive_table"};
@@ -379,6 +458,7 @@ class PlanBuilder {
     RowTypePtr dataColumns_;
     std::vector<std::string> indexColumns_;
     std::vector<int32_t> dataColumnFieldIds_;
+    bool requiredSubfieldsComplete_{false};
     std::vector<connector::hive::HiveColumnHandlePtr> filterColumnHandles_;
     std::unordered_map<std::string, std::string> columnAliases_;
     connector::ConnectorTableHandlePtr tableHandle_;
@@ -395,7 +475,7 @@ class PlanBuilder {
   };
 
   /// Start a TableScanBuilder using the specified connector.
-  TableScanBuilder& startTableScan(
+  virtual TableScanBuilder& startTableScan(
       std::string connectorId = std::string(kHiveDefaultConnectorId)) {
     tableScanBuilder_.reset(new TableScanBuilder(*this));
     tableScanBuilder_->connectorId(std::move(connectorId));
@@ -581,8 +661,7 @@ class PlanBuilder {
 
     /// @param sortBy Specifies the sort by columns.
     TableWriterBuilder& sortBy(
-        std::vector<std::shared_ptr<const connector::hive::HiveSortingColumn>>
-            sortBy) {
+        std::vector<connector::hive::HiveSortingColumnPtr> sortBy) {
       sortBy_ = std::move(sortBy);
       return *this;
     }
@@ -603,13 +682,6 @@ class PlanBuilder {
       return *this;
     }
 
-    /// @param Option objects passed to the writer.
-    TableWriterBuilder& options(
-        std::shared_ptr<dwio::common::WriterOptions> options) {
-      options_ = std::move(options);
-      return *this;
-    }
-
     /// @param fileFormat File format to use for the written data.
     TableWriterBuilder& fileFormat(dwio::common::FileFormat fileFormat) {
       fileFormat_ = fileFormat;
@@ -624,10 +696,10 @@ class PlanBuilder {
       return *this;
     }
 
-    /// @param ensureFiles When set the Task will always output a file, even if
-    /// it's empty.
-    TableWriterBuilder& ensureFiles(bool ensureFiles) {
-      ensureFiles_ = ensureFiles;
+    /// @param writeEmptyFile When set the Task will always output a file, even
+    /// if it's empty.
+    TableWriterBuilder& writeEmptyFile(bool writeEmptyFile) {
+      writeEmptyFile_ = writeEmptyFile;
       return *this;
     }
 
@@ -668,17 +740,15 @@ class PlanBuilder {
     int32_t bucketCount_{0};
     std::vector<std::string> bucketedBy_;
     std::vector<std::string> aggregates_;
-    std::vector<std::shared_ptr<const connector::hive::HiveSortingColumn>>
-        sortBy_;
+    std::vector<connector::hive::HiveSortingColumnPtr> sortBy_;
 
     std::unordered_map<std::string, std::string> serdeParameters_;
     std::unordered_map<std::string, std::string> storageParameters_;
-    std::shared_ptr<dwio::common::WriterOptions> options_;
 
     dwio::common::FileFormat fileFormat_{dwio::common::FileFormat::DWRF};
     common::CompressionKind compressionKind_{common::CompressionKind_NONE};
 
-    bool ensureFiles_{false};
+    bool writeEmptyFile_{false};
     connector::CommitStrategy commitStrategy_{
         connector::CommitStrategy::kNoCommit};
     folly::F14FastSet<std::string> notNullColumns_;
@@ -737,13 +807,11 @@ class PlanBuilder {
   /// splits.
   ///
   /// @param outputType The type of the data coming in and out of the exchange.
-  /// @param serdeKind The kind of seralized data format.
-  /// @param transportKind The transport the data is received over; see
-  /// core::TransportKind.
+  /// @param shuffleOptions The serde and transport of the exchange.  Defaults
+  /// to the builder's.
   PlanBuilder& exchange(
       const RowTypePtr& outputType,
-      std::string serdeKind,
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Add a MergeExchangeNode using specified ORDER BY clauses.
   ///
@@ -753,11 +821,13 @@ class PlanBuilder {
   ///
   /// By default, uses ASC NULLS LAST sort order, e.g. column "a" above will use
   /// ASC NULLS LAST and column "b" will use DESC NULLS LAST.
+  ///
+  /// @param shuffleOptions The serde and transport of the exchange.  Defaults
+  /// to the builder's.
   PlanBuilder& mergeExchange(
       const RowTypePtr& outputType,
       const std::vector<std::string>& keys,
-      std::string serdeKind,
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Add a ProjectNode using specified SQL expressions.
   ///
@@ -834,7 +904,6 @@ class PlanBuilder {
   /// @param outputDirectoryPath Path to a directory to write data to.
   /// @param fileFormat File format to use for the written data.
   /// @param aggregates Aggregations for column statistics collection during
-  /// @param polymorphic options object to be passed to the writer.
   /// write, supported aggregation types vary for different column types.
   /// @param outputFileName Optional file name of the output. If specified
   /// (non-empty), use it instead of generating the file name in Velox. Should
@@ -849,7 +918,6 @@ class PlanBuilder {
       const dwio::common::FileFormat fileFormat =
           dwio::common::FileFormat::DWRF,
       const std::vector<std::string>& aggregates = {},
-      const std::shared_ptr<dwio::common::WriterOptions>& options = nullptr,
       const std::string& outputFileName = "");
 
   /// Adds a TableWriteNode to write all input columns into a partitioned Hive
@@ -860,14 +928,12 @@ class PlanBuilder {
   /// @param fileFormat File format to use for the written data.
   /// @param aggregates Aggregations for column statistics collection during
   /// write.
-  /// @param polymorphic options object to be passed to the writer.
   PlanBuilder& tableWrite(
       const std::string& outputDirectoryPath,
       const std::vector<std::string>& partitionBy,
       const dwio::common::FileFormat fileFormat =
           dwio::common::FileFormat::DWRF,
-      const std::vector<std::string>& aggregates = {},
-      const std::shared_ptr<dwio::common::WriterOptions>& options = nullptr);
+      const std::vector<std::string>& aggregates = {});
 
   /// Adds a TableWriteNode to write all input columns into a non-sorted
   /// bucketed Hive table without compression.
@@ -879,7 +945,6 @@ class PlanBuilder {
   /// @param fileFormat File format to use for the written data.
   /// @param aggregates Aggregations for column statistics collection during
   /// write.
-  /// @param polymorphic options object to be passed to the writer.
   PlanBuilder& tableWrite(
       const std::string& outputDirectoryPath,
       const std::vector<std::string>& partitionBy,
@@ -887,8 +952,7 @@ class PlanBuilder {
       const std::vector<std::string>& bucketedBy,
       const dwio::common::FileFormat fileFormat =
           dwio::common::FileFormat::DWRF,
-      const std::vector<std::string>& aggregates = {},
-      const std::shared_ptr<dwio::common::WriterOptions>& options = nullptr);
+      const std::vector<std::string>& aggregates = {});
 
   /// Adds a TableWriteNode to write all input columns into a sorted bucket Hive
   /// table without compression.
@@ -903,7 +967,6 @@ class PlanBuilder {
   /// write.
   /// @param connectorId Name used to register the connector.
   /// @param serdeParameters Additional parameters passed to the writer.
-  /// @param Option objects passed to the writer.
   /// @param outputFileName Optional file name of the output. If specified
   /// (non-empty), use it instead of generating the file name in Velox. Should
   /// only be specified in non-bucketing write.
@@ -911,7 +974,7 @@ class PlanBuilder {
   /// output data files.
   /// @param schema Output schema to be passed to the writer. By default use the
   /// output of the previous operator.
-  /// @param ensureFiles When this option is set the HiveDataSink will always
+  /// @param writeEmptyFile When this option is set the HiveDataSink will always
   /// create a file even if there is no data.
   /// @param commitStrategy The commit strategy to use for the table write
   /// operation, default is kNoCommit.
@@ -926,18 +989,16 @@ class PlanBuilder {
       const std::vector<std::string>& partitionBy,
       int32_t bucketCount,
       const std::vector<std::string>& bucketedBy,
-      const std::vector<
-          std::shared_ptr<const connector::hive::HiveSortingColumn>>& sortBy,
+      const std::vector<connector::hive::HiveSortingColumnPtr>& sortBy,
       const dwio::common::FileFormat fileFormat =
           dwio::common::FileFormat::DWRF,
       const std::vector<std::string>& aggregates = {},
       const std::string_view& connectorId = kHiveDefaultConnectorId,
       const std::unordered_map<std::string, std::string>& serdeParameters = {},
-      const std::shared_ptr<dwio::common::WriterOptions>& options = nullptr,
       const std::string& outputFileName = "",
       const common::CompressionKind = common::CompressionKind_NONE,
       const RowTypePtr& schema = nullptr,
-      const bool ensureFiles = false,
+      const bool writeEmptyFile = false,
       const connector::CommitStrategy commitStrategy =
           connector::CommitStrategy::kNoCommit,
       connector::ConnectorInsertTableHandlePtr insertTableHandle = nullptr,
@@ -994,6 +1055,10 @@ class PlanBuilder {
   /// partialAggregation(). Can be called also if there is a local exchange
   /// after partial or intermediate aggregation.
   PlanBuilder& finalAggregation();
+
+  /// Adds a final aggregation that merges the partial rows of 'observe', as
+  /// its onObserved callback receives them, into the aggregates' final values.
+  PlanBuilder& finalAggregation(const core::ObserveNode& observe);
 
   /// Add final aggregation plan node using specified grouping keys, aggregate
   /// expressions and their types.
@@ -1188,6 +1253,10 @@ class PlanBuilder {
   /// current plan node).
   PlanBuilder& localMerge(const std::vector<std::string>& keys);
 
+  /// Adds a MixedUnionNode that combines the rows of 'sources', which must have
+  /// the same output type. Must be the first call.
+  PlanBuilder& mixedUnion(std::vector<core::PlanNodePtr> sources);
+
   /// Adds an OrderByNode using specified ORDER BY clauses.
   ///
   /// For example,
@@ -1207,7 +1276,7 @@ class PlanBuilder {
   /// By default, uses ASC NULLS LAST sort order, e.g. column "a" above will use
   /// ASC NULLS LAST and column "b" will use DESC NULLS LAST.
   PlanBuilder&
-  topN(const std::vector<std::string>& keys, int32_t count, bool isPartial);
+  topN(const std::vector<std::string>& keys, int64_t count, bool isPartial);
 
   /// Add a LimitNode.
   ///
@@ -1225,16 +1294,29 @@ class PlanBuilder {
   ///
   /// @param stateDeclarations Persistent state entries surviving across
   /// iterations.
-  /// @param plans Per-iteration plans, run sequentially as sub-tasks.
+  /// @param plans Per-iteration plans, a chain joined by shuffle (see
+  /// core::FixedPointNode).
   /// @param convergenceConfig Convergence checking + iteration bound.
   /// @param outputStateEntry The mutable vector state entry whose final
   /// contents are emitted and into which each iteration's last plan output is
   /// written.
+  /// @param outputOnWorkerZero Whether only worker 0 emits the output (see
+  /// core::FixedPointNode::outputOnWorkerZero).
   PlanBuilder& fixedPoint(
       std::vector<core::StateDeclarationPtr> stateDeclarations,
       std::vector<core::PlanNodePtr> plans,
       core::ConvergenceConfig convergenceConfig,
-      std::string outputStateEntry);
+      std::string outputStateEntry,
+      bool outputOnWorkerZero = false);
+
+  /// Add a FixedPointNode whose body is 'body' (see
+  /// core::FixedPointNode::body()).  Otherwise as above.
+  PlanBuilder& fixedPoint(
+      std::vector<core::StateDeclarationPtr> stateDeclarations,
+      core::MultiStagePlan body,
+      core::ConvergenceConfig convergenceConfig,
+      std::string outputStateEntry,
+      bool outputOnWorkerZero = false);
 
   /// Add a FixedPointNode with a single per-iteration body plan (the common
   /// case: no in-iteration shuffle).  `outputStateEntry` defaults to the last
@@ -1253,14 +1335,24 @@ class PlanBuilder {
       core::ConvergenceConfig convergenceConfig,
       std::optional<std::string> outputStateEntry = std::nullopt);
 
-  /// Add a StateSourceNode as the source node, reading the named vector state
-  /// entry of the enclosing fixed point.  `delta` selects an append entry's
-  /// latest delta (the in-loop frontier) over its full accumulation; immaterial
-  /// for a replace entry.  Must be the first node (no input).
+  /// Adds a StateSourceNode as the source node. It reads the columns
+  /// 'stateColumns' names of vector state entry 'stateName' of the enclosing
+  /// fixed point, as the columns of 'outputType'.  'delta' selects an append
+  /// entry's latest delta (the in-loop frontier) over its full accumulation;
+  /// immaterial for a replace entry.  Must be the first node (no input).
+  PlanBuilder& stateSource(
+      const std::string& stateName,
+      std::vector<std::string> stateColumns,
+      const RowTypePtr& outputType,
+      bool delta);
+
+  /// Same as above, reading the state columns 'outputType' names.
   PlanBuilder& stateSource(
       const std::string& stateName,
       const RowTypePtr& outputType,
-      bool delta = true);
+      bool delta = true) {
+    return stateSource(stateName, outputType->names(), outputType, delta);
+  }
 
   /// Add a StateHashJoinNode probing the named HashTable state entry of the
   /// enclosing fixed point with the current plan as the probe input.
@@ -1280,6 +1372,70 @@ class PlanBuilder {
   /// Column type is assumed as BIGINT.
   PlanBuilder& assignUniqueId(const std::string& idName = "unique");
 
+  /// Add an RPCNode that calls a registered AsyncRPCFunction and appends its
+  /// result to the input columns, e.g. rpc("demo_rpc(prompt) as result").
+  ///
+  /// @param call SQL call of the RPC function. An optional alias names the
+  /// result column, which defaults to '__rpc_result'. The result type is
+  /// resolved from the signatures the function is registered with.
+  /// @param streamingMode Whether the function is called per row or per batch.
+  /// @param dispatchBatchSize See core::RPCNode.
+  /// @param executionPhase See core::RPCNode.
+  PlanBuilder& rpc(
+      std::string_view call,
+      velox::rpc::RPCStreamingMode streamingMode =
+          velox::rpc::RPCStreamingMode::kPerRow,
+      int32_t dispatchBatchSize = 0,
+      std::string executionPhase = "INLINE");
+
+  /// A Python function pythonCall() can call: its pickled code, result type,
+  /// and whether it is deterministic.
+  struct PythonFunction {
+    std::string pickledFunction;
+    TypePtr resultType;
+    bool deterministic{false};
+  };
+
+  /// Sets the Python environment pythonCall() runs functions in.
+  ///
+  /// @param environmentUri See core::PythonCallNode.
+  /// @param pythonVersion See core::PythonCallNode.
+  PlanBuilder& setPythonEnvironment(
+      std::string environmentUri,
+      std::string pythonVersion);
+
+  /// Add a PythonCallNode that evaluates Python functions on the input and
+  /// appends their results to the input columns, in the environment
+  /// setPythonEnvironment() set, e.g.
+  ///
+  ///   setPythonEnvironment("file:///usr/bin/python3", "3.12")
+  ///       .pythonCall(
+  ///           {{"len", {pickledLen, BIGINT()}}, {"str", {pickledStr,
+  ///           VARCHAR()}}},
+  ///           {"len(c0) AS n", "try(len(str(c1))) AS m"});
+  ///
+  /// @param registry The functions the calls can name, by name. Only the
+  /// functions the calls use go into the node.
+  /// @param calls SQL calls of functions in 'registry', each optionally
+  /// wrapped in try(). An alias names a call's result column, which defaults
+  /// to p<i> for the i-th call, as in project(). Arguments are input columns,
+  /// constants, or calls of other functions in 'registry'.
+  PlanBuilder& pythonCall(
+      const folly::F14FastMap<std::string, PythonFunction>& registry,
+      const std::vector<std::string>& calls);
+
+  /// Same as above, but drops input columns that are no longer needed once
+  /// the calls are evaluated, such as columns only the calls read. For
+  /// pythonCall(..., {"len(c0) AS n"}, {"n", "c1"}), the output is n and c1,
+  /// without c0.
+  ///
+  /// @param outputColumns The columns to output, in order: the calls' result
+  /// columns and the input columns to keep.
+  PlanBuilder& pythonCall(
+      const folly::F14FastMap<std::string, PythonFunction>& registry,
+      const std::vector<std::string>& calls,
+      const std::vector<std::string>& outputColumns);
+
   /// Add a PartitionedOutputNode to hash-partition the input on the specified
   /// keys using exec::HashPartitionFunction.
   ///
@@ -1295,21 +1451,21 @@ class PlanBuilder {
   /// the input. Output columns may appear in different order from the input,
   /// some input columns may be missing in the output, some columns may be
   /// duplicated in the output.
+  /// @param shuffleOptions The serde and transport of the output.  Defaults
+  /// to the builder's.
   PlanBuilder& partitionedOutput(
       const std::vector<std::string>& keys,
       int numPartitions,
       bool replicateNullsAndAny,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Same as above, but assumes 'replicateNullsAndAny' is false.
   PlanBuilder& partitionedOutput(
       const std::vector<std::string>& keys,
       int numPartitions,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Same as above, but allows to provide custom partition function.
   PlanBuilder& partitionedOutput(
@@ -1318,8 +1474,14 @@ class PlanBuilder {
       bool replicateNullsAndAny,
       core::PartitionFunctionSpecPtr partitionFunctionSpec,
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
+
+  /// Adds a PartitionedOutputNode that sends all input to one consumer.
+  PlanBuilder& gather(
+      const std::vector<std::string>& outputLayout = {},
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt) {
+    return partitionedOutput({}, 1, outputLayout, std::move(shuffleOptions));
+  }
 
   /// Adds a PartitionedOutputNode to broadcast the input data.
   ///
@@ -1329,14 +1491,12 @@ class PlanBuilder {
   /// duplicated in the output.
   PlanBuilder& partitionedOutputBroadcast(
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Adds a PartitionedOutputNode to put data into arbitrary buffer.
   PlanBuilder& partitionedOutputArbitrary(
       const std::vector<std::string>& outputLayout = {},
-      std::string serdeKind = "Presto",
-      std::string transportKind = std::string{core::TransportKind::kInMemory});
+      std::optional<ShuffleOptions> shuffleOptions = std::nullopt);
 
   /// Adds a LocalPartitionNode to hash-partition the input on the specified
   /// keys using exec::HashPartitionFunction. Number of partitions is determined
@@ -1421,6 +1581,22 @@ class PlanBuilder {
       bool nullAware = false,
       bool nullAsValue = false);
 
+  /// Same as above, with the join keys and the filter given as one SQL
+  /// condition.
+  ///
+  /// @param condition Conjuncts joined by AND. Each conjunct that equates a
+  /// probe column with a build column, in either order, is a join key. The
+  /// others form the filter. Needs at least one join key. For example,
+  /// "t0 = u0 AND t1 = u1 AND t2 < u2" joins on (t0, t1) = (u0, u1) and
+  /// filters on t2 < u2.
+  PlanBuilder& hashJoin(
+      const std::string& condition,
+      const core::PlanNodePtr& build,
+      const std::vector<std::string>& outputLayout,
+      core::JoinType joinType = core::JoinType::kInner,
+      bool nullAware = false,
+      bool nullAsValue = false);
+
   /// Add a MergeJoinNode to join two inputs using one or more join keys and an
   /// optional filter. The caller is responsible to ensure that inputs are
   /// sorted in ascending order on the join keys. If that's not the case, the
@@ -1482,6 +1658,43 @@ class PlanBuilder {
       const std::optional<std::string>& radius,
       const std::vector<std::string>& outputLayout,
       core::JoinType joinType = core::JoinType::kInner);
+
+  /// Adds a VectorSearchJoinNode to join the rows of the preceding plan node
+  /// with the rows of 'right' (see core::VectorSearchJoinNode). The side whose
+  /// columns include 'index' has the index rows, the other the query rows.
+  ///
+  /// @param leftKeys Join keys from the probe side. May be empty.
+  /// @param rightKeys Join keys from the build side, 'right', as many as
+  /// 'leftKeys'.
+  /// @param embedding Column of the query rows with the query embedding.
+  /// @param index Column of the index rows with the packed local index.
+  /// @param k The number of entries to find in each matching index.
+  /// @param outputLayout The output columns, in order: left and right
+  /// columns, and the columns named by 'id' and 'score'.
+  /// @param id Name of the output column with the id of each embedding found.
+  /// @param score Name of the output column with the score of each embedding
+  /// found.
+  /// @param joinType kInner or kLeft.
+  /// @param searchOptions Settings that override the ones recorded in the
+  /// indexes.
+  /// @param metric The metric the indexes were built for.
+  /// @param format The format of the indexes: its name in the query's
+  /// common::vectorindex::LocalVectorIndexFormats registry.
+  PlanBuilder& vectorSearchJoin(
+      const std::vector<std::string>& leftKeys,
+      const std::vector<std::string>& rightKeys,
+      const core::PlanNodePtr& right,
+      const std::string& embedding,
+      const std::string& index,
+      int64_t k,
+      const std::vector<std::string>& outputLayout,
+      const std::optional<std::string>& id,
+      const std::optional<std::string>& score = std::nullopt,
+      core::JoinType joinType = core::JoinType::kInner,
+      std::vector<std::pair<std::string, std::string>> searchOptions = {},
+      common::vectorindex::VectorIndexMetric metric =
+          common::vectorindex::VectorIndexMetric::kCosine,
+      std::string format = "faiss");
 
   static core::IndexLookupConditionPtr parseIndexJoinCondition(
       const std::string& joinCondition,
@@ -1611,6 +1824,14 @@ class PlanBuilder {
       int32_t limit,
       bool generateRowNumber);
 
+  /// Add a partial TopNRowNumberNode for row_number. Same as 'topNRowNumber',
+  /// but does not generate the row number and may skip the limit, leaving it
+  /// to a later final step.
+  PlanBuilder& topNRowNumberPartial(
+      const std::vector<std::string>& partitionKeys,
+      const std::vector<std::string>& sortingKeys,
+      int32_t limit);
+
   /// Add a TopNRowNumberNode to compute row_number, rank or dense_rank window
   /// function with a limit applied to sorted partitions.
   PlanBuilder& topNRank(
@@ -1619,6 +1840,15 @@ class PlanBuilder {
       const std::vector<std::string>& sortingKeys,
       int32_t limit,
       bool generateRowNumber);
+
+  /// Add a partial TopNRowNumberNode for row_number, rank or dense_rank. Same
+  /// as 'topNRank', but does not generate the rank and may skip the limit,
+  /// leaving it to a later final step.
+  PlanBuilder& topNRankPartial(
+      std::string_view function,
+      const std::vector<std::string>& partitionKeys,
+      const std::vector<std::string>& sortingKeys,
+      int32_t limit);
 
   /// Add a MarkDistinctNode to compute aggregate mask channel
   /// @param markerName Name of output mask channel
@@ -1672,6 +1902,14 @@ class PlanBuilder {
       const std::string& markerKey,
       const std::vector<std::string>& sortingKeys,
       const std::vector<core::SortOrder>& sortingOrders);
+
+  /// Adds an ObserveNode that computes 'aggregates' over its input for the
+  /// task's onObserved callback, e.g. {"count(a)", "max(b)"}, and passes
+  /// 'outputColumns' through, by default all input columns. Aggregate inputs
+  /// must be input columns or constants, e.g. {"count(a) FILTER (WHERE m)"}.
+  PlanBuilder& observe(
+      const std::vector<std::string>& aggregates,
+      const std::vector<std::string>& outputColumns = {});
 
   /// Stores the latest plan node ID into the specified variable. Useful for
   /// capturing IDs of the leaf plan nodes (table scans, exchanges, etc.) to use
@@ -1733,6 +1971,14 @@ class PlanBuilder {
     return *this;
   }
 
+  /// Sets the options of the plan's shuffles.  Every PartitionedOutput,
+  /// Exchange and MergeExchange this builder or a newPlan() of it adds
+  /// afterwards follows them, unless the call passes its own.
+  PlanBuilder& setShuffleOptions(const ShuffleOptions& options) {
+    shuffleOptions_ = options;
+    return *this;
+  }
+
   /// In a DistributedPlanBuilder, introduces a shuffle boundary. The plan so
   /// far is shuffled and subsequent nodes consume the shuffle. Arguments are as
   /// in partitionedOutput().
@@ -1780,6 +2026,27 @@ class PlanBuilder {
   }
 
  private:
+  // Adds a HashJoinNode. 'filter' is typed against the probe columns followed
+  // by the build columns, or null.
+  PlanBuilder& addHashJoin(
+      const std::vector<std::string>& leftKeys,
+      const std::vector<std::string>& rightKeys,
+      const core::PlanNodePtr& build,
+      const core::TypedExprPtr& filter,
+      const std::vector<std::string>& outputLayout,
+      core::JoinType joinType,
+      bool nullAware,
+      bool nullAsValue);
+
+  // Adds a TopNRowNumberNode with the given rank column and partial flag.
+  PlanBuilder& addTopNRowNumber(
+      std::string_view function,
+      const std::vector<std::string>& partitionKeys,
+      const std::vector<std::string>& sortingKeys,
+      int32_t limit,
+      const std::optional<std::string>& rowNumberColumnName,
+      bool partial);
+
   std::shared_ptr<const core::FieldAccessTypedExpr> field(column_index_t index);
 
   std::vector<std::shared_ptr<const core::FieldAccessTypedExpr>> fields(
@@ -1810,6 +2077,12 @@ class PlanBuilder {
   static std::shared_ptr<const core::FieldAccessTypedExpr> field(
       const RowTypePtr& inputType,
       const std::string& name);
+
+  std::vector<core::AggregationNode::Aggregate>
+  createIntermediateOrFinalAggregates(
+      core::AggregationNode::Step step,
+      const std::vector<core::AggregationNode::Aggregate>& partialAggregates,
+      size_t numGroupingKeys);
 
   core::PlanNodePtr createIntermediateOrFinalAggregation(
       core::AggregationNode::Step step,
@@ -1845,6 +2118,10 @@ class PlanBuilder {
  protected:
   core::PlanNodePtr planNode_;
   parse::ParseOptions options_;
+  ShuffleOptions shuffleOptions_;
+  // The Python environment URI and version pythonCall() uses.
+  std::string pythonEnvironmentUri_;
+  std::string pythonVersion_;
   std::shared_ptr<TableScanBuilder> tableScanBuilder_;
   std::shared_ptr<IndexLookupJoinBuilder> indexLookupJoinBuilder_;
   std::shared_ptr<TableWriterBuilder> tableWriterBuilder_;

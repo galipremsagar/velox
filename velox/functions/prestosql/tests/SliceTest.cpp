@@ -68,6 +68,23 @@ TEST_F(SliceTest, constantInputArray) {
     testSlice("slice(C0, 1, 2147483648)", {arrayVector}, expectedArrayVector);
   }
 
+  {
+    auto expected = makeArrayVector<int64_t>({{}, {}, {}});
+    for (const auto start : std::vector<int64_t>{
+             INT64_MIN,
+             -4'294'967'297,
+             4'294'967'296,
+             4'294'967'297,
+             INT64_MAX}) {
+      SCOPED_TRACE(fmt::format("start: {}", start));
+      auto starts = makeConstant<int64_t>(start, arrayVector->size());
+      testSlice("slice(c0, c1, 1)", {arrayVector, starts}, expected);
+      VELOX_ASSERT_THROW(
+          testSlice("slice(c0, c1, -1)", {arrayVector, starts}, expected),
+          "The value of length argument of slice() function should not be negative");
+    }
+  }
+
   // Throw invalid argument when start index = 0.
   {
     auto expectedArrayVector = makeArrayVector<int64_t>(
@@ -79,6 +96,17 @@ TEST_F(SliceTest, constantInputArray) {
 }
 
 TEST_F(SliceTest, variableInputArray) {
+  {
+    auto starts = makeFlatVector<int64_t>(
+        {1, -1, 4'294'967'297, -4'294'967'297, INT64_MIN, INT64_MAX});
+    auto arrays = makeArrayVector<int64_t>(
+        starts->size(),
+        [](auto /*row*/) { return 3; },
+        [](auto /*row*/, auto index) { return index + 1; });
+    auto expected = makeArrayVector<int64_t>({{1}, {3}, {}, {}, {}, {}});
+    testSlice("slice(c0, c1, 1)", {arrays, starts}, expected);
+  }
+
   {
     auto startsVector = makeFlatVector<int64_t>(
         kVectorSize, [](vector_size_t row) { return 1 + row % 7; });
@@ -174,6 +202,48 @@ TEST_F(SliceTest, varcharVariableInput) {
       "slice(C0, C1, C2)",
       {arrayVector, startsVector, lengthsVector},
       expectedArrayVector);
+}
+
+TEST_F(SliceTest, variableInputDoesNotModifyArrayElements) {
+  // The input vector may be shared with other drivers evaluating the same
+  // expression, so slice() must not change it, including the encoding of its
+  // elements.
+  auto elements = wrapInDictionary(
+      makeIndicesInReverse(6),
+      makeFlatVector<std::string>({"a", "b", "c", "d", "e", "f"}));
+  auto arrayVector = makeArrayVector({0, 3}, elements);
+  auto startsVector = makeFlatVector<int64_t>({2, 1});
+  auto lengthsVector = makeFlatVector<int64_t>({2, 1});
+
+  auto expected = makeArrayVector<std::string>({{"e", "d"}, {"c"}});
+  testSlice(
+      "slice(C0, C1, C2)",
+      {arrayVector, startsVector, lengthsVector},
+      expected);
+
+  EXPECT_EQ(arrayVector->elements(), elements);
+}
+
+TEST_F(SliceTest, dictionaryInputWithVariableStart) {
+  // Rows 0 and 1 share an array, as do rows 2 and 3. slice() must not return
+  // overlapping ranges for them, and must not change the shared input.
+  auto elements = wrapInDictionary(
+      makeIndicesInReverse(6),
+      makeFlatVector<std::string>({"a", "b", "c", "d", "e", "f"}));
+  auto arrayVector = makeArrayVector({0, 3}, elements);
+  auto dictionaryVector =
+      wrapInDictionary(makeIndices({0, 0, 1, 1}), arrayVector);
+  auto startsVector = makeFlatVector<int64_t>({1, 2, 1, 3});
+  auto lengthsVector = makeFlatVector<int64_t>({2, 2, 1, 1});
+
+  auto expected =
+      makeArrayVector<std::string>({{"f", "e"}, {"e", "d"}, {"c"}, {"a"}});
+  testSlice(
+      "slice(C0, C1, C2)",
+      {dictionaryVector, startsVector, lengthsVector},
+      expected);
+
+  EXPECT_EQ(arrayVector->elements(), elements);
 }
 
 TEST_F(SliceTest, allIndicesGreaterThanArraySize) {

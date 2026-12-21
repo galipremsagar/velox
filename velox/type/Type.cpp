@@ -27,6 +27,7 @@
 #include <folly/hash/Hash.h>
 #include <re2/re2.h>
 
+#include <functional>
 #include <sstream>
 #include <typeindex>
 
@@ -195,6 +196,21 @@ size_t VarcharEnumParameter::Hash::operator()(
   return hashEnumParam<VarcharEnumParameter>(param);
 }
 
+bool Type::isIntegral() const {
+  static const Type* const kTinyint = TINYINT().get();
+  static const Type* const kSmallint = SMALLINT().get();
+  static const Type* const kInteger = INTEGER().get();
+  static const Type* const kBigint = BIGINT().get();
+  return this == kTinyint || this == kSmallint || this == kInteger ||
+      this == kBigint;
+}
+
+// static
+bool Type::isIntegralKind(TypeKind kind) {
+  return kind == TypeKind::TINYINT || kind == TypeKind::SMALLINT ||
+      kind == TypeKind::INTEGER || kind == TypeKind::BIGINT;
+}
+
 TypePtr Type::create(const folly::dynamic& obj) {
   if (obj.find("ref") != obj.items().end()) {
     const auto id = obj["ref"].asInt();
@@ -347,6 +363,7 @@ void Type::registerSerDe() {
       "IntervalYearMonthType", IntervalYearMonthType::deserialize);
   registry.Register("DateType", DateType::deserialize);
   registry.Register("TimestampUtcType", TimestampUtcType::deserialize);
+  registry.Register("VectorIndexType", VectorIndexType::deserialize);
   registry.Register("TimeType", TimeTypeFactory::deserialize);
 }
 
@@ -359,8 +376,24 @@ const TypePtr& ArrayType::childAt(uint32_t idx) const {
   return elementType();
 }
 
+namespace {
+
+// Treats a null child as free of UNKNOWN, so that RowType's constructor can
+// reject it with its own error.
+bool childContainsUnknown(const TypePtr& child) {
+  return child != nullptr && child->containsUnknown();
+}
+
+bool anyChildContainsUnknown(const std::vector<TypePtr>& children) {
+  return std::any_of(children.begin(), children.end(), childContainsUnknown);
+}
+
+} // namespace
+
 ArrayType::ArrayType(TypePtr child)
-    : child_{std::move(child)}, parameter_{child_} {}
+    : TypeBase<TypeKind::ARRAY>{childContainsUnknown(child)},
+      child_{std::move(child)},
+      parameter_{child_} {}
 
 bool ArrayType::equivalent(const Type& other) const {
   if (&other == this) {
@@ -391,7 +424,7 @@ folly::dynamic ArrayType::serialize() const {
 
   folly::dynamic children = folly::dynamic::array;
   children.push_back(child_->serialize());
-  obj["cTypes"] = children;
+  obj["cTypes"] = std::move(children);
 
   return obj;
 }
@@ -419,7 +452,9 @@ const char* MapType::nameOf(uint32_t idx) const {
 }
 
 MapType::MapType(TypePtr keyType, TypePtr valueType)
-    : keyType_{std::move(keyType)},
+    : TypeBase<TypeKind::MAP>(
+          childContainsUnknown(keyType) || childContainsUnknown(valueType)),
+      keyType_{std::move(keyType)},
       valueType_{std::move(valueType)},
       parameters_{TypeParameter(keyType_), TypeParameter(valueType_)} {}
 
@@ -435,7 +470,7 @@ folly::dynamic MapType::serialize() const {
   folly::dynamic children = folly::dynamic::array;
   children.push_back(keyType()->serialize());
   children.push_back(valueType()->serialize());
-  obj["cTypes"] = children;
+  obj["cTypes"] = std::move(children);
 
   return obj;
 }
@@ -480,7 +515,9 @@ std::string namesAndTypesToString(
 } // namespace
 
 RowType::RowType(std::vector<std::string>&& names, std::vector<TypePtr>&& types)
-    : names_{std::move(names)}, children_{std::move(types)} {
+    : TypeBase<TypeKind::ROW>{anyChildContainsUnknown(types)},
+      names_{std::move(names)},
+      children_{std::move(types)} {
   VELOX_CHECK_EQ(
       names_.size(),
       children_.size(),
@@ -680,14 +717,74 @@ void RowType::printChildren(std::stringstream& ss, std::string_view delimiter)
   }
 }
 
-RowTypePtr RowType::unionWith(const RowTypePtr& other) const {
+namespace {
+// Returns 'row' followed by 'numFields' fields that 'addFields' appends to the
+// names and types vectors.
+template <typename AddFields>
+RowTypePtr concat(const RowType& row, size_t numFields, AddFields addFields) {
   std::vector<std::string> names;
+  names.reserve(row.size() + numFields);
+  names.insert(names.end(), row.names().begin(), row.names().end());
+
   std::vector<TypePtr> types;
-  copy(names_.begin(), names_.end(), back_inserter(names));
-  copy(other->names_.begin(), other->names_.end(), back_inserter(names));
-  copy(children_.begin(), children_.end(), back_inserter(types));
-  copy(other->children_.begin(), other->children_.end(), back_inserter(types));
+  types.reserve(row.size() + numFields);
+  types.insert(types.end(), row.children().begin(), row.children().end());
+
+  addFields(names, types);
   return ROW(std::move(names), std::move(types));
+}
+
+template <typename Names>
+RowTypePtr
+concatSameType(const RowType& row, const Names& names, const TypePtr& type) {
+  return concat(row, names.size(), [&](auto& newNames, auto& newTypes) {
+    newNames.insert(newNames.end(), names.begin(), names.end());
+    newTypes.insert(newTypes.end(), names.size(), type);
+  });
+}
+} // namespace
+
+RowTypePtr RowType::unionWith(const RowTypePtr& other) const {
+  return unionWith(other->names_, other->children_);
+}
+
+RowTypePtr RowType::unionWith(
+    const std::vector<std::string>& names,
+    const std::vector<TypePtr>& types) const {
+  return concat(*this, names.size(), [&](auto& newNames, auto& newTypes) {
+    newNames.insert(newNames.end(), names.begin(), names.end());
+    newTypes.insert(newTypes.end(), types.begin(), types.end());
+  });
+}
+
+RowTypePtr RowType::unionWith(
+    const std::vector<std::string>& names,
+    const TypePtr& type) const {
+  return concatSameType(*this, names, type);
+}
+
+RowTypePtr RowType::unionWith(
+    std::initializer_list<std::string_view> names,
+    const TypePtr& type) const {
+  return concatSameType(*this, names, type);
+}
+
+RowTypePtr RowType::unionWith(
+    std::initializer_list<std::pair<std::string_view, TypePtr>> pairs) const {
+  return concat(*this, pairs.size(), [&](auto& newNames, auto& newTypes) {
+    for (const auto& [name, type] : pairs) {
+      newNames.emplace_back(name);
+      newTypes.push_back(type);
+    }
+  });
+}
+
+RowTypePtr RowType::unionWith(std::string_view name, const TypePtr& type)
+    const {
+  return concat(*this, 1, [&](auto& newNames, auto& newTypes) {
+    newNames.emplace_back(name);
+    newTypes.push_back(type);
+  });
 }
 
 std::string RowType::toString() const {
@@ -861,7 +958,10 @@ bool MapType::equals(const Type& other) const {
 FunctionType::FunctionType(
     std::vector<std::shared_ptr<const Type>>&& argumentTypes,
     std::shared_ptr<const Type> returnType)
-    : children_(allChildren(std::move(argumentTypes), returnType)),
+    : TypeBase<TypeKind::FUNCTION>(
+          anyChildContainsUnknown(argumentTypes) ||
+          childContainsUnknown(returnType)),
+      children_(allChildren(std::move(argumentTypes), returnType)),
       parameters_{createTypeParameters(children_)} {}
 
 bool FunctionType::equivalent(const Type& other) const {
@@ -1109,6 +1209,10 @@ TypePtr TIMESTAMP_UTC() {
   return TimestampUtcType::get();
 }
 
+TypePtr VECTOR_INDEX() {
+  return VectorIndexType::get();
+}
+
 TypePtr UNKNOWN() {
   return TypeFactory<TypeKind::UNKNOWN>::create();
 }
@@ -1170,18 +1274,6 @@ template <>
 TypePtr createType<TypeKind::OPAQUE>(std::vector<TypePtr>&& /*children*/) {
   std::string name{TypeTraits<TypeKind::OPAQUE>::name};
   VELOX_USER_FAIL("Not supported for kind: {}", name);
-}
-
-bool Type::containsUnknown() const {
-  if (kind_ == TypeKind::UNKNOWN) {
-    return true;
-  }
-  for (auto i = 0; i < size(); ++i) {
-    if (childAt(i)->containsUnknown()) {
-      return true;
-    }
-  }
-  return false;
 }
 
 std::string Type::toSummaryString(TypeSummaryOptions options) const {
@@ -1425,7 +1517,7 @@ int32_t DateType::toDays(std::string_view in) const {
 
 int32_t DateType::toDays(const char* in, size_t len) const {
   return util::fromDateString(in, len, util::ParseMode::kPrestoCast)
-      .thenOrThrow(folly::identity, [&](const Status& status) {
+      .thenOrThrow(std::identity{}, [&](const Status& status) {
         VELOX_USER_FAIL("{}", status.message());
       });
 }
@@ -1453,6 +1545,7 @@ const SingletonTypeMap& singletonBuiltInTypes() {
       {"TIME", TIME()},
       {"TIME MICRO UTC", TIME_MICRO_UTC()},
       {"UNKNOWN", UNKNOWN()},
+      {"VECTOR_INDEX", VECTOR_INDEX()},
   };
   return kTypes;
 }
@@ -1631,6 +1724,13 @@ const auto& typeParameterKindNames() {
 
 VELOX_DEFINE_ENUM_NAME(TypeParameterKind, typeParameterKindNames);
 
+folly::dynamic VectorIndexType::serialize() const {
+  folly::dynamic obj = folly::dynamic::object;
+  obj["name"] = "VectorIndexType";
+  obj["type"] = name();
+  return obj;
+}
+
 folly::dynamic TimestampUtcType::serialize() const {
   folly::dynamic obj = folly::dynamic::object;
   obj["name"] = "TimestampUtcType";
@@ -1711,7 +1811,7 @@ StringView TimeMilliPrecisionType::valueToString(
 
 int64_t TimeMilliPrecisionType::valueToTime(const StringView& timeStr) const {
   return util::fromTimeString(timeStr).thenOrThrow(
-      folly::identity,
+      std::identity{},
       [&](const Status& status) { VELOX_USER_FAIL("{}", status.message()); });
 }
 
@@ -1723,7 +1823,7 @@ int64_t TimeMilliPrecisionType::valueToTime(
   int64_t parsedTimeMillis = valueToTime(timeStr);
 
   // Apply timezone conversion if provided
-  if (FOLLY_UNLIKELY(!timeZone)) {
+  if (!timeZone) [[unlikely]] {
     return parsedTimeMillis;
   }
 

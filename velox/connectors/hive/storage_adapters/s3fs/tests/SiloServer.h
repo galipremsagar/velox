@@ -18,8 +18,14 @@
 
 #include "velox/common/config/Config.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
-#include "velox/exec/tests/utils/PortUtil.h"
+#include "velox/connectors/hive/storage_adapters/test_common/ServerStartup.h"
+#include "velox/exec/tests/utils/Ports.h"
 
+#include <chrono>
+#include <ostream>
+#include <string>
+
+#include "boost/asio/ip/tcp.hpp"
 #include "boost/process.hpp"
 
 using namespace facebook::velox;
@@ -38,7 +44,8 @@ class SiloServer {
  public:
   SiloServer() : tempPath_(TempDirectoryPath::create()) {
     constexpr auto kHostAddressTemplate = "127.0.0.1:{}";
-    auto ports = facebook::velox::exec::test::getFreePorts(2);
+    auto ports = facebook::velox::exec::test::Ports::findFreePorts(2);
+    port_ = ports[0];
     connectionString_ = fmt::format(kHostAddressTemplate, ports[0]);
     consoleAddress_ = fmt::format(kHostAddressTemplate, ports[1]);
   }
@@ -77,6 +84,7 @@ class SiloServer {
 
  private:
   const std::shared_ptr<TempDirectoryPath> tempPath_;
+  uint16_t port_;
   std::string connectionString_;
   std::string consoleAddress_;
   const std::string accessKey_ = kSiloAccessKey;
@@ -112,6 +120,30 @@ void SiloServer::start() {
   } catch (const std::exception& e) {
     VELOX_FAIL("Failed to launch Silo server: {}", e.what());
   }
+  facebook::velox::test::ServerStartup::wait(
+      fmt::format("SiloServer on port {}", port_),
+      [this] {
+        boost::asio::basic_socket_iostream<
+            boost::asio::ip::tcp,
+            std::chrono::steady_clock,
+            boost::asio::wait_traits<std::chrono::steady_clock>>
+            stream;
+        stream.expires_after(std::chrono::seconds(1));
+        stream.connect("127.0.0.1", std::to_string(port_));
+        if (!stream) {
+          return false;
+        }
+        // Unlike /ready, /cluster waits for Silo's object layer to initialize.
+        stream << "HEAD /minio/health/cluster HTTP/1.1\r\n"
+               << "Host: " << connectionString_ << "\r\n"
+               << "Connection: close\r\n\r\n"
+               << std::flush;
+        std::string version;
+        unsigned status = 0;
+        return (stream >> version >> status) && version == "HTTP/1.1" &&
+            status == 200;
+      },
+      [this] { return serverProcess_->running(); });
 }
 
 void SiloServer::stop() {

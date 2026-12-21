@@ -14,15 +14,27 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
+#include "velox/experimental/cudf/connectors/hive/CudfRowGroupPruning.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/config/Config.h"
+#include "velox/type/tests/SubfieldFiltersBuilder.h"
 
 #include <cudf/ast/expressions.hpp>
+#include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
+#include <gmock/gmock.h>
+
+#include <limits>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -50,6 +62,36 @@ class MetadataOnlySplitReader final : public CudfSplitReader {
       dwio::common::RuntimeStats& /*runtimeStats*/) override {}
 };
 
+// Gives the second row group a negative first byte in the footer before the
+// row groups are selected. The byte-range rule the host row-group test derives
+// its row groups with then leaves that row group out of every split, while
+// the cuDF reader, which applies no byte range to a split of the whole file,
+// still gives it to such a split.
+class UntestedRowGroupSplitReader final : public CudfSplitReader {
+ public:
+  using CudfSplitReader::CudfSplitReader;
+
+  // Returns the row groups splitRowGroupIndices() lists for the split, which
+  // are what the host row-group test is given.
+  const std::vector<cudf::size_type>& hostRowGroups() const {
+    return hostRowGroups_;
+  }
+
+ protected:
+  void prepareSplitInternal(dwio::common::RuntimeStats& runtimeStats) override {
+    // The footer is patched after the split's row range is taken from it.
+    // Taken from the patched footer, the range would count the row group as
+    // lying before the split.
+    cacheSchemaFromMetadata();
+    fileMetaDatas_.front().row_groups[1].file_offset = -1;
+    hostRowGroups_ = splitRowGroupIndices();
+    createCudfReader(runtimeStats);
+  }
+
+ private:
+  std::vector<cudf::size_type> hostRowGroups_;
+};
+
 class CudfSplitReaderTest : public ::facebook::velox::cudf_velox::exec::test::
                                 CudfHiveConnectorTestBase {};
 
@@ -58,19 +100,11 @@ TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
   auto dataFile = common::testutil::TempFilePath::create();
   writeToFile(
       dataFile->getPath(),
-      makeRowVector({"c0"}, {makeFlatVector<int64_t>({1, 2, 3})}));
+      makeNamedRowVector("c0", makeFlatVector<int64_t>({1, 2, 3})));
 
   auto properties = std::make_shared<config::ConfigBase>(
       std::unordered_map<std::string, std::string>{});
-  auto connectorQueryCtx =
-      ::facebook::velox::connector::ConnectorQueryCtx::Builder()
-          .operatorPool(pool_.get())
-          .connectorPool(pool_.get())
-          .sessionProperties(properties.get())
-          .queryId("query.CudfSplitReaderTest")
-          .taskId("task.CudfSplitReaderTest")
-          .planNodeId("plan.CudfSplitReaderTest")
-          .build();
+  auto connectorQueryCtx = makeConnectorQueryCtx(properties.get());
   FileHandleFactory fileHandleFactory(
       std::make_unique<FileHandleCache>(1000),
       std::make_unique<FileHandleGenerator>());
@@ -112,6 +146,196 @@ TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {
   EXPECT_EQ(reader.splitFilter(), &splitFilter);
   EXPECT_TRUE(reader.hasSplitFilter());
   EXPECT_EQ(runtimeStats.processedSplits, 1);
+}
+
+TEST_F(CudfSplitReaderTest, timestampConfigRejectsDays) {
+  const auto days =
+      std::to_string(static_cast<int32_t>(cudf::type_id::TIMESTAMP_DAYS));
+  const auto micros = std::to_string(
+      static_cast<int32_t>(cudf::type_id::TIMESTAMP_MICROSECONDS));
+  const config::ConfigBase emptySession(
+      std::unordered_map<std::string, std::string>{});
+  const config::ConfigBase daysSession(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kTimestampTypeSession, days}});
+  const config::ConfigBase microsSession(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kTimestampTypeSession, micros}});
+  const CudfHiveConfig daysConfig(
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{
+              {CudfHiveConfig::kTimestampType, days}}));
+  const CudfHiveConfig microsConfig(
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{
+              {CudfHiveConfig::kTimestampType, micros}}));
+  VELOX_ASSERT_USER_THROW(
+      daysConfig.timestampType(), "Invalid Parquet TIMESTAMP reader unit");
+  VELOX_ASSERT_USER_THROW(
+      daysConfig.timestampTypeSession(&emptySession),
+      "Invalid Parquet TIMESTAMP reader unit");
+  VELOX_ASSERT_USER_THROW(
+      microsConfig.timestampTypeSession(&daysSession),
+      "Invalid Parquet TIMESTAMP reader unit");
+  // A valid session override still takes precedence over the connector.
+  EXPECT_EQ(
+      daysConfig.timestampTypeSession(&microsSession).id(),
+      cudf::type_id::TIMESTAMP_MICROSECONDS);
+}
+
+// The reader casts file timestamps to the session's
+// parquet.reader.timestamp_type when the session sets it, and to the
+// connector's parquet.reader.timestamp-type otherwise.
+TEST_F(CudfSplitReaderTest, timestampTypeFollowsSession) {
+  auto rowType = ROW({"c0"}, {TIMESTAMP()});
+  auto dataFile = common::testutil::TempFilePath::create();
+  writeToFile(
+      dataFile->getPath(),
+      makeNamedRowVector(
+          "c0", makeFlatVector<Timestamp>({Timestamp(1, 0), Timestamp(2, 0)})));
+  // Both settings take the enumerator's integer value.
+  const auto seconds =
+      std::to_string(static_cast<int32_t>(cudf::type_id::TIMESTAMP_SECONDS));
+  const auto microseconds = std::to_string(
+      static_cast<int32_t>(cudf::type_id::TIMESTAMP_MICROSECONDS));
+
+  // Reads the file with the connector config 'connectorConfig' under
+  // 'session' and returns the cuDF type of its column.
+  const auto readTimestampType =
+      [&](const std::unordered_map<std::string, std::string>& connectorConfig,
+          const std::unordered_map<std::string, std::string>& session) {
+        auto sessionProperties = std::make_shared<config::ConfigBase>(
+            std::unordered_map<std::string, std::string>(session));
+        auto connectorQueryCtx = makeConnectorQueryCtx(sessionProperties.get());
+        FileHandleFactory fileHandleFactory(
+            std::make_unique<FileHandleCache>(1000),
+            std::make_unique<FileHandleGenerator>());
+        auto split = CudfHiveConnectorSplitBuilder(dataFile->getPath())
+                         .connectorId(
+                             ::facebook::velox::cudf_velox::exec::test::
+                                 kCudfHiveConnectorId)
+                         .build();
+        CudfSplitReader reader(
+            std::move(split),
+            ::facebook::velox::cudf_velox::exec::test::
+                CudfHiveConnectorTestBase::makeTableHandle(
+                    "parquet_table", rowType),
+            rowType,
+            {"c0"},
+            &fileHandleFactory,
+            ioExecutor_.get(),
+            connectorQueryCtx.get(),
+            std::make_shared<CudfHiveConfig>(
+                std::make_shared<config::ConfigBase>(
+                    std::unordered_map<std::string, std::string>(
+                        connectorConfig))),
+            std::make_shared<io::IoStatistics>(),
+            std::make_shared<IoStats>(),
+            nullptr);
+        dwio::common::RuntimeStats runtimeStats;
+        reader.prepareSplit(runtimeStats);
+        auto chunk = reader.next(std::numeric_limits<uint64_t>::max());
+        reader.stream().sync();
+        if (!chunk.has_value()) {
+          ADD_FAILURE() << "The reader returned no chunk";
+          return cudf::type_id::EMPTY;
+        }
+        return chunk->table->view().column(0).type().id();
+      };
+
+  EXPECT_EQ(readTimestampType({}, {}), cudf::type_id::TIMESTAMP_MILLISECONDS);
+  EXPECT_EQ(
+      readTimestampType({{CudfHiveConfig::kTimestampType, seconds}}, {}),
+      cudf::type_id::TIMESTAMP_SECONDS);
+  EXPECT_EQ(
+      readTimestampType(
+          {{CudfHiveConfig::kTimestampType, seconds}},
+          {{CudfHiveConfig::kTimestampTypeSession, microseconds}}),
+      cudf::type_id::TIMESTAMP_MICROSECONDS);
+}
+
+// The host row-group test derives the row groups of a split itself. A row
+// group the cuDF reader gives the split that the host test was not given is
+// read: the reader drops only the row groups the host ruled out.
+TEST_F(CudfSplitReaderTest, untestedRowGroup) {
+  const auto rowType = ROW("c0", BIGINT());
+  // Three row groups: 1 to 3, 4 to 6 and 7 to 9.
+  std::vector<RowVectorPtr> vectors;
+  for (int group = 0; group < 3; ++group) {
+    const int64_t base = 3 * group + 1;
+    vectors.push_back(makeRowVector(
+        {"c0"}, {makeFlatVector<int64_t>({base, base + 1, base + 2})}));
+  }
+  auto dataFile = common::testutil::TempFilePath::create();
+  writeToFile(dataFile->getPath(), vectors);
+
+  // The rows of the second row group pass the filter. The host decides it on
+  // every row group it is given.
+  const auto filters =
+      common::test::SubfieldFiltersBuilder()
+          .add("c0", std::make_unique<common::BigintRange>(4, 6, false))
+          .build();
+  cudf::ast::tree tree;
+  std::vector<std::unique_ptr<cudf::scalar>> scalars;
+  const auto& filterAst =
+      createAstFromSubfieldFilters(filters, tree, scalars, rowType);
+  const auto hostFilters = prepareRowGroupPruningFilters(filters, *rowType);
+
+  auto properties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto connectorQueryCtx = makeConnectorQueryCtx(properties.get());
+  FileHandleFactory fileHandleFactory(
+      std::make_unique<FileHandleCache>(1'000),
+      std::make_unique<FileHandleGenerator>());
+
+  // Use the same split and predicate for both paths. Only the host reader
+  // gets prepared filters, so the other reader runs cuDF's statistics pass.
+  for (const bool hostPruning : {true, false}) {
+    SCOPED_TRACE(hostPruning);
+    auto split =
+        CudfHiveConnectorSplitBuilder(dataFile->getPath())
+            .connectorId(
+                ::facebook::velox::cudf_velox::exec::test::kCudfHiveConnectorId)
+            .build();
+    UntestedRowGroupSplitReader reader(
+        std::move(split),
+        ::facebook::velox::cudf_velox::exec::test::CudfHiveConnectorTestBase::
+            makeTableHandle("parquet_table", rowType),
+        rowType,
+        {"c0"},
+        &fileHandleFactory,
+        ioExecutor_.get(),
+        connectorQueryCtx.get(),
+        std::make_shared<CudfHiveConfig>(properties),
+        std::make_shared<io::IoStatistics>(),
+        std::make_shared<IoStats>(),
+        &filterAst);
+    if (hostPruning) {
+      reader.setHostRowGroupPruning(&hostFilters);
+    }
+    dwio::common::RuntimeStats runtimeStats;
+    reader.prepareSplit(runtimeStats);
+
+    // The host sees only the first and third groups and rejects both.
+    // cuDF sees all three. Both paths must read the second group.
+    EXPECT_THAT(reader.hostRowGroups(), testing::ElementsAre(0, 2));
+    EXPECT_EQ(runtimeStats.skippedStrides, 2);
+    EXPECT_EQ(runtimeStats.processedStrides, 1);
+    EXPECT_EQ(reader.statsTestedStrides(), hostPruning ? 0 : 3);
+
+    auto chunk = reader.next(std::numeric_limits<uint64_t>::max());
+    reader.stream().sync();
+    ASSERT_TRUE(chunk.has_value());
+    const auto rows = with_arrow::toVeloxColumn(
+        chunk->table->view(),
+        pool(),
+        rowType,
+        reader.stream(),
+        cudf::get_current_device_resource_ref());
+    reader.stream().sync();
+    facebook::velox::test::assertEqualVectors(vectors[1], rows);
+    EXPECT_FALSE(reader.next(std::numeric_limits<uint64_t>::max()).has_value());
+  }
 }
 
 } // namespace

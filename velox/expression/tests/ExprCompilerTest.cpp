@@ -16,9 +16,11 @@
 #include "gtest/gtest.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/expression/ConstantExpr.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/VectorFunctionListener.h"
+#include "velox/functions/Udf.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/types/JsonType.h"
 #include "velox/parse/ExpressionsParser.h"
@@ -270,6 +272,81 @@ TEST_F(ExprCompilerTest, functionSignatureNotRegistered) {
       "Scalar function concat not registered with arguments: (BIGINT, BIGINT)");
 }
 
+template <typename TExec>
+struct ConstantArgumentFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  void call(int64_t& result, int64_t value, int64_t /*constant*/) {
+    result = value;
+  }
+};
+
+TEST_F(ExprCompilerTest, constantArgument) {
+  registerFunction<
+      ConstantArgumentFunction,
+      int64_t,
+      int64_t,
+      Constant<int64_t>>({"constant_argument"});
+
+  auto rowType =
+      ROW({{"c0", BIGINT()}, {"c1", BIGINT()}, {"c2", ARRAY(BIGINT())}});
+  auto field = makeField(rowType);
+
+  // Simple function.
+  ASSERT_NO_THROW(compile(call("constant_argument", {field("c0"), bigint(1)})));
+  ASSERT_NO_THROW(compile(call(
+      "constant_argument",
+      {field("c0"),
+       std::make_shared<core::ConstantTypedExpr>(
+           BIGINT(), variant::null(TypeKind::BIGINT))})));
+  ASSERT_NO_THROW(compile(call(
+      "constant_argument",
+      {field("c0"), call("plus", {bigint(1), bigint(2)})})));
+  VELOX_ASSERT_THROW(
+      compile(call("constant_argument", {field("c0"), field("c1")})),
+      "Argument must be constant: constant_argument, position 2");
+
+  // Vector function. The check runs before the function factory.
+  VELOX_ASSERT_THROW(
+      compile(call("in", {field("c0"), field("c2")})),
+      "Argument must be constant: in, position 2");
+}
+
+TEST_F(ExprCompilerTest, constantVariadicArgument) {
+  const std::vector<TypePtr> inputTypes(3, BIGINT());
+  const auto constant = makeConstant<int64_t>(1, 1);
+
+  // A constant argument followed by non-constant variadic arguments.
+  {
+    auto signature = FunctionSignatureBuilder()
+                         .returnType("bigint")
+                         .constantArgumentType("bigint")
+                         .variableArity("bigint")
+                         .build();
+    ASSERT_NO_THROW(checkConstantArguments(
+        "test", *signature, inputTypes, {constant, nullptr, nullptr}));
+    VELOX_ASSERT_THROW(
+        checkConstantArguments(
+            "test", *signature, inputTypes, {nullptr, constant, constant}),
+        "Argument must be constant: test, position 1");
+  }
+
+  // Constant variadic arguments.
+  {
+    auto signature = FunctionSignatureBuilder()
+                         .returnType("bigint")
+                         .argumentType("bigint")
+                         .constantVariableArity("bigint")
+                         .build();
+    ASSERT_NO_THROW(checkConstantArguments(
+        "test", *signature, inputTypes, {nullptr, constant, constant}));
+    VELOX_ASSERT_THROW(
+        checkConstantArguments(
+            "test", *signature, inputTypes, {nullptr, constant, nullptr}),
+        "Argument must be constant: test, position 3");
+  }
+}
+
 TEST_F(ExprCompilerTest, constantFromFlatVector) {
   auto expression = std::make_shared<core::ConstantTypedExpr>(
       makeFlatVector<int64_t>({137, 23, -10}));
@@ -278,6 +355,71 @@ TEST_F(ExprCompilerTest, constantFromFlatVector) {
 
   auto exprSet = compile(expression);
   ASSERT_EQ("137:BIGINT", compile(expression)->toString());
+}
+
+TEST_F(ExprCompilerTest, complexConstantSlice) {
+  // Returns the value of the ConstantExpr compiled from plan constant 'value'.
+  auto compiledValue = [&](const VectorPtr& value) {
+    ExprSet exprSet(
+        std::vector<core::TypedExprPtr>{
+            std::make_shared<core::ConstantTypedExpr>(value)},
+        execCtx_.get());
+    return std::dynamic_pointer_cast<ConstantExpr>(exprSet.expr(0))->value();
+  };
+
+  const auto array = makeArrayVector<int64_t>({{1, 2}, {3, 4, 5}});
+  const auto dictionaryArray = makeArrayVector(
+      {0},
+      wrapInDictionary(
+          makeIndices({2, 0, 1}), makeFlatVector<int32_t>({1, 2, 3})));
+  const auto map =
+      makeMapVectorFromJson<int64_t, int64_t>({"{1:10}", "{2:20, 3:30}"});
+  const auto flatMap =
+      makeFlatMapVectorFromJson<int64_t, int64_t>({"{2:99, 7:70}"});
+  // Strings longer than 12 bytes are not inlined.
+  const auto rowWithStrings = makeRowVector(
+      {makeFlatVector<std::string>({"inlined", "a string that is not inlined"}),
+       makeFlatVector<int64_t>({1, 2})});
+  // Nulls at index 1 of the base vector and in nested values.
+  const auto nullableArray =
+      makeArrayVectorFromJson<int64_t>({"[1]", "null", "[2, null, 3]"});
+  const auto nestedNulls = makeRowVector(
+      {makeNullableFlatVector<int64_t>({1, std::nullopt}),
+       makeNestedArrayVectorFromJson<int64_t>(
+           {"[[1]]", "[[1, null], null, []]"})},
+      [](auto row) { return row == 0; });
+  // wrapInConstant() would replace the null row with a new one-row vector.
+  const VectorPtr nullRow = std::make_shared<ConstantVector<ComplexType>>(
+      pool(), 1, 1, nullableArray);
+
+  // Each ExprSet wraps its own base vector, with the encoding and values of
+  // the plan's base vector.
+  for (const auto& value :
+       {BaseVector::wrapInConstant(1, 1, array),
+        BaseVector::wrapInConstant(1, 0, dictionaryArray),
+        BaseVector::wrapInConstant(1, 1, map),
+        BaseVector::wrapInConstant(1, 0, flatMap),
+        BaseVector::createNullConstant(ARRAY(BIGINT()), 1, pool()),
+        BaseVector::wrapInConstant(1, 1, rowWithStrings),
+        nullRow,
+        BaseVector::wrapInConstant(1, 2, nullableArray),
+        BaseVector::wrapInConstant(1, 1, nestedNulls)}) {
+    SCOPED_TRACE(value->toString(0));
+    const auto first = compiledValue(value);
+    const auto second = compiledValue(value);
+    ASSERT_NE(first->valueVector().get(), value->valueVector().get());
+    ASSERT_NE(first->valueVector().get(), second->valueVector().get());
+    ASSERT_EQ(
+        first->valueVector()->encoding(), value->valueVector()->encoding());
+    velox::test::assertEqualVectors(value, first);
+    velox::test::assertEqualVectors(value, second);
+  }
+
+  // A non-null constant shares the data of the plan's base vector.
+  const auto value = BaseVector::wrapInConstant(1, 1, array);
+  ASSERT_EQ(
+      compiledValue(value)->valueVector()->as<ArrayVector>()->elements().get(),
+      array->elements().get());
 }
 
 TEST_F(ExprCompilerTest, customTypeConstant) {
@@ -417,6 +559,23 @@ TEST_F(ExprCompilerTest, exprDeduplication) {
       "Non-deterministic expressions should NOT be deduplicated when config is false");
 }
 
+// An expression that shares subexpressions compiles each of them once, and the
+// compiled expression shares them too.
+TEST_F(ExprCompilerTest, sharedSubexpressions) {
+  // Each level refers to the level below three times: 30 levels make about 60
+  // nodes, but 3^30 paths from the top.
+  core::TypedExprPtr expr = makeField(ROW("c0", BIGINT()))("c0");
+  for (auto i = 0; i < 30; ++i) {
+    expr = call("plus", {call("plus", {expr, expr}), expr});
+  }
+
+  const auto exprSet = compile(expr);
+  ASSERT_EQ(exprSet->size(), 1);
+  const auto& compiled = exprSet->expr(0);
+  EXPECT_EQ(
+      compiled->inputs()[0]->inputs()[1].get(), compiled->inputs()[1].get());
+}
+
 TEST_F(ExprCompilerTest, simpleFunctionMemoryPool) {
   // Test that MemoryPool is correctly passed through ExprCompiler to
   // SimpleFunctions that have initialize() with memoryPool parameter.
@@ -533,7 +692,7 @@ TEST_F(ExprCompilerTest, listenerFactory) {
   ASSERT_EQ(factory->trackedNames.size(), 1);
   EXPECT_EQ(factory->trackedNames[0], "plus");
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -566,7 +725,7 @@ TEST_F(ExprCompilerTest, listenerPrePostCallbacks) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -590,7 +749,7 @@ TEST_F(ExprCompilerTest, listenerSelectiveHooking) {
       call("plus", {call("multiply", {field("a"), bigint(2)}), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -631,7 +790,7 @@ TEST_F(ExprCompilerTest, listenerPreThrows) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -703,7 +862,7 @@ TEST_F(ExprCompilerTest, listenerPostThrowsIsSwallowed) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -763,7 +922,7 @@ TEST_F(ExprCompilerTest, listenerPostReceivesApplyError) {
   auto expression = call("divide", {field("a"), bigint(0)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);
@@ -785,7 +944,7 @@ TEST_F(ExprCompilerTest, multipleListenerFactories) {
   auto expression = call("plus", {field("a"), bigint(1)});
   auto exprSet = compile(expression);
 
-  auto input = makeRowVector({"a"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  auto input = makeNamedRowVector("a", makeFlatVector<int64_t>({1, 2, 3}));
   SelectivityVector rows(3);
   EvalCtx evalCtx(execCtx_.get(), exprSet.get(), input.get());
   std::vector<VectorPtr> results(1);

@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -167,18 +168,16 @@ class AggregationPushdownBenchmark : public velox::test::VectorTestBase {
 
     auto factory =
         dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
-    dwio::common::ReaderOptions readerOptions(pool());
-    readerOptions.setScanSpec(scanSpec);
+    dwio::common::ReaderOptions readerOptions(pool(), scanSpec);
     Readers readers;
     readers.reader = factory->createReader(
         std::make_unique<dwio::common::BufferedInput>(
-            std::make_shared<InMemoryReadFile>(file(config)), *pool()),
+            std::make_shared<InMemoryReadFile>(file(config)),
+            FileIoContext{.pool = pool()}),
         readerOptions);
     dwio::common::RowReaderOptions rowReaderOptions;
-    rowReaderOptions.setScanSpec(scanSpec);
     rowReaderOptions.setRequestedType(kInputType);
     rowReaderOptions.setEagerFirstStripeLoad(true);
-    rowReaderOptions.setStringDecoderZeroCopy(true);
     rowReaderOptions.setNimbleScanFastPath(config.scanFastPath);
     readers.rowReader = readers.reader->createRowReader(rowReaderOptions);
     readers.result = BaseVector::create(
@@ -217,7 +216,7 @@ class AggregationPushdownBenchmark : public velox::test::VectorTestBase {
     auto input = makeRowVector(
         {"value", "row_id"},
         {makeFlatVector<int64_t>(config.numRows, valueAt),
-         makeFlatVector<int64_t>(config.numRows, folly::identity)});
+         makeFlatVector<int64_t>(config.numRows, std::identity{})});
     // Dictionary indices are 32-bit; 'value' is 64-bit.
     auto layout = makeLayout(config.encodingType, /*numBits=*/64);
     if (config.layout == Layout::kDictionary) {

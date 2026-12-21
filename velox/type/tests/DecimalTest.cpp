@@ -165,6 +165,84 @@ std::string zeros(uint32_t numZeros) {
   return std::string(numZeros, '0');
 }
 
+TEST(DecimalTest, divideWithRoundUpLargeDivisor) {
+  constexpr auto power = "100000000000000000000000000000000000000";
+  constexpr auto negativePower = "-100000000000000000000000000000000000000";
+  constexpr auto belowHalf = "49999999999999999999999999999999999999";
+  constexpr auto half = "50000000000000000000000000000000000000";
+  constexpr auto negativeHalf = "-50000000000000000000000000000000000000";
+  constexpr auto aboveHalf = "50000000000000000000000000000000000001";
+  constexpr auto oddDivisor = "99999999999999999999999999999999999999";
+  constexpr auto evenDivisor = "99999999999999999999999999999999999998";
+  struct TestCase {
+    const char* dividend;
+    const char* divisor;
+    bool noRoundUp;
+    int128_t expected;
+    const char* expectedRemainder;
+  };
+  const std::vector<TestCase> cases{
+      {belowHalf, power, false, 0, belowHalf},
+      {half, power, false, 1, half},
+      {aboveHalf, power, false, 1, aboveHalf},
+      {oddDivisor, power, false, 1, oddDivisor},
+      {oddDivisor, power, true, 0, oddDivisor},
+      {negativeHalf, power, false, -1, negativeHalf},
+      {half, negativePower, false, -1, negativeHalf},
+      {negativeHalf, negativePower, false, 1, half},
+      {belowHalf, oddDivisor, false, 0, belowHalf},
+      {half, oddDivisor, false, 1, half},
+      {belowHalf, evenDivisor, false, 1, belowHalf},
+      {evenDivisor, oddDivisor, false, 1, evenDivisor}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(
+        fmt::format(
+            "{}/{} noRoundUp={}", test.dividend, test.divisor, test.noRoundUp));
+    int128_t result;
+    const auto remainder = DecimalUtil::divideWithRoundUp(
+        result,
+        HugeInt::parse(test.dividend),
+        HugeInt::parse(test.divisor),
+        test.noRoundUp,
+        0,
+        0);
+    EXPECT_EQ(result, test.expected);
+    EXPECT_EQ(remainder, HugeInt::parse(test.expectedRemainder));
+  }
+}
+
+TEST(DecimalTest, divideWithRoundUpMixedWidthsAndRescaling) {
+  const auto check = []<typename R, typename A, typename B>(
+                         R,
+                         A dividend,
+                         B divisor,
+                         uint8_t rescale,
+                         R expected,
+                         R expectedRemainder) {
+    R result;
+    const auto remainder = DecimalUtil::divideWithRoundUp(
+        result, dividend, divisor, false, rescale, 0);
+    EXPECT_EQ(result, expected);
+    EXPECT_EQ(remainder, expectedRemainder);
+  };
+  check(
+      int128_t{},
+      int64_t{9},
+      DecimalUtil::kPowersOfTen[38],
+      37,
+      int128_t{1},
+      9 * DecimalUtil::kPowersOfTen[37]);
+  check(int64_t{}, int64_t{-45}, int128_t{90}, 0, int64_t{-1}, int64_t{-45});
+  check(int128_t{}, int128_t{14}, int64_t{-9}, 0, int128_t{-2}, int128_t{-5});
+  check(int64_t{}, int64_t{4}, int64_t{9}, 0, int64_t{0}, int64_t{4});
+  check(int64_t{}, int64_t{5}, int64_t{9}, 0, int64_t{1}, int64_t{5});
+  int64_t result;
+  VELOX_ASSERT_USER_THROW(
+      DecimalUtil::divideWithRoundUp(
+          result, int64_t{1}, int64_t{0}, false, 0, 0),
+      "Division by zero");
+}
+
 TEST(DecimalTest, toString) {
   EXPECT_EQ(std::to_string(HugeInt::build(0, 0)), "0");
   EXPECT_EQ(std::to_string(HugeInt::build(0, 1)), "1");
@@ -719,6 +797,30 @@ TEST(DecimalTest, castFromString) {
       38,
       0,
       {DecimalUtil::kLongDecimalMin, DecimalUtil::kLongDecimalMax, 2, 200, 10});
+
+  // A positive exponent keeps more than 38 fractional digits after zero whole
+  // digits.
+  testCastFromString<int64_t>(
+      {"0." + zeros(40) + "15e41", "0." + zeros(40) + "1567e41"},
+      10,
+      2,
+      {150, 157});
+
+  // Zero fits any decimal type whatever its exponent.
+  testCastFromString<int64_t>(
+      {
+          "0e50",
+          "-0.0e39",
+          "0e2147483647",
+          "-0e2147483647",
+          "0.000e2147483647",
+          "0e-2147483647",
+          "1e-2147483647",
+          "-1e-2147483647",
+      },
+      10,
+      2,
+      {0, 0, 0, 0, 0, 0, 0, 0});
 }
 
 TEST(DecimalTest, castFromStringError) {
@@ -729,8 +831,22 @@ TEST(DecimalTest, castFromStringError) {
   const std::string fractionOverflow = std::string(36, '9') + '.' + "23456";
   testCastFromString<int128_t>(fractionOverflow, 38, 10, "Value too large.");
 
+  // Scaling the whole digits fits in int128, but adding the fractional digits
+  // overflows.
+  testCastFromString<int128_t>(
+      "1." + std::string(38, '9'), 38, 38, "Value too large.");
+
   const std::string fractionRoundUp = "0." + std::string(38, '9') + "6";
   testCastFromString<int128_t>(fractionRoundUp, 38, 38, "Value too large.");
+
+  // A positive exponent keeps more than 38 fractional digits after nonzero
+  // whole digits.
+  testCastFromString<int128_t>(
+      "1." + zeros(39) + "e40", 38, 38, "Value too large.");
+  testCastFromString<int128_t>(
+      "1." + zeros(40) + "1e1", 38, 38, "Value too large.");
+  testCastFromString<int128_t>(
+      "1." + zeros(40) + "1e5", 38, 37, "Value too large.");
 
   testCastFromString<int128_t>(
       "0.0444a", 38, 0, "Value is not a number. Chars are invalid.");
@@ -743,10 +859,37 @@ TEST(DecimalTest, castFromStringError) {
 
   // Forcing the scale to be zero overflows.
   testCastFromString<int128_t>("20908.23e35", 38, 0, "Value too large.");
+  testCastFromString<int64_t>("1e1", 5, 5, "Value too large.");
+  testCastFromString<int128_t>("1e1", 38, 37, "Value too large.");
+  testCastFromString<int64_t>("1e2147483646", 10, 2, "Value too large.");
+  testCastFromString<int64_t>("1e2147483647", 10, 2, "Value too large.");
+  testCastFromString<int128_t>("-1e2147483647", 38, 0, "Value too large.");
+
+  // The exponent or the scale, i.e. the number of fractional digits minus the
+  // exponent, does not fit in int32.
+  for (const auto& input : {
+           "1e-2147483648",
+           "0e-2147483648",
+           "1.5e-2147483647",
+           "1e2147483648",
+           "0e2147483648",
+           "0.0e2147483649",
+           "1e2147483649",
+           "1e9999999999",
+           "0e9999999999",
+           "1e99999999999999999999",
+       }) {
+    SCOPED_TRACE(input);
+    testCastFromString<int64_t>(
+        input, 10, 2, "Value is not a number. The exponent is out of range.");
+  }
 
   // Rescale overflows.
   testCastFromString<int128_t>(
       "111111111111111111.23", 38, 38, "Value too large.");
+  // An input with more than 255 digits.
+  testCastFromString<int64_t>(
+      "99999." + std::string(252, '9'), 5, 5, "Value too large.");
 
   testCastFromString<int128_t>(
       "23e-5d",
@@ -817,6 +960,43 @@ TEST(DecimalTest, castFromStringNegativeExponent) {
       38,
       0,
       std::vector<int128_t>{1, 0, 1, 0, 1, 0, -1, 0, 1, 0, 0, 1, 1, 0});
+
+  // Rounds once, on the first digit beyond the target scale.
+  testCastFromString<int64_t>(
+      {
+          "4.5e-3",
+          "44.5e-3",
+          "-44.5e-3",
+          "4.99e-3",
+          "9.5e-3",
+          "99.5e-3",
+          "149.5e-3",
+          "5.5e-3",
+          ".5e-3",
+          "4.5e-2",
+          "-4.5e-2",
+      },
+      10,
+      2,
+      {0, 4, -4, 0, 1, 10, 15, 1, 0, 5, -5});
+  testCastFromString<int64_t>({"4.5e-1", "-4.5e-1", "4.5e0"}, 10, 0, {0, 0, 5});
 }
+
+TEST(DecimalTest, absValueOfMinimum) {
+  // The signed minimum has no positive counterpart, so the magnitude must be
+  // formed without negating the signed value.
+  static_assert(
+      DecimalArithmetic::absValue<int64_t>(
+          std::numeric_limits<int64_t>::min()) == uint64_t{1} << 63);
+  static_assert(
+      DecimalArithmetic::absValue<int128_t>(
+          std::numeric_limits<int128_t>::min()) ==
+      static_cast<__uint128_t>(1) << 127);
+  static_assert(DecimalArithmetic::absValue<int64_t>(-7) == 7);
+  static_assert(DecimalArithmetic::absValue<int64_t>(7) == 7);
+  static_assert(DecimalArithmetic::absValue<int128_t>(-7) == 7);
+  static_assert(DecimalArithmetic::absValue<int128_t>(7) == 7);
+}
+
 } // namespace
 } // namespace facebook::velox

@@ -33,7 +33,7 @@ set(CUDF_TESTS_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR})
 #     [TIMEOUT <seconds>]
 #   )
 #
-# gtest and gtest_main are always appended to LIBS.
+# gtest, gtest_main and gmock are always appended to LIBS.
 # Default timeout: 300 seconds
 function(velox_add_cudf_test)
   set(options "")
@@ -49,7 +49,7 @@ function(velox_add_cudf_test)
   set_target_properties(${ARG_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CUDF_TESTS_OUTPUT_DIR})
   add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(${ARG_NAME} PROPERTIES LABELS cuda_driver TIMEOUT ${ARG_TIMEOUT})
-  target_link_libraries(${ARG_NAME} ${ARG_LIBS} gtest gtest_main)
+  target_link_libraries(${ARG_NAME} ${ARG_LIBS} gtest gtest_main gmock)
 endfunction()
 
 if(VELOX_ENABLE_ABFS)
@@ -66,6 +66,7 @@ if(VELOX_ENABLE_ABFS)
       velox_file
       velox_exec
       velox_exec_test_lib
+      velox_hive_storage_adapters_server_startup
       velox_test_util
   )
   target_compile_options(velox_cudf_abfs_read_test PRIVATE -Wno-deprecated-declarations)
@@ -74,7 +75,7 @@ endif()
 velox_add_cudf_test(
   NAME velox_cudf_adapter_operator_test
   SOURCES Main.cpp AdapterOperatorTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_test_lib
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_functions_test_lib velox_custom_types_for_testing
 )
 
 velox_add_cudf_test(
@@ -101,6 +102,27 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS}
 )
 
+# bits::countBits and bits::forEachWord on the device. gpu_shadows/ must precede
+# the Velox root, and --diag-error=20011 fails the build on host-only calls from
+# device code.
+velox_add_cudf_test(
+  NAME velox_cudf_bit_util_device_test
+  SOURCES BitUtilDeviceTest.cu
+  LIBS cudf::cudf Folly::folly
+)
+set_target_properties(velox_cudf_bit_util_device_test PROPERTIES CUDA_STANDARD 20)
+target_include_directories(
+  velox_cudf_bit_util_device_test
+  BEFORE
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+)
+target_compile_options(
+  velox_cudf_bit_util_device_test
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
+)
+
 velox_add_cudf_test(
   NAME velox_cudf_config_test
   SOURCES Main.cpp ConfigTest.cpp
@@ -110,13 +132,19 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_gpu_capabilities_test
   SOURCES Main.cpp GpuCapabilitiesTest.cpp
-  LIBS velox_cudf_exec Folly::folly gmock
+  LIBS velox_cudf_exec Folly::folly
 )
 
 velox_add_cudf_test(
   NAME velox_cudf_split_reader_test
   SOURCES Main.cpp CudfSplitReaderTest.cpp
   LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector
+)
+
+velox_add_cudf_test(
+  NAME velox_cudf_row_group_pruning_test
+  SOURCES Main.cpp CudfRowGroupPruningTest.cpp
+  LIBS velox_cudf_exec_test_lib velox_cudf_hive_connector velox_dwio_parquet_writer
 )
 
 velox_add_cudf_test(
@@ -129,7 +157,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_vector_test
   SOURCES Main.cpp CudfVectorTest.cpp
-  LIBS velox_cudf_vector velox_vector_test_lib cudf::cudf
+  LIBS velox_cudf_vector velox_vector_test_lib cudf::cudf gmock
 )
 
 velox_add_cudf_test(
@@ -139,25 +167,32 @@ velox_add_cudf_test(
   TIMEOUT 3000
 )
 
-# Decimal arithmetic on the device. gpu_shadows/ must precede the Velox root,
-# and --diag-error=20011 fails the build on host-only calls from device code.
+# Decimal arithmetic on the device, compiled against the GPU shadows.
 velox_add_cudf_test(
   NAME velox_cudf_decimal_arithmetic_device_test
   SOURCES DecimalArithmeticDeviceTest.cu
   LIBS cudf::cudf Folly::folly
 )
-set_target_properties(velox_cudf_decimal_arithmetic_device_test PROPERTIES CUDA_STANDARD 20)
-target_include_directories(
-  velox_cudf_decimal_arithmetic_device_test
-  BEFORE
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../functions/gpu_shadows
+velox_cudf_use_gpu_shadows(velox_cudf_decimal_arithmetic_device_test)
+
+# Host-only checks of the GpuExec type resolver and GpuTimestamp.
+velox_add_cudf_test(
+  NAME velox_cudf_gpu_types_test
+  SOURCES GpuTypesTest.cpp
+  LIBS Folly::folly fmt::fmt
 )
-target_compile_options(
-  velox_cudf_decimal_arithmetic_device_test
-  PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
-    $<$<COMPILE_LANGUAGE:CUDA>:--diag-error=20011>
-)
+
+# Compile-only test that nvcc, with gpu_shadows/ ahead of the Velox source
+# root, accepts each mechanism a Velox simple function needs on the device: the
+# gpu_shadows/ headers and the VELOX_GPU_COMPATIBLE annotations. It does not
+# check results.
+add_library(velox_cudf_gpu_shadow_compile_test OBJECT GpuShadowCompileTest.cu)
+# Whole-program device compilation, so that a call to a __device__ function
+# declared but defined nowhere fails to compile. Separable compilation would
+# defer it to a device link, which an object library never gets.
+set_target_properties(velox_cudf_gpu_shadow_compile_test PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+velox_cudf_use_gpu_shadows(velox_cudf_gpu_shadow_compile_test)
+target_link_libraries(velox_cudf_gpu_shadow_compile_test PRIVATE Folly::folly fmt::fmt)
 
 velox_add_cudf_test(
   NAME velox_cudf_enforce_single_row_test
@@ -261,6 +296,12 @@ velox_add_cudf_test(
   LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
 )
 
+velox_add_cudf_test(
+  NAME velox_cudf_presto_page_device_test
+  SOURCES Main.cpp PrestoPageDeviceTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_cudf_presto_serializer
+)
+
 if(VELOX_ENABLE_S3)
   velox_add_cudf_test(
     NAME velox_cudf_s3_read_test
@@ -270,12 +311,19 @@ if(VELOX_ENABLE_S3)
       velox_cudf_hive_connector
       velox_exec
       velox_exec_test_lib
+      velox_hive_storage_adapters_server_startup
       velox_file
       velox_s3fs
       velox_stats_reporter_utils
       velox_test_util
   )
 endif()
+
+velox_add_cudf_test(
+  NAME velox_cudf_row_number_test
+  SOURCES Main.cpp RowNumberTest.cpp
+  LIBS ${CUDF_TEST_DEFAULT_LIBS}
+)
 
 velox_add_cudf_test(
   NAME velox_cudf_step_aware_aggregation_registry_test
@@ -325,7 +373,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_tocudf_selection_test
   SOURCES Main.cpp ToCudfSelectionTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_fuzzer gmock
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_vector_fuzzer
 )
 
 velox_add_cudf_test(
@@ -337,7 +385,7 @@ velox_add_cudf_test(
 velox_add_cudf_test(
   NAME velox_cudf_topnrownumber_test
   SOURCES Main.cpp TopNRowNumberTest.cpp
-  LIBS ${CUDF_TEST_DEFAULT_LIBS} fmt::fmt
+  LIBS ${CUDF_TEST_DEFAULT_LIBS} velox_window fmt::fmt
 )
 
 # Only built when VELOX_ENABLE_UCX_EXCHANGE is on; without it the ucx-exchange

@@ -71,6 +71,11 @@ class ReaderBase {
     return *tablet_;
   }
 
+  /// Returns the options of the file reader that created this ReaderBase.
+  const velox::dwio::common::ReaderOptions& options() const {
+    return options_;
+  }
+
   velox::memory::MemoryPool* pool() const {
     return pool_;
   }
@@ -126,29 +131,38 @@ class ReaderBase {
     return fileSchemaWithId_;
   }
 
-  /// File-level column statistics from the vectorized stats optional section.
-  /// Empty if absent.
-  const std::vector<std::unique_ptr<ColumnStatistics>>& fileColumnStats()
-      const {
-    return fileColumnStats_;
+  /// Returns the ScanSpec from ReaderOptions, shared by row and index readers.
+  const std::shared_ptr<velox::common::ScanSpec>& scanSpec() const {
+    return scanSpec_;
   }
 
-  /// Per-stripe column statistics from the stripe-stats optional section,
-  /// indexed as [stripe][columnId]. Empty if the section is absent.
-  const std::vector<std::vector<std::unique_ptr<ColumnStatistics>>>&
-  stripeColumnStats() const {
-    return stripeColumnStats_;
-  }
+  /// Returns whether the file has a vectorized stats section.
+  bool hasFileColumnStatistics() const;
+
+  /// Returns the file-level statistics of a schema node, or null if the file
+  /// has none for it. In lazy mode, builds the node's statistics on first
+  /// call.
+  const ColumnStatistics* fileColumnStatistics(uint32_t nodeId) const;
+
+  /// Returns the logical size from the node's file-level statistics, or
+  /// std::nullopt if the file has none for it. In lazy mode, reads only the
+  /// logical size stream.
+  std::optional<uint64_t> fileColumnLogicalSize(uint32_t nodeId) const;
 
  private:
+  // 'sharedTablet' is true when other readers may use 'tablet', so this reader
+  // leaves the tablet's preloaded stats section for them instead of taking it.
   ReaderBase(
       std::unique_ptr<velox::dwio::common::BufferedInput> input,
       std::shared_ptr<TabletReader> tablet,
+      bool sharedTablet,
       const std::shared_ptr<velox::random::RandomSkipTracker>& randomSkip,
       const std::shared_ptr<velox::common::ScanSpec>& scanSpec,
       std::shared_ptr<const Type> nimbleSchema,
       velox::RowTypePtr fileSchema,
-      velox::memory::MemoryPool* pool);
+      bool lazyFileStats,
+      velox::memory::MemoryPool* pool,
+      const velox::dwio::common::ReaderOptions& options);
 
   const std::unique_ptr<velox::dwio::common::BufferedInput> input_;
   const std::shared_ptr<TabletReader> tablet_;
@@ -157,15 +171,15 @@ class ReaderBase {
   const std::shared_ptr<velox::common::ScanSpec> scanSpec_;
   const std::shared_ptr<const Type> nimbleSchema_;
   const velox::RowTypePtr fileSchema_;
-  // File-level column statistics deserialized from the vectorized stats
-  // optional section at construction.
+  // Empty in lazy mode.
+  // TODO: Delete once the lazy path is fully rolled out.
   const std::vector<std::unique_ptr<ColumnStatistics>> fileColumnStats_;
-  // Per-stripe column statistics deserialized from the stripe-stats optional
-  // section at construction, indexed as [stripe][columnId]. Empty when the
-  // section is absent (older files), in which case the reader falls back to
-  // reading every stripe.
-  const std::vector<std::vector<std::unique_ptr<ColumnStatistics>>>
-      stripeColumnStats_;
+  // Null in eager mode, or if the file has no stats section. Holds the
+  // section, and its cache pin when cached.
+  const std::unique_ptr<VectorizedFileStats> lazyStats_;
+  // Options of the file reader that created this ReaderBase. The index reader
+  // creates its NimbleIndexProjector with them.
+  const velox::dwio::common::ReaderOptions options_;
   mutable std::shared_ptr<const velox::dwio::common::TypeWithId>
       fileSchemaWithId_;
 };
@@ -219,14 +233,14 @@ class StripeStreams {
     stripeIdentifier_ = readerBase_->tablet().stripeIdentifier(stripe_);
   }
 
-  bool hasStream(int streamId) const {
+  bool hasStream(uint32_t streamId) const {
     return streamRegion(streamId).has_value();
   }
 
   /// Enqueue a stream for loading. When lazyColumnIo is true, routes to the
   /// lazy input clone; otherwise to the main (eager) input.
   std::unique_ptr<velox::dwio::common::SeekableInputStream> enqueue(
-      int streamId,
+      uint32_t streamId,
       bool lazyColumnIo = false);
 
   /// Returns the physical file location of each requested stream in the
@@ -258,7 +272,7 @@ class StripeStreams {
     return readerBase_->tablet().clusterIndex();
   }
 
-  std::shared_ptr<index::StreamIndex> streamIndex(int streamId) const;
+  std::shared_ptr<index::StreamIndex> streamIndex(uint32_t streamId) const;
 
   /// Returns a lazy alphabet loader for a value stream, or nullptr if it has
   /// no dictionary binding in the current stripe.
@@ -273,7 +287,7 @@ class StripeStreams {
     uint64_t size{};
   };
 
-  std::optional<velox::common::Region> streamRegion(int streamId) const;
+  std::optional<velox::common::Region> streamRegion(uint32_t streamId) const;
 
   const std::shared_ptr<ReaderBase> readerBase_;
 

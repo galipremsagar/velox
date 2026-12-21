@@ -26,6 +26,46 @@ namespace {
 
 class StringTest : public SparkFunctionBaseTest {
  protected:
+  // Spark's lpad and rpad add no padding for an empty pad string, and return
+  // an empty string for a negative size whatever the pad.
+  void testPadWithoutPadding(const std::string& name) {
+    const auto pad = [&](const std::optional<std::string>& string,
+                         const std::optional<int32_t>& size,
+                         const std::optional<std::string>& padString) {
+      return evaluateOnce<std::string>(
+          name + "(c0, c1, c2)", string, size, padString);
+    };
+    const auto padWithSpaces = [&](const std::optional<std::string>& string,
+                                   const std::optional<int32_t>& size) {
+      return evaluateOnce<std::string>(name + "(c0, c1)", string, size);
+    };
+
+    EXPECT_EQ("abc", pad("abc", 5, ""));
+    EXPECT_EQ("ab", pad("abc", 2, ""));
+    EXPECT_EQ("", pad("abc", 0, ""));
+    EXPECT_EQ("", pad("", 3, ""));
+    EXPECT_EQ("\u00E9", pad("\u00E9", 3, ""));
+    EXPECT_EQ("h\u00E9", pad("h\u00E9llo", 2, ""));
+    // No padding is added, so a size above the 1MB limit is not an error.
+    EXPECT_EQ("abc", pad("abc", 2 * 1024 * 1024, ""));
+
+    // An invalid byte counts as one character, as in Spark.
+    EXPECT_EQ("", pad("\x80", 0, ""));
+    EXPECT_EQ("\x80", pad("\x80", 1, ""));
+    EXPECT_EQ("\x80", pad("\x80", 2, ""));
+    EXPECT_EQ("\x80", pad("\x80\x80", 1, ""));
+    EXPECT_EQ("a\x80", pad("a\x80z", 2, ""));
+    // A lead byte takes the bytes after it, even when they are not
+    // continuation bytes. A character cut off by the end of the string keeps
+    // the bytes it has.
+    EXPECT_EQ("\xE4yz", pad("\xE4yz", 1, ""));
+    EXPECT_EQ("\xE4\xBD", pad("\xE4\xBD", 1, ""));
+
+    EXPECT_EQ("", pad("abc", -1, ""));
+    EXPECT_EQ("", pad("abc", -1, "x"));
+    EXPECT_EQ("", padWithSpaces("abc", -1));
+  }
+
   // This is a five codepoint sequence that renders as a single emoji.
   static constexpr char kWomanFacepalmingLightSkinTone[] =
       "\xF0\x9F\xA4\xA6\xF0\x9F\x8F\xBB\xE2\x80\x8D\xE2\x99\x80\xEF\xB8\x8F";
@@ -169,11 +209,29 @@ TEST_F(StringTest, conv) {
       conv("8000000000000000", 16, -2),
       "-1000000000000000000000000000000000000000000000000000000000000000");
   EXPECT_EQ(conv("-1", 10, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("-9223372036854775807", 10, 16), "8000000000000001");
+  EXPECT_EQ(conv("-9223372036854775808", 10, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("-9223372036854775809", 10, 16), "FFFFFFFFFFFFFFFF");
+  EXPECT_EQ(conv("9223372036854775808", 10, 16), "8000000000000000");
   EXPECT_EQ(conv("FFFFFFFFFFFFFFFF", 16, -10), "-1");
   EXPECT_EQ(conv("-FFFFFFFFFFFFFFFF", 16, -10), "-1");
   EXPECT_EQ(conv("-FFFFFFFFFFFFFFFF", 16, 10), "18446744073709551615");
   EXPECT_EQ(conv("-15", 10, 16), "FFFFFFFFFFFFFFF1");
   EXPECT_EQ(conv("9223372036854775807", 36, 16), "FFFFFFFFFFFFFFFF");
+
+  // Powers of the target base and values just above them.
+  EXPECT_EQ(conv("3E8", 16, 10), "1000");
+  EXPECT_EQ(conv("1000", 10, 10), "1000");
+  EXPECT_EQ(conv("1000000", 10, 10), "1000000");
+  EXPECT_EQ(conv("1000000000", 10, 10), "1000000000");
+  EXPECT_EQ(conv("1000000000000", 10, 10), "1000000000000");
+  EXPECT_EQ(conv("1000000000000000", 10, 10), "1000000000000000");
+  EXPECT_EQ(conv("DE0B6B3A7640000", 16, 10), "1000000000000000000");
+  EXPECT_EQ(conv("1000000000000002112", 10, 10), "1000000000000002112");
+  EXPECT_EQ(conv("1000000000000002113", 10, 10), "1000000000000002113");
+  EXPECT_EQ(conv("1000", 10, -10), "1000");
+  EXPECT_EQ(conv("-1000", 10, -10), "-1000");
+  EXPECT_EQ(conv("4913", 10, 17), "1000");
 
   // Leading and trailing spaces.
   EXPECT_EQ(conv("15 ", 10, 16), "F");
@@ -200,6 +258,76 @@ TEST_F(StringTest, conv) {
   EXPECT_EQ(conv(" ", 10, 16), std::nullopt);
   EXPECT_EQ(conv("", std::nullopt, 16), std::nullopt);
   EXPECT_EQ(conv("", 10, std::nullopt), std::nullopt);
+  EXPECT_EQ(conv("10", 10, std::numeric_limits<int32_t>::min()), std::nullopt);
+  EXPECT_EQ(
+      conv("10", 10, std::numeric_limits<int32_t>::min() + 1), std::nullopt);
+  EXPECT_EQ(conv("10", 10, -37), std::nullopt);
+  EXPECT_EQ(conv("10", 10, -36), "A");
+  EXPECT_EQ(conv("10", 10, -2), "1010");
+  EXPECT_EQ(conv("10", 10, -1), std::nullopt);
+  EXPECT_EQ(conv("10", 10, 0), std::nullopt);
+  EXPECT_EQ(conv("10", 10, 1), std::nullopt);
+  EXPECT_EQ(conv("10", 10, 2), "1010");
+  EXPECT_EQ(conv("10", 10, 36), "A");
+  EXPECT_EQ(conv("10", 10, 37), std::nullopt);
+  EXPECT_EQ(conv("10", 10, std::numeric_limits<int32_t>::max()), std::nullopt);
+}
+
+TEST_F(StringTest, convPowersOfBase) {
+  // Reference conversion of a non-negative value, in upper case like Spark.
+  const auto toDigits = [](uint64_t value, int32_t base) {
+    std::string digits;
+    do {
+      const auto digit = static_cast<int32_t>(value % base);
+      digits.insert(
+          digits.begin(),
+          static_cast<char>(digit < 10 ? '0' + digit : 'A' + digit - 10));
+      value /= base;
+    } while (value != 0);
+    return digits;
+  };
+
+  const auto testConv = [&](const std::vector<std::string>& inputs,
+                            int32_t toBase,
+                            const std::vector<std::string>& expected) {
+    const auto size = static_cast<vector_size_t>(inputs.size());
+    const auto result = evaluate(
+        "conv(c0, c1, c2)",
+        makeRowVector({
+            makeFlatVector<std::string>(inputs),
+            makeConstant<int32_t>(10, size),
+            makeConstant<int32_t>(toBase, size),
+        }));
+    velox::test::assertEqualVectors(
+        makeFlatVector<std::string>(expected), result);
+  };
+
+  for (int32_t base = 2; base <= 36; ++base) {
+    SCOPED_TRACE("base " + std::to_string(base));
+    std::vector<std::string> inputs;
+    std::vector<std::string> expected;
+    std::vector<std::string> signedInputs;
+    std::vector<std::string> signedExpected;
+    // Every power of 'base' that fits in 64 bits, and its neighbors.
+    for (uint64_t power = base;; power *= base) {
+      for (const uint64_t value : {power - 1, power, power + 1}) {
+        inputs.push_back(std::to_string(value));
+        expected.push_back(toDigits(value, base));
+        if (value <=
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          signedInputs.push_back(std::to_string(value));
+          signedExpected.push_back(toDigits(value, base));
+          signedInputs.push_back("-" + std::to_string(value));
+          signedExpected.push_back("-" + toDigits(value, base));
+        }
+      }
+      if (power > std::numeric_limits<uint64_t>::max() / base) {
+        break;
+      }
+    }
+    testConv(inputs, base, expected);
+    testConv(signedInputs, -base, signedExpected);
+  }
 }
 
 TEST_F(StringTest, levenshtein) {
@@ -636,6 +764,112 @@ TEST_F(StringTest, left) {
   EXPECT_EQ(left("da\u6570\u636Eta", 30), "da\u6570\u636Eta");
 }
 
+TEST_F(StringTest, right) {
+  const auto right = [&](const std::optional<std::string>& str,
+                         const std::optional<int32_t>& length) {
+    return evaluateOnce<std::string>("right(c0, c1)", str, length);
+  };
+
+  EXPECT_EQ(right(std::nullopt, 2), std::nullopt);
+  EXPECT_EQ(right("example", std::nullopt), std::nullopt);
+  EXPECT_EQ(right(std::nullopt, std::nullopt), std::nullopt);
+  EXPECT_EQ(right("", 3), "");
+
+  EXPECT_EQ(right("example", -2), "");
+  EXPECT_EQ(right("example", 0), "");
+  EXPECT_EQ(right("example", 2), "le");
+  EXPECT_EQ(right("example", 7), "example");
+  EXPECT_EQ(right("example", 20), "example");
+  EXPECT_EQ(right("example", std::numeric_limits<int32_t>::min()), "");
+  EXPECT_EQ(right("example", std::numeric_limits<int32_t>::max()), "example");
+
+  EXPECT_EQ(right("ASCII", 3), "CII");
+  EXPECT_EQ(right("da\u6570\u636Eta", 3), "\u636Eta");
+  EXPECT_EQ(right("a\U0001F60Bb", 2), "\U0001F60Bb");
+
+  // Combining marks are separate code points, not grapheme clusters.
+  EXPECT_EQ(right("Cafe\u0301", 1), "\u0301");
+  EXPECT_EQ(right("Cafe\u0301", 2), "e\u0301");
+}
+
+TEST_F(StringTest, rightMalformedUtf8) {
+  const auto right = [&](const std::optional<std::string>& str,
+                         const std::optional<int32_t>& length) {
+    return evaluateOnce<std::string>("right(c0, c1)", str, length);
+  };
+
+  const std::string leadingContinuationBytes{
+      "\x80\x80"
+      "ab",
+      4};
+  const std::string interiorContinuationByte{
+      "a\x80"
+      "b",
+      3};
+  const std::string onlyContinuationBytes{"\x80\x80", 2};
+  const std::string disallowedLeadingBytes{
+      "a\xC0\xC1\xF5"
+      "b",
+      5};
+  const std::string invalidContinuationAfterLead{
+      "\xC2"
+      "ab",
+      3};
+
+  EXPECT_EQ(right(leadingContinuationBytes, 2), "ab");
+  EXPECT_EQ(
+      right(interiorContinuationByte, 2),
+      std::string(
+          "\x80"
+          "b",
+          2));
+  EXPECT_EQ(right(onlyContinuationBytes, 1), std::string("\x80", 1));
+  EXPECT_EQ(
+      right(disallowedLeadingBytes, 4),
+      std::string(
+          "\xC0\xC1\xF5"
+          "b",
+          4));
+  EXPECT_EQ(right(invalidContinuationAfterLead, 1), "b");
+  EXPECT_EQ(
+      right(invalidContinuationAfterLead, 2), invalidContinuationAfterLead);
+}
+
+TEST_F(StringTest, rightColumnAndConstantArguments) {
+  auto strings = makeNullableFlatVector<std::string>(
+      {"abcdef",
+       "a\U0001F60Bb",
+       "da\u6570\u636Eta",
+       "Cafe\u0301",
+       "",
+       std::nullopt});
+  auto lengths = makeNullableFlatVector<int32_t>(
+      {1, 2, 3, 2, std::numeric_limits<int32_t>::max(), 4});
+  auto data = makeRowVector({strings, lengths});
+
+  VectorPtr result = makeFlatVector<std::string>(
+      data->size(), [](vector_size_t /*row*/) { return "previous"; });
+  SelectivityVector rows(data->size());
+  auto actual =
+      evaluate<FlatVector<StringView>>("right(c0, c1)", data, rows, result);
+  facebook::velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"f", "\U0001F60Bb", "\u636Eta", "e\u0301", "", std::nullopt}),
+      actual);
+
+  facebook::velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"ef", "\U0001F60Bb", "ta", "e\u0301", "", std::nullopt}),
+      evaluate("right(c0, cast(2 as integer))", makeRowVector({strings})));
+
+  auto varyingLengths =
+      makeNullableFlatVector<int32_t>({-1, 0, 2, 6, 20, std::nullopt});
+  facebook::velox::test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"", "", "ef", "abcdef", "abcdef", std::nullopt}),
+      evaluate("right('abcdef', c0)", makeRowVector({varyingLengths})));
+}
+
 TEST_F(StringTest, lengthString) {
   const auto length = [&](const std::optional<std::string>& arg) {
     return evaluateOnce<int32_t>("length(c0)", arg);
@@ -709,6 +943,16 @@ TEST_F(StringTest, lpad) {
   EXPECT_EQ("x" + invalidString, lpadWithPadString(invalidString, 8, "x"));
   EXPECT_EQ(
       invalidPadString + "abc", lpadWithPadString("abc", 6, invalidPadString));
+  // An invalid byte counts as one character, as in Spark.
+  EXPECT_EQ("xx\x80", lpadWithPadString("\x80", 3, "x"));
+  EXPECT_EQ("a\x80", lpadWithPadString("a\x80z", 2, "x"));
+  EXPECT_EQ("xx\xE4yz", lpadWithPadString("\xE4yz", 3, "x"));
+  EXPECT_EQ("\x80\x80xyz", lpadWithPadString("xyz", 5, "\x80"));
+
+  VELOX_ASSERT_USER_THROW(
+      lpadWithPadString("abc", 1024 * 1024 + 1, "x"), "pad size is too large");
+
+  testPadWithoutPadding("lpad");
 }
 
 TEST_F(StringTest, ltrim) {
@@ -913,6 +1157,16 @@ TEST_F(StringTest, rpad) {
   EXPECT_EQ(invalidString + "x", rpadWithPadString(invalidString, 8, "x"));
   EXPECT_EQ(
       "abc" + invalidPadString, rpadWithPadString("abc", 6, invalidPadString));
+  // An invalid byte counts as one character, as in Spark.
+  EXPECT_EQ("\x80xx", rpadWithPadString("\x80", 3, "x"));
+  EXPECT_EQ("a\x80", rpadWithPadString("a\x80z", 2, "x"));
+  EXPECT_EQ("\xE4yzxx", rpadWithPadString("\xE4yz", 3, "x"));
+  EXPECT_EQ("xyz\x80\x80", rpadWithPadString("xyz", 5, "\x80"));
+
+  VELOX_ASSERT_USER_THROW(
+      rpadWithPadString("abc", 1024 * 1024 + 1, "x"), "pad size is too large");
+
+  testPadWithoutPadding("rpad");
 }
 
 TEST_F(StringTest, rtrim) {
@@ -1188,6 +1442,8 @@ TEST_F(StringTest, substringIndex) {
   EXPECT_EQ(substringIndex("", ".", 1), "");
   // Empty string delim.
   EXPECT_EQ(substringIndex("www.apache.org", "", 1), "");
+  EXPECT_EQ(substringIndex("www.apache.org", "", -1), "");
+  EXPECT_EQ(substringIndex("www.apache.org", "", -100), "");
   // Delim does not exist in str.
   EXPECT_EQ(substringIndex("www.apache.org", "#", 2), "www.apache.org");
   EXPECT_EQ(substringIndex("www.apache.org", "WW", 1), "www.apache.org");
@@ -1205,6 +1461,14 @@ TEST_F(StringTest, substringIndex) {
   EXPECT_EQ(substringIndex("aaaaa", "aa", 0), "");
   EXPECT_EQ(substringIndex("aaaaa", "aa", 5), "aaaaa");
   EXPECT_EQ(substringIndex("aaaaa", "aa", -5), "aaaaa");
+
+  // The minimum count asks for 2^31 delimiters, more than these inputs have,
+  // so each call returns the input string.
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_EQ(substringIndex("www.apache.org", ".", kMin), "www.apache.org");
+  EXPECT_EQ(substringIndex("大千世界大千世界", "千", kMin), "大千世界大千世界");
+  EXPECT_EQ(substringIndex("||||||", "|||", kMin), "||||||");
+  EXPECT_EQ(substringIndex("", ".", kMin), "");
 }
 
 TEST_F(StringTest, translate) {
@@ -1227,6 +1491,10 @@ TEST_F(StringTest, translate) {
   testTranslate({"translate", "rnlt", "123"}, "1a2s3ae");
   testTranslate({"translate", "rnlt", ""}, "asae");
   testTranslate({"abcd", "aba", "123"}, "12cd");
+  const std::string nul(1, '\0');
+  testTranslate({"A", "A", nul}, nul);
+  const std::string nulZ("\0Z", 2);
+  testTranslate({"AB", "AB", nulZ}, nulZ);
   // Test null input.
   testTranslate({"abc", std::nullopt, "\u2029"}, std::nullopt);
   testTranslate({"abc", "\u2028", std::nullopt}, std::nullopt);

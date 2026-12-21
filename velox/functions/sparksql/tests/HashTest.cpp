@@ -16,6 +16,7 @@
 
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
+#include "velox/vector/FlatMapVector.h"
 
 #include <stdint.h>
 
@@ -75,6 +76,16 @@ TEST_F(HashTest, string) {
   // String that has a length that is a multiple of four.
   EXPECT_EQ(hash<std::string>("12345678"), 2036199019);
   EXPECT_EQ(hash<std::string>(std::nullopt), 42);
+}
+
+TEST_F(HashTest, stringHighBytes) {
+  // Spark hashes each byte after the last 4-byte block as a signed byte.
+  // Expected values are from Paimon Java's BinaryString.hashCode, which hashes
+  // the same way with the same seed.
+  EXPECT_EQ(hash<std::string>("\x80"), 775'851'899);
+  EXPECT_EQ(hash<std::string>("\xff\xfe"), -552'689'488);
+  EXPECT_EQ(hash<std::string>("\x01\x02\x03\x90\xa0"), 27'507'454);
+  EXPECT_EQ(hash<std::string>("\xff\xff\xff\xff\x80\x81\x82"), 197'751'727);
 }
 
 TEST_F(HashTest, unalignedString) {
@@ -162,6 +173,12 @@ TEST_F(HashTest, double) {
   EXPECT_EQ(hash<double>(0), -1670924195);
   EXPECT_EQ(hash<double>(1), -460888942);
   EXPECT_EQ(hash<double>(limits::quiet_NaN()), -1281358385);
+  EXPECT_EQ(
+      hash<double>(std::bit_cast<double>(uint64_t{0x7ff8000000000001})),
+      -1281358385);
+  EXPECT_EQ(
+      hash<double>(std::bit_cast<double>(uint64_t{0xfff0000000000001})),
+      -1281358385);
   EXPECT_EQ(hash<double>(limits::infinity()), 833680482);
   EXPECT_EQ(hash<double>(-limits::infinity()), 461104036);
 }
@@ -174,6 +191,10 @@ TEST_F(HashTest, float) {
   EXPECT_EQ(hash<float>(0), 933211791);
   EXPECT_EQ(hash<float>(1), -466301895);
   EXPECT_EQ(hash<float>(limits::quiet_NaN()), -349261430);
+  EXPECT_EQ(
+      hash<float>(std::bit_cast<float>(uint32_t{0x7fc00001})), -349261430);
+  EXPECT_EQ(
+      hash<float>(std::bit_cast<float>(uint32_t{0xff800001})), -349261430);
   EXPECT_EQ(hash<float>(limits::infinity()), 2026854605);
   EXPECT_EQ(hash<float>(-limits::infinity()), 427440766);
 }
@@ -252,6 +273,31 @@ TEST_F(HashTest, map) {
       hash(mapWithNullArrays));
 }
 
+TEST_F(HashTest, flatMap) {
+  // Row 0 has every key, row 1 keys 1 and 3 only, and row 2 is null.
+  auto inMap = AlignedBuffer::allocate<bool>(3, pool(), true);
+  bits::clearBit(inMap->asMutable<uint64_t>(), 1);
+  auto flatMap = std::make_shared<FlatMapVector>(
+      pool(),
+      MAP(BIGINT(), DOUBLE()),
+      makeNulls({false, false, true}),
+      3,
+      makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6}),
+      std::vector<VectorPtr>{
+          makeFlatVector<double>({17.0, 1.0, 0.0}),
+          makeFlatVector<double>({36.0, 0.0, 0.0}),
+          makeFlatVector<double>({8.0, 2.0, 0.0}),
+          makeFlatVector<double>({28.0, 0.0, 0.0}),
+          makeFlatVector<double>({24.0, 0.0, 0.0}),
+          makeFlatVector<double>({32.0, 0.0, 0.0})},
+      std::vector<BufferPtr>{nullptr, inMap, nullptr, inMap, inMap, inMap});
+  // A flat map hashes as the same maps in a MapVector.
+  assertEqualVectors(hash(flatMap->toMapVector()), hash(flatMap));
+  assertEqualVectors(
+      makeFlatVector<int32_t>(std::vector<int32_t>{1263683448}),
+      hash(flatMap->slice(0, 1)));
+}
+
 TEST_F(HashTest, row) {
   auto row = makeRowVector({
       makeFlatVector<int64_t>({1, 3}),
@@ -310,6 +356,10 @@ TEST_F(HashTest, simd) {
   runSIMDHashAndAssert<std::string>("Spark", 228093765, 33);
   runSIMDHashAndAssert<float>(1, -466301895, 77);
   runSIMDHashAndAssert<double>(1, -460888942, 1000, 32);
+  runSIMDHashAndAssert<float>(
+      std::bit_cast<float>(uint32_t{0x7fc00001}), -349261430, 77);
+  runSIMDHashAndAssert<double>(
+      std::bit_cast<double>(uint64_t{0x7ff8000000000001}), -1281358385, 1000);
   runSIMDHashAndAssert<Timestamp>(
       Timestamp::fromMicros(12345678), 1402875301, 1000);
 

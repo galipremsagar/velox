@@ -26,45 +26,53 @@ of plan nodes can be located at the leaves of the plan tree. These are:
 * ExchangeNode
 * MergeExchangeNode
 * ArrowStreamNode
+* FixedPointNode
+* StateSourceNode, inside the plans of a FixedPointNode
 
-Here is a list of supported plan nodes and corresponding operators.
+Here is a list of supported plan nodes, the operators they become, and their kind.
 
-==========================  ==============================================   ===========================
-Plan Node                   Operator(s)                                      Leaf Node / Source Operator
-==========================  ==============================================   ===========================
-TableScanNode               TableScan                                        Y
-ArrowStreamNode             ArrowStream                                      Y
-FilterNode                  FilterProject
-ProjectNode                 FilterProject
-AggregationNode             HashAggregation or StreamingAggregation
-GroupIdNode                 GroupId
-MarkDistinctNode            MarkDistinct
-MarkSortedNode              MarkSorted
-HashJoinNode                HashProbe and HashBuild
-MergeJoinNode               MergeJoin
-NestedLoopJoinNode          NestedLoopJoinProbe and NestedLoopJoinBuild
-OrderByNode                 OrderBy
-TopNNode                    TopN
-LimitNode                   Limit
-UnnestNode                  Unnest
-TableWriteNode              TableWrite
-TableWriteMergeNode         TableWriteMerge
-PartitionedOutputNode       PartitionedOutput
-ExchangeNode                Exchange                                         Y
-ExpandNode                  Expand
-MergeExchangeNode           MergeExchange                                    Y
-ValuesNode                  Values                                           Y
-LocalMergeNode              LocalMerge
-LocalPartitionNode          LocalPartition and LocalExchange
-EnforceSingleRowNode        EnforceSingleRow
-EnforceDistinctNode         EnforceDistinct or StreamingEnforceDistinct
-AssignUniqueIdNode          AssignUniqueId
-WindowNode                  Window
-RowNumberNode               RowNumber
-TopNRowNumberNode           TopNRowNumber
-MixedUnionNode              MixedUnion
-RPCNode                     RPC
-==========================  ==============================================   ===========================
+=====================  ===============================================  ==============
+Plan Node              Operator(s)                                      Kind
+=====================  ===============================================  ==============
+AggregationNode        HashAggregation or StreamingAggregation          Aggregation
+ArrowStreamNode        ArrowStream                                      Leaf
+AssignUniqueIdNode     AssignUniqueId                                   Projection
+EnforceDistinctNode    EnforceDistinct or StreamingEnforceDistinct      Check
+EnforceSingleRowNode   EnforceSingleRow                                 Check
+ExchangeNode           Exchange                                         Shuffle
+ExpandNode             Expand                                           Projection
+FilterNode             FilterProject                                    Projection
+FixedPointNode         StateSource                                      Loop
+GroupIdNode            GroupId                                          Aggregation
+HashJoinNode           HashProbe and HashBuild                          Join
+LimitNode              Limit                                            Sort / Limit
+LocalMergeNode         LocalMerge                                       Local exchange
+LocalPartitionNode     LocalPartition and LocalExchange                 Local exchange
+MarkDistinctNode       MarkDistinct                                     Aggregation
+MarkSortedNode         MarkSorted                                       Check
+MergeExchangeNode      MergeExchange                                    Shuffle
+MergeJoinNode          MergeJoin                                        Join
+MixedUnionNode         MixedUnion                                       Local exchange
+NestedLoopJoinNode     NestedLoopJoinProbe and NestedLoopJoinBuild      Join
+ObserveNode            Observe                                          Aggregation
+OrderByNode            OrderBy                                          Sort / Limit
+PartitionedOutputNode  PartitionedOutput                                Shuffle
+ProjectNode            FilterProject                                    Projection
+PythonCallNode         PythonCall                                       Projection
+RowNumberNode          RowNumber                                        Window
+RPCNode                RPC                                              Projection
+StateHashJoinNode      StateHashJoin                                    Loop
+StateSourceNode        StateSource                                      Loop
+TableScanNode          TableScan                                        Leaf
+TableWriteMergeNode    TableWriteMerge                                  Write
+TableWriteNode         TableWrite                                       Write
+TopNNode               TopN                                             Sort / Limit
+TopNRowNumberNode      TopNRowNumber                                    Window
+UnnestNode             Unnest                                           Projection
+ValuesNode             Values                                           Leaf
+VectorSearchJoinNode   VectorSearchJoinProbe and VectorSearchJoinBuild  Join
+WindowNode             Window                                           Window
+=====================  ===============================================  ==============
 
 Plan Nodes
 ----------
@@ -588,6 +596,71 @@ thread of execution.
    * - outputType
      - A list of output columns. This is a subset of columns available in the left and right inputs of the join. The columns may appear in different order than in the input.
 
+VectorSearchJoinNode
+~~~~~~~~~~~~~~~~~~~~
+
+VectorSearchJoinNode joins rows with query embeddings to the nearest entries of
+local vector indexes (see :doc:`/functions/presto/vectorindex`). One side of the
+join has the index rows, each with a packed local index; the other side has the
+query rows, each with an embedding. The equality conditions on the keys match
+each query row to index rows, as in a hash join; with no keys, every query row
+matches every index row. Within each match, the query embedding, normalized for
+the metric, is searched in the index for its k nearest embeddings. Each
+embedding found gives an output row with the columns of the query row and the
+index row, the embedding's id and its score, where larger is nearer.
+
+Rows with a null key, query rows with a null embedding and index rows with a
+null index match nothing. An outer join, left with the query rows on the left
+or right with the query rows on the right, outputs a query row that finds no
+embeddings once, with nulls for the index row's columns, the id and the score.
+A join may not preserve the index rows.
+All query embeddings must have the same length, equal to the dimension of every
+index, and no embedding may have a null, NaN or infinite element; a violation
+is a user error.
+
+The right side is loaded into memory and the left side streams. With the
+indexes on the right, each batch of query rows is searched in the indexes it
+matches. With the indexes on the left, each streaming index is decoded once per
+batch and searched with the query rows it matches. A join other than left
+pushes filters on the keys of the right side into the left side's table scan,
+and reads no left rows if no right row can match. The output does not preserve
+the order of the left side. Available when Velox is built with FAISS
+(``VELOX_ENABLE_FAISS``).
+
+.. list-table::
+   :widths: 10 30
+   :align: left
+   :header-rows: 1
+
+   * - Property
+     - Description
+   * - joinType
+     - Join type: inner; left, if the index rows are on the right; or right, if the index rows are on the left.
+   * - leftKeys
+     - Columns from the left hand side input that are part of the equality condition. May be empty.
+   * - rightKeys
+     - Columns from the right hand side input that are part of the equality condition. The number and order of the rightKeys must match the number and order of the leftKeys.
+   * - indexSide
+     - The side with the index rows: PROBE, the left, or BUILD, the right. The other side has the query rows.
+   * - embedding
+     - Column of the query side, of type ARRAY(REAL), with the query embedding.
+   * - index
+     - Column of the index side, of type VARBINARY, with the packed local index. May not appear in the output.
+   * - format
+     - The format of the local indexes: its name in the query's registry of local vector index formats.
+   * - metric
+     - The metric the indexes were built for.
+   * - k
+     - The number of embeddings to find in each matching index, at least 1. At most the size of the index are found.
+   * - searchOptions
+     - Optional search settings that override the ones recorded in the indexes. Their keys and values are the format's.
+   * - idName
+     - Optional name of the output column, of type BIGINT, with the id of each embedding found.
+   * - scoreName
+     - Optional name of the output column, of type REAL, with the score of each embedding found.
+   * - outputType
+     - A list of output columns: columns of the left and right inputs, and the id and score columns, in any order.
+
 OrderByNode
 ~~~~~~~~~~~
 
@@ -755,6 +828,8 @@ distribution fields.
      - Factory to make partition functions to use when calculating partitions for input rows.
    * - outputType
      - A list of output columns. This is a subset of input columns possibly in a different order.
+   * - shuffleOptions
+     - Transport and serialization format of the output. A materialized output writes a broadcast as one copy, which every consumer reads.
 
 ValuesNode
 ~~~~~~~~~~
@@ -790,6 +865,8 @@ streams are coming from remote exchange or shuffle.
      - Description
    * - type
      - A list of columns in the input streams.
+   * - shuffleOptions
+     - Transport and serialization format of the input streams. They match those of the PartitionedOutputNode that produces the streams.
 
 MergeExchangeNode
 ~~~~~~~~~~~~~~~~~
@@ -810,6 +887,8 @@ orderedness. Input streams are coming from remote exchange or shuffle.
      - List of one of more input columns to sort by.
    * - sortingOrders
      - Sorting order for each of the soring keys. See OrderBy for the list of supported orders.
+   * - shuffleOptions
+     - Transport and serialization format of the input streams, as in ExchangeNode.
 
 LocalMergeNode
 ~~~~~~~~~~~~~~
@@ -1072,6 +1151,34 @@ batch.
   * - sortingOrders
     - Sorting order for each sorting key above. The supported sort orders are asc nulls first, asc nulls last, desc nulls first and desc nulls last.
 
+ObserveNode
+~~~~~~~~~~~
+
+The Observe operator passes input columns through and computes global aggregates over its
+input on the side, for the caller of the task. Each operator instance computes the aggregates' partial (intermediate) state over the rows it sees
+and hands that one row to the task's ``onObserved`` callback, keyed by the node's id. The
+caller merges the partial rows of all drivers and tasks with a final aggregation. Creating a
+task for a plan with an ObserveNode fails without the callback.
+
+The operator hands over its row when its input ends. When the pipeline stops before that,
+such as under a LIMIT or after a failure, it hands over the row from what it saw so far; the
+caller knows whether the task failed and decides whether to keep the rows of a failed task. The row is allocated from the operator's memory pool:
+the callback copies it to keep it past the call.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - aggregateNames
+    - Names of the columns of the partial row, one per aggregate.
+  * - aggregates
+    - Aggregates to compute. Each aggregate's call type is its intermediate type, as for a partial AggregationNode. Inputs are input columns or constants, and masks are input columns. DISTINCT and ordering are not supported.
+  * - outputType
+    - Input columns to pass through, a subset of the input in any order. Columns only the aggregates read can be left out.
+
 MixedUnionNode
 ~~~~~~~~~~~~~~
 
@@ -1100,6 +1207,104 @@ This operator performs a UNION ALL. It does not deduplicate rows.
     - Optional list of per-source batch sizes that controls how many rows are
       taken from each source when mixing. If not specified or set to zero for a
       source, a default batch size is used.
+
+FixedPointNode
+~~~~~~~~~~~~~~
+
+The fixed point runs a set of plans repeatedly over state that persists across
+iterations, until a convergence test stops it or an iteration limit is reached.
+One node expresses:
+
+* recursive CTEs;
+* variable-length graph paths and shortest paths;
+* connected components;
+* iterative algorithms such as PageRank and KMeans.
+
+The node holds:
+
+* State declarations. Each names an entry of state that lives for the whole
+  loop, with an optional plan that produces its initial value once, before the
+  first iteration. A vector entry holds row batches, read with a
+  StateSourceNode; it either replaces its contents on each write or appends to
+  them. A hash table entry is built once and probed with a StateHashJoinNode.
+* A body: plans that run as concurrent sub-tasks in each iteration, connected
+  by shuffles when the fixed point runs on several workers. The shuffles use
+  the transport the plan names, streaming or durable. The rows the root plan
+  produces are written to the output state entry.
+* A convergence configuration: an optional plan, run after each iteration,
+  whose single BOOLEAN output stops the loop when true, and an iteration limit
+  that always applies.
+
+The output state entry is the loop variable. Every other entry is read-only
+after its initial value. When the loop ends, the node emits the final contents
+of the output entry.
+
+The node is a leaf of its plan tree. The task that runs it also runs the loop:
+it creates the sub-tasks for each iteration and waits for them. The node's
+StateSource operator waits for the loop to finish, then emits the output entry.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - stateDeclarations
+    - Named state entries that persist across iterations, each a vector or a hash table, with an optional plan that produces its initial value.
+  * - body
+    - Plans that run in each iteration. The rows of the root plan are written to the output state entry.
+  * - convergenceConfig
+    - Convergence plan, maximum number of iterations, and whether reaching the maximum fails the query or returns the current result. Optionally, the loop can stop on the first iteration that writes no rows.
+  * - outputStateEntry
+    - Name of the vector state entry the body writes and the node emits.
+  * - outputOnWorkerZero
+    - When true, only worker 0 emits the output entry. For an entry every worker holds in full.
+
+StateSourceNode
+~~~~~~~~~~~~~~~
+
+Reads a vector state entry of the enclosing FixedPointNode as row batches. It is
+a leaf node, used as the first node of a plan inside a fixed point. A read can
+output any of the entry's columns, in any order, under names of its own.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - stateName
+    - Name of the vector state entry to read.
+  * - stateColumns
+    - For each output column, the name of the entry column it reads.
+  * - delta
+    - For an entry that appends: when true, reads the rows written in the latest iteration (the frontier); when false, reads everything written so far. For an entry that replaces its contents, both read the same rows.
+  * - outputType
+    - Output columns, one per entry of stateColumns.
+
+StateHashJoinNode
+~~~~~~~~~~~~~~~~~
+
+Joins its input against a hash table state entry of the enclosing FixedPointNode.
+The table is built once and reused in every iteration. Only inner join is
+supported: input rows with no match are dropped, which is what lets a frontier
+become empty and end a recursive loop.
+
+.. list-table::
+  :widths: 10 30
+  :align: left
+  :header-rows: 1
+
+  * - Property
+    - Description
+  * - stateName
+    - Name of the hash table state entry to probe.
+  * - probeKeys
+    - Input columns matched, in order, against the table's key columns.
+  * - outputType
+    - Any of the input columns and the table's payload columns, by name, in any order.
 
 Examples
 --------
@@ -1211,6 +1416,69 @@ the RPC node reads them by name.
 .. note::
    ``streamingMode`` is what the query asked for, not what the function will do
    about it — see :ref:`Execution mode and dispatch path <RPCDispatchPath>`.
+
+.. _PythonCallNode:
+
+PythonCallNode
+~~~~~~~~~~~~~~
+
+The Python call operation evaluates Python functions, such as Python UDFs, on
+its input and outputs their results next to the input columns it passes
+through. The calls run in a Python worker process, one per driver, started in
+the node's Python environment. ``velox/exec/python/README.md`` defines the
+protocol between Velox and the worker, and how Velox values map to Python
+values. The corresponding operator is ``PythonCall``, built when Velox is built
+with ``VELOX_ENABLE_PYTHON_CALL``.
+
+An upstream ``ProjectNode`` computes argument expressions into columns;
+arguments may also be constants. A call whose argument is another Python call,
+as in ``f(g(x))``, runs both functions in the worker, and ``g``'s results reach
+``f`` without a round trip through Velox. Equal calls run once: calls of the
+same functions on the same arguments, when every function among them is
+deterministic. Each call that involves a nondeterministic function runs on its
+own.
+
+A query that runs Python calls sets the resolvers of its environment URIs on its
+``QueryCtx`` as a ``PythonEnvironmentResolvers`` registry. Each resolver turns
+the URIs of one scheme into a Python interpreter to start;
+``FileEnvironmentResolver`` handles ``file://<interpreter path>``.
+
+A row whose call fails, because the function raised or returned a value that is
+not of the declared type, fails the query. A call wrapped in ``try`` returns
+NULL for that row instead. A MAP result whose keys repeat under Velox's
+equality, such as REAL keys that differ in Python but are equal once stored,
+fails the same way.
+
+.. list-table::
+   :widths: 10 30
+   :align: left
+   :header-rows: 1
+
+   * - Property
+     - Description
+   * - environmentUri
+     - URI of the Python environment the worker runs in, such as
+       ``file:///usr/bin/python3``.
+   * - pythonVersion
+     - The Python major.minor version the functions were pickled with. The
+       environment's interpreter must run the same version.
+   * - functions
+     - The functions the calls run: each function's own name, used in error
+       messages, its pickled code, and whether it is deterministic. Each is
+       stored under a key unique in the node, which the calls use as their
+       name. A function's own name can't serve as the key: two functions can
+       share one, as Python lambdas, all named ``<lambda>``, do; and calls of
+       one key must have one result type, so a function called for two result
+       types needs two keys.
+   * - names
+     - Names of the calls' output columns, one per call.
+   * - calls
+     - The calls, each a ``CallTypedExpr`` that names a function in
+       ``functions``, possibly wrapped in ``try``. Their arguments are input
+       columns, constants, or other Python calls.
+   * - outputType
+     - The calls' columns and the input columns passed through, in any order
+       (stated explicitly to allow column pruning).
 
 GPU Operators (cuDF)
 --------------------

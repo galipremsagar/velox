@@ -18,6 +18,7 @@
 
 #include <folly/container/F14Set.h>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -36,10 +37,10 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/ColumnSelector.h"
 #include "velox/dwio/common/ErrorTolerance.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/FlatMapHelper.h"
 #include "velox/dwio/common/FlushPolicy.h"
 #include "velox/dwio/common/InputStream.h"
-#include "velox/dwio/common/ParquetFieldId.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/UnitLoader.h"
 #include "velox/dwio/common/encryption/Encryption.h"
@@ -128,22 +129,25 @@ enum class ColumnMappingMode {
   /// mode instead of interpreting it as a generic column identity mechanism.
   kParquetFieldId,
 
-  /// Matches physical fields to requested columns by Iceberg field id carried
-  /// as per-type string attributes ("iceberg.id") in the file schema.
+  /// Matches physical fields to requested columns by field id carried as
+  /// per-type string attributes in the file schema, under the key that
+  /// ReaderOptions::fieldIdAttributeKey() names, such as "iceberg.id" for
+  /// Iceberg or "paimon.id" for Paimon. The DWRF reader reads "iceberg.id"
+  /// when the key is empty.
   ///
-  /// Use this mode for DWRF/ORC files written for Iceberg, where a column's
-  /// identity is its field id rather than its name or position. Unlike
-  /// kParquetFieldId (which reads physical Parquet field_id metadata), this
-  /// mode
-  /// reads the ORC-spec attribute convention that DWRF/ORC writers stamp onto
-  /// each schema node. The caller provides ReaderOptions::fieldIds() describing
-  /// the requested (table) schema's field ids, aligned to fileSchema() at every
-  /// row-typed level. The reader renames the file's columns to the requested
-  /// names that share their field id, so a downstream name-based read resolves
-  /// renames, reorders, deletions, and drop/re-add-with-same-name correctly.
-  /// Physical nodes without an "iceberg.id" attribute do not match any positive
-  /// requested field id and are surfaced as missing (the connector materializes
-  /// them as null or the table format's default value).
+  /// Use this mode for DWRF, ORC and Nimble files of table formats such as
+  /// Iceberg and Paimon, where a column's identity is its field id rather than
+  /// its name or position. Unlike kParquetFieldId (which reads physical Parquet
+  /// field_id metadata), this mode reads the attributes that DWRF, ORC and
+  /// Nimble writers stamp onto each schema node. The caller provides
+  /// ReaderOptions::fieldIds() describing the requested (table) schema's field
+  /// ids, aligned to fileSchema() at every row-typed level. The reader renames
+  /// the file's columns to the requested names that share their field id, so a
+  /// downstream name-based read resolves renames, reorders, deletions, and
+  /// drop/re-add-with-same-name correctly. Physical nodes without the attribute
+  /// do not match any positive requested field id and are surfaced as missing
+  /// (the connector materializes them as null or the table format's default
+  /// value).
   kFieldId,
 };
 
@@ -209,7 +213,6 @@ class SerDeOptions {
         lastColumnTakesRest(false),
         escapeChar(escape),
         isEscaped(isEscapedFlag) {}
-  ~SerDeOptions() = default;
 };
 
 struct TableParameter {
@@ -231,6 +234,15 @@ struct TableParameter {
 struct RowNumberColumnInfo {
   column_index_t insertPosition;
   std::string name;
+};
+
+/// Rows of a split to read: 'numRows' rows starting at row 'firstRow', counted
+/// from the first row in the split's byte range.
+struct SplitRowRange {
+  uint64_t firstRow{0};
+  uint64_t numRows{std::numeric_limits<uint64_t>::max()};
+
+  bool operator==(const SplitRowRange& other) const = default;
 };
 
 /// Carries format-owned reader and writer options through the common reader
@@ -380,14 +392,6 @@ class RowReaderOptions {
     requestedType_ = std::move(requestedType);
   }
 
-  const std::shared_ptr<velox::common::ScanSpec>& scanSpec() const {
-    return scanSpec_;
-  }
-
-  void setScanSpec(std::shared_ptr<velox::common::ScanSpec> scanSpec) {
-    scanSpec_ = std::move(scanSpec);
-  }
-
   folly::Executor* ioExecutor() const {
     return ioExecutor_;
   }
@@ -503,6 +507,16 @@ class RowReaderOptions {
     return skipRows_;
   }
 
+  /// Restricts reading to a range of the split's rows. Only the selective
+  /// Nimble reader supports it.
+  void setSplitRowRange(std::optional<SplitRowRange> splitRowRange) {
+    splitRowRange_ = splitRowRange;
+  }
+
+  const std::optional<SplitRowRange>& splitRowRange() const {
+    return splitRowRange_;
+  }
+
   bool preserveFlatMapsInMemory() const {
     return preserveFlatMapsInMemory_;
   }
@@ -571,14 +585,6 @@ class RowReaderOptions {
     indexEnabled_ = enabled;
   }
 
-  bool stringDecoderZeroCopy() const {
-    return stringDecoderZeroCopy_;
-  }
-
-  void setStringDecoderZeroCopy(bool stringDecoderZeroCopy) {
-    stringDecoderZeroCopy_ = stringDecoderZeroCopy;
-  }
-
   bool nimblePreserveDictionaryEncoding() const {
     return nimblePreserveDictionaryEncoding_;
   }
@@ -601,6 +607,27 @@ class RowReaderOptions {
 
   void setNimbleScanFastPath(bool value) {
     nimbleScanFastPath_ = value;
+  }
+
+  /// Returns whether Nimble index lookups without filters decode their rows
+  /// through encoding views, straight into the output, instead of through
+  /// column readers.
+  bool nimbleIndexLookupEncodingView() const {
+    return nimbleIndexLookupEncodingView_;
+  }
+
+  void setNimbleIndexLookupEncodingView(bool value) {
+    nimbleIndexLookupEncodingView_ = value;
+  }
+
+  /// Returns whether the FSST decode cache is enabled.
+  bool nimbleFsstDecodeRepeatedPayloads() const {
+    return nimbleFsstDecodeRepeatedPayloads_;
+  }
+
+  /// Enables the FSST decode cache independently of the scan fast path.
+  void setNimbleFsstDecodeRepeatedPayloads(bool value) {
+    nimbleFsstDecodeRepeatedPayloads_ = value;
   }
 
   bool lazyColumnIo() const {
@@ -644,7 +671,6 @@ class RowReaderOptions {
   ErrorTolerance errorTolerance_;
   std::shared_ptr<ColumnSelector> selector_;
   RowTypePtr requestedType_;
-  std::shared_ptr<velox::common::ScanSpec> scanSpec_{nullptr};
   std::shared_ptr<velox::common::MetadataFilter> metadataFilter_;
 
   // Node id for map column to a list of keys to be projected as a struct.
@@ -687,6 +713,7 @@ class RowReaderOptions {
   std::function<void(uint16_t)> stripeCountCallback_;
   bool eagerFirstStripeLoad_{true};
   uint64_t skipRows_{0};
+  std::optional<SplitRowRange> splitRowRange_;
 
   std::shared_ptr<UnitLoaderFactory> unitLoaderFactory_;
 
@@ -697,7 +724,6 @@ class RowReaderOptions {
   bool indexEnabled_{false};
   // Enables zero-copy string decoding in the Nimble selective reader,
   // using the non-legacy encoding path. Controlled via session property.
-  bool stringDecoderZeroCopy_{false};
   // Controls whether dictionary-encoded Nimble string columns return
   // DictionaryVector instead of FlatVector.
   bool nimblePreserveDictionaryEncoding_{false};
@@ -705,6 +731,10 @@ class RowReaderOptions {
   bool nimbleDictionaryAwareReads_{false};
   // Routes Nimble encodings through the scan fast path.
   bool nimbleScanFastPath_{false};
+  // Decodes Nimble index lookups without filters through encoding views.
+  bool nimbleIndexLookupEncodingView_{false};
+  // Reuses decoded FSST strings within each encoding read call.
+  bool nimbleFsstDecodeRepeatedPayloads_{false};
   // Defers I/O for projected columns without pushdown or remaining filters.
   bool lazyColumnIo_{false};
   folly::F14FastSet<std::string> remainingFilterColumns_;
@@ -719,8 +749,12 @@ class ReaderOptions : public io::ReaderOptions {
   static constexpr uint64_t kDefaultFilePreloadThreshold =
       1024 * 1024 * 8; // 8MB
 
-  explicit ReaderOptions(velox::memory::MemoryPool* pool)
-      : io::ReaderOptions(pool) {}
+  /// The reader, its row readers and its index readers use this ScanSpec.
+  /// A null ScanSpec selects the non-selective reader path where supported.
+  explicit ReaderOptions(
+      velox::memory::MemoryPool* pool,
+      std::shared_ptr<velox::common::ScanSpec> scanSpec)
+      : io::ReaderOptions(pool), scanSpec_(std::move(scanSpec)) {}
 
   /// Sets the format of the file, such as "rc" or "dwrf". The default is
   /// "dwrf".
@@ -784,9 +818,9 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Sets the requested (table) schema field ids for
-  /// ColumnMappingMode::kFieldId, one ParquetFieldId tree per top-level column,
+  /// ColumnMappingMode::kFieldId, one FieldId tree per top-level column,
   /// aligned to fileSchema().
-  ReaderOptions& setFieldIds(std::vector<ParquetFieldId> fieldIds) {
+  ReaderOptions& setFieldIds(std::vector<FieldId> fieldIds) {
     fieldIds_ = std::move(fieldIds);
     return *this;
   }
@@ -796,6 +830,18 @@ class ReaderOptions : public io::ReaderOptions {
   /// columnMappingMode() == kFieldId.
   ReaderOptions& setFieldIdAttributeKey(std::string key) {
     fieldIdAttributeKey_ = std::move(key);
+    return *this;
+  }
+
+  /// Sets whether, in ColumnMappingMode::kFieldId and kParquetFieldId, every
+  /// file column that the reader matches by field ID must have one, and each
+  /// ROW of fileSchema() must have a field ID per field in fieldIds(). The
+  /// columns are the top-level columns and the fields of each ROW that the
+  /// reader matches, but not array elements or map keys and values. A reader
+  /// fails on a file that breaks this instead of matching its columns by
+  /// position or name. Off by default.
+  ReaderOptions& setRequireFieldIds(bool requireFieldIds) {
+    requireFieldIds_ = requireFieldIds;
     return *this;
   }
 
@@ -839,7 +885,7 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Gets the requested schema field ids for ColumnMappingMode::kFieldId.
-  const std::vector<ParquetFieldId>& fieldIds() const {
+  const std::vector<FieldId>& fieldIds() const {
     return fieldIds_;
   }
 
@@ -848,6 +894,12 @@ class ReaderOptions : public io::ReaderOptions {
   /// columnMappingMode() == kFieldId.
   const std::string& fieldIdAttributeKey() const {
     return fieldIdAttributeKey_;
+  }
+
+  /// Gets whether matching columns by field ID requires field IDs. See
+  /// setRequireFieldIds().
+  bool requireFieldIds() const {
+    return requireFieldIds_;
   }
 
   SerDeOptions& serDeOptions() {
@@ -906,10 +958,6 @@ class ReaderOptions : public io::ReaderOptions {
     return scanSpec_;
   }
 
-  void setScanSpec(std::shared_ptr<velox::common::ScanSpec> scanSpec) {
-    scanSpec_ = std::move(scanSpec);
-  }
-
   bool selectiveNimbleReaderEnabled() const {
     return selectiveNimbleReaderEnabled_;
   }
@@ -928,6 +976,15 @@ class ReaderOptions : public io::ReaderOptions {
 
   void setNimbleDirectBufferedInputEnabled(bool value) {
     nimbleDirectBufferedInputEnabled_ = value;
+  }
+
+  /// Whether Nimble decodes file column statistics on first use.
+  bool nimbleLazyFileStats() const {
+    return nimbleLazyFileStats_;
+  }
+
+  void setNimbleLazyFileStats(bool value) {
+    nimbleLazyFileStats_ = value;
   }
 
   /// Whether to cache file metadata (footer, stripes, index) in the
@@ -997,6 +1054,18 @@ class ReaderOptions : public io::ReaderOptions {
     loadClusterIndex_ = value;
   }
 
+  /// Cluster index implementation to load. Empty selects the format's default.
+  /// A file written with a different implementation has no index under this
+  /// name, so it opens without one rather than silently reading the wrong
+  /// index. Only effective when loadClusterIndex() is also true.
+  const std::string& clusterIndexName() const {
+    return clusterIndexName_;
+  }
+
+  void setClusterIndexName(std::string value) {
+    clusterIndexName_ = std::move(value);
+  }
+
   /// Whether to eagerly preload all per-partition metadata and decode all
   /// per-partition key streams during file open. Only effective when
   /// loadClusterIndex() is also true. Implies pinning so preloaded chunks
@@ -1018,6 +1087,17 @@ class ReaderOptions : public io::ReaderOptions {
 
   void setVerifyStreamChecksums(bool value) {
     verifyStreamChecksums_ = value;
+  }
+
+  /// Whether to read the cluster index key stream of each stripe with the
+  /// stripe's streams, when the file stores its key chunks in stripes.
+  /// Currently only supported by the Nimble index projector path. Default true.
+  bool coLoadKeyStreams() const {
+    return coLoadKeyStreams_;
+  }
+
+  void setCoLoadKeyStreams(bool value) {
+    coLoadKeyStreams_ = value;
   }
 
   /// Whether to load and initialize the chunk stats during file open.
@@ -1052,9 +1132,9 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Process-wide async data cache for Nimble metadata caching. When both
-  /// fileHandle and cache are set, TabletReader creates a
-  /// CachedMetadataInput that caches decompressed footer, stripes, and
-  /// index metadata across readers on the same file.
+  /// fileHandle and cache are set and cacheMetadata() is true, TabletReader
+  /// caches decompressed footer, stripes, and index metadata across readers on
+  /// the same file, in the block cache that Nimble builds on this cache.
   cache::AsyncDataCache* cache() const {
     return cache_;
   }
@@ -1068,8 +1148,9 @@ class ReaderOptions : public io::ReaderOptions {
   uint64_t tailLocation_{std::numeric_limits<uint64_t>::max()};
   FileFormat fileFormat_{FileFormat::UNKNOWN};
   RowTypePtr fileSchema_;
-  std::vector<ParquetFieldId> fieldIds_;
+  std::vector<FieldId> fieldIds_;
   std::string fieldIdAttributeKey_;
+  bool requireFieldIds_{false};
   SerDeOptions serDeOptions_;
   std::unordered_map<std::string, std::string> properties_{};
   std::shared_ptr<FormatSpecificOptions> formatSpecificOptions_;
@@ -1085,14 +1166,17 @@ class ReaderOptions : public io::ReaderOptions {
   bool adjustTimestampToTimezone_{false};
   bool selectiveNimbleReaderEnabled_{false};
   bool nimbleDirectBufferedInputEnabled_{false};
+  bool nimbleLazyFileStats_{false};
   bool cacheMetadata_{false};
   bool pinMetadata_{false};
   bool cacheIndex_{false};
   bool pinIndex_{false};
   bool cacheData_{true};
   bool loadClusterIndex_{false};
+  std::string clusterIndexName_;
   bool preloadIndex_{false};
   bool verifyStreamChecksums_{false};
+  bool coLoadKeyStreams_{true};
   bool loadChunkStats_{true};
   bool allowEmptyFile_{false};
   const FileHandle* fileHandle_{nullptr};

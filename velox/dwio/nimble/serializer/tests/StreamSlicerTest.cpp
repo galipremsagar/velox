@@ -19,6 +19,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -937,6 +938,44 @@ TEST_P(StreamSlicerPayloadApiTest, slicesFlatMap) {
   }
 }
 
+TEST_P(StreamSlicerPayloadApiTest, slicesNullFlatMapRanges) {
+  // The in-map streams of a flat map hold one value per non-null map, so a
+  // range of null maps slices no keys.
+  auto type = ROW({{"features", MAP(INTEGER(), INTEGER())}});
+  auto features = makeMapVector(
+      {2, 0, 0, 1, 0, 1},
+      makeFlatVector<int32_t>({1, 2, 2, 1}),
+      makeFlatVector<int32_t>({10, 20, 32, 51}));
+  features->setNull(1, true);
+  features->setNull(2, true);
+  features->setNull(4, true);
+  auto input = makeRowVector({"features"}, {features});
+  auto [serialized, schema] = serialize(
+      input,
+      type,
+      /*encodingType=*/std::nullopt,
+      /*compressionOptions=*/std::nullopt,
+      /*flatMapColumns=*/{{"features", {}}});
+  auto payload = makePayload(
+      serialized, schema, {"features[1]", "features[2]"}, GetParam());
+  StreamSlicer slicer{payload.schema, pool_.get(), StreamSlicer::Options{}};
+
+  for (const auto& [offset, length] :
+       std::vector<std::pair<uint32_t, uint32_t>>{
+           {1, 2}, {4, 1}, {1, 1}, {0, 3}, {2, 3}}) {
+    SCOPED_TRACE(fmt::format("offset={} length={}", offset, length));
+    auto sliced = iobufToString(slicer.slice(payload.data, offset, length));
+    auto output = deserialize(sliced, payload.schema);
+    ASSERT_EQ(output->size(), length);
+    for (vector_size_t i = 0; i < static_cast<vector_size_t>(length); ++i) {
+      const auto row = static_cast<vector_size_t>(offset) + i;
+      EXPECT_TRUE(input->equalValueAt(output.get(), row, i))
+          << "Expected " << input->toString(row) << ", got "
+          << output->toString(i);
+    }
+  }
+}
+
 TEST_P(StreamSlicerPayloadApiTest, slicesEmptyArrayElementRange) {
   auto type = ROW({{"items", ARRAY(INTEGER())}});
   auto items =
@@ -1027,6 +1066,7 @@ TEST_P(StreamSlicerPayloadApiTest, slicesForcedIntegerEncodings) {
       {EncodingType::Constant, {10, 10, 10, 10, 10, 10, 10}},
       {EncodingType::MainlyConstant, {10, 10, 10, 20, 10, 10, 30}},
       {EncodingType::BlockBitPacking, {10, 11, 12, 13, 14, 15, 16}},
+      {EncodingType::BlockBitPackingV2, {10, 11, 12, 13, 14, 15, 16}},
       {EncodingType::PFOR, {10, 11, 12, 13, 14, 15, 16}},
       {EncodingType::SimdForBitpack, {10, 11, 12, 13, 14, 15, 16}},
       {EncodingType::Huffman, {10, 11, 10, 12, 11, 10, 13}},
@@ -1273,6 +1313,95 @@ TEST_P(StreamSlicerPayloadApiTest, slicesArrayChildRange) {
   EXPECT_EQ(values->valueAt(3), 30);
 }
 
+TEST_P(StreamSlicerPayloadApiTest, slicesArraysWithRunLengthOffsets) {
+  // Forcing an encoding also forces it on the array lengths stream, so these
+  // cases slice through the RLE and Constant offsets paths, with ranges that
+  // start and end inside a run, on a run boundary, and at the stream ends.
+  auto type = ROW({{"items", ARRAY(INTEGER())}});
+  const std::vector<std::pair<EncodingType, std::vector<vector_size_t>>> cases{
+      {EncodingType::RLE, {2, 2, 2, 0, 0, 3, 3, 1}},
+      {EncodingType::Constant, {2, 2, 2, 2, 2, 2, 2, 2}},
+  };
+  for (const auto& [encodingType, sizes] : cases) {
+    SCOPED_TRACE(toString(encodingType));
+    const auto numElements = std::accumulate(sizes.begin(), sizes.end(), 0);
+    std::vector<int32_t> elements(numElements);
+    std::iota(elements.begin(), elements.end(), 100);
+    auto input = makeRowVector(
+        {"items"}, {makeArrayVector(sizes, makeFlatVector<int32_t>(elements))});
+    auto [serialized, schema] = serialize(
+        input, type, encodingType, /*compressionOptions=*/std::nullopt);
+    auto payload = makePayload(serialized, schema, {"items"}, GetParam());
+    StreamSlicer slicer{payload.schema, pool_.get(), StreamSlicer::Options{}};
+
+    const auto numRows = static_cast<uint32_t>(sizes.size());
+    for (uint32_t offset = 0; offset < numRows; ++offset) {
+      for (uint32_t length = 1; offset + length <= numRows; ++length) {
+        SCOPED_TRACE(fmt::format("offset {} length {}", offset, length));
+        auto output = deserialize(
+            iobufToString(slicer.slice(payload.data, offset, length)),
+            payload.schema);
+        ASSERT_EQ(output->size(), length);
+        for (uint32_t i = 0; i < length; ++i) {
+          EXPECT_TRUE(input->equalValueAt(output.get(), offset + i, i))
+              << "Expected "
+              << input->toString(static_cast<vector_size_t>(offset + i))
+              << ", got " << output->toString(static_cast<vector_size_t>(i));
+        }
+      }
+    }
+  }
+}
+
+TEST_P(StreamSlicerPayloadApiTest, slicesSlicedPayload) {
+  // A partial stripe that a row limit slices again. The first slice cuts RLE
+  // runs and BlockBitPacking blocks, so it leaves the id and the array lengths
+  // streams as SliceEncodings, which the second slice reads.
+  auto type = ROW({{"id", INTEGER()}, {"items", ARRAY(INTEGER())}});
+  const std::vector<int32_t> ids{10, 10, 10, 20, 20, 20, 30, 30, 30, 40};
+  const std::vector<vector_size_t> sizes{2, 2, 2, 0, 0, 3, 3, 3, 1, 1};
+  const auto numElements = std::accumulate(sizes.begin(), sizes.end(), 0);
+  std::vector<int32_t> elements(numElements);
+  std::iota(elements.begin(), elements.end(), 100);
+  auto input = makeRowVector(
+      {"id", "items"},
+      {makeFlatVector<int32_t>(ids),
+       makeArrayVector(sizes, makeFlatVector<int32_t>(elements))});
+  constexpr uint32_t kOffset{1};
+  constexpr uint32_t kLength{8};
+
+  for (const auto encodingType :
+       {EncodingType::RLE,
+        EncodingType::BlockBitPacking,
+        EncodingType::BlockBitPackingV2}) {
+    SCOPED_TRACE(toString(encodingType));
+    auto [serialized, schema] = serialize(
+        input, type, encodingType, /*compressionOptions=*/std::nullopt);
+    auto payload = makePayload(serialized, schema, {"id", "items"}, GetParam());
+    StreamSlicer slicer{payload.schema, pool_.get(), StreamSlicer::Options{}};
+    const auto sliced =
+        iobufToString(slicer.slice(payload.data, kOffset, kLength));
+
+    for (uint32_t offset = 0; offset < kLength; ++offset) {
+      for (uint32_t length = 1; offset + length <= kLength; ++length) {
+        SCOPED_TRACE(fmt::format("offset {} length {}", offset, length));
+        auto output = deserialize(
+            iobufToString(slicer.slice(sliced, offset, length)),
+            payload.schema);
+        ASSERT_EQ(output->size(), length);
+        for (uint32_t i = 0; i < length; ++i) {
+          EXPECT_TRUE(
+              input->equalValueAt(output.get(), kOffset + offset + i, i))
+              << "Expected "
+              << input->toString(
+                     static_cast<vector_size_t>(kOffset + offset + i))
+              << ", got " << output->toString(static_cast<vector_size_t>(i));
+        }
+      }
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AcceptedPayload,
     StreamSlicerPayloadApiTest,
@@ -1302,10 +1431,13 @@ TEST_F(StreamSlicerTest, hybridFlatMapRequiresWholeBatch) {
           {1, 1},
           makeFlatVector<int32_t>({1, 1}),
           makeFlatVector<int64_t>({10, 20}))});
-  HybridFlatMap hybridMap;
-  hybridMap.groups = {
-      {.groupId = 0, .groupKeys = {"1"}},
-      {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}},
+  HybridFlatMap hybridMap{
+      ScalarKind::Int32,
+      {
+          {.groupId = 0, .groupKeys = {"1"}},
+          {.groupId = HybridFlatMap::kDefaultGroupId, .groupKeys = {}},
+      },
+      HybridFlatMap::KeyPresenceMode::kBitmap,
   };
   Serializer serializer{
       SerializerOptions{
@@ -1316,8 +1448,8 @@ TEST_F(StreamSlicerTest, hybridFlatMapRequiresWholeBatch) {
       pool_.get()};
   const std::string serialized{
       serializer.serialize(input, OrderedRanges::of(0, input->size()))};
-  const auto schema =
-      SchemaReader::getSchema(serializer.schemaBuilder().schemaNodes());
+  const auto schema = SchemaReader::getSchema(
+      serializer.schemaBuilder().schemaNodes(), pool_.get());
 
   StreamSlicer slicer{schema, pool_.get(), StreamSlicer::Options{}};
   EXPECT_EQ(
@@ -1328,13 +1460,14 @@ TEST_F(StreamSlicerTest, hybridFlatMapRequiresWholeBatch) {
       "StreamSlicer cannot row-slice key-major Hybrid FlatMap streams.");
 }
 
-TEST_F(StreamSlicerTest, rejectsLegacyFormats) {
+TEST_F(StreamSlicerTest, rejectsUnsupportedFormats) {
   auto type = ROW({{"id", INTEGER()}});
   auto input = makeRowVector({"id"}, {makeFlatVector<int32_t>({1})});
   auto [_, schema] = serialize(input, type);
   for (const auto version :
        {SerializationVersion::kLegacyCompact,
-        SerializationVersion::kLegacySerialization}) {
+        SerializationVersion::kLegacySerialization,
+        SerializationVersion::kBlob}) {
     SCOPED_TRACE(toString(version));
     StreamSlicer slicer{
         schema,

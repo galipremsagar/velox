@@ -24,12 +24,14 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <glog/logging.h>
 
 #include <folly/ExceptionWrapper.h>
+#include <folly/ScopeGuard.h>
 #include <folly/Try.h>
 #include <folly/coro/AsyncScope.h>
 #include <folly/coro/Baton.h>
@@ -46,25 +48,79 @@
 
 namespace facebook::nimble::detail {
 
-// Prefetches contiguous stripe batches within the configured stripe limit.
+namespace {
+
+// Reads the keys of the selected rows of one stripe from the key cursor of the
+// scan, which then reads on from the first row of the next stripe.
+class StripeKeyCursor final : public index::KeyCursor {
+ public:
+  StripeKeyCursor(index::KeyCursor* scanKeyCursor, uint32_t numRows)
+      : scanKeyCursor_{velox::checkedNotNull(scanKeyCursor)},
+        numRemaining_{numRows} {}
+
+  bool hasNext() const override {
+    return numRemaining_ > 0 && scanKeyCursor_->hasNext();
+  }
+
+  std::string_view next() override {
+    NIMBLE_CHECK_GT(numRemaining_, 0, "The stripe has no more keys");
+    const auto key = scanKeyCursor_->next();
+    --numRemaining_;
+    return key;
+  }
+
+  void next(
+      size_t maxKeys,
+      std::vector<std::string_view>& keys,
+      const BufferAllocator& bufferAllocator) override {
+    const auto numKeys = keys.size();
+    scanKeyCursor_->next(
+        std::min<size_t>(maxKeys, numRemaining_), keys, bufferAllocator);
+    numRemaining_ -= static_cast<uint32_t>(keys.size() - numKeys);
+  }
+
+  void skip(size_t numKeys) override {
+    const auto numSkipped =
+        static_cast<uint32_t>(std::min<size_t>(numKeys, numRemaining_));
+    scanKeyCursor_->skip(numSkipped);
+    numRemaining_ -= numSkipped;
+  }
+
+  // Returns the number of keys of the stripe that were not read.
+  uint32_t numRemaining() const {
+    return numRemaining_;
+  }
+
+ private:
+  index::KeyCursor* const scanKeyCursor_;
+  uint32_t numRemaining_;
+};
+
+} // namespace
+
+// Loads encoded streams in contiguous stripe batches within the configured
+// stripe limit. The consumer materializes them.
 class ScanPrefetcher {
  public:
   using ProjectorPtr = IndexScanCursor::ProjectorPtr;
 
-  // Starts prefetching the stripes selected for the active scan.
+  // Starts prefetching the stripes selected for the active scan, in batches of
+  // 'maxPrefetchStripes' / 'numPrefetchBatches' stripes. The cursor checks
+  // that 'numPrefetchBatches' is positive.
   ScanPrefetcher(
       ProjectorPtr projector,
-      uint32_t stripeOffset,
-      uint32_t numStripes,
+      std::vector<StripeSelection> selections,
       folly::Executor::KeepAlive<> prefetchExecutor,
-      uint32_t maxPrefetchStripes)
+      uint32_t maxPrefetchStripes,
+      uint32_t numPrefetchBatches)
       : projector_{std::move(projector)},
-        stripeOffset_{stripeOffset},
-        numStripes_{numStripes},
+        selections_{std::move(selections)},
         prefetchExecutor_{std::move(prefetchExecutor)},
         maxPrefetchStripes_{maxPrefetchStripes},
-        maxBatchStripes_{std::max<uint32_t>(1, maxPrefetchStripes / 2)} {
+        maxBatchStripes_{
+            std::max<uint32_t>(1, maxPrefetchStripes / numPrefetchBatches)} {
     NIMBLE_CHECK_GT(maxPrefetchStripes_, 0);
+    NIMBLE_CHECK(!selections_.empty(), "No stripes are selected to prefetch");
   }
 
   ScanPrefetcher(const ScanPrefetcher&) = delete;
@@ -94,8 +150,32 @@ class ScanPrefetcher {
     prefetchScope_.add(folly::coro::co_withExecutor(prefetchExecutor_, run()));
   }
 
-  // Waits for and returns the next queued stripe's streams.
-  folly::coro::Task<ProjectedStripe> co_nextStripe() {
+  // Waits for the next queued stripe, which is 'stripeIndex', and returns its
+  // encoded streams for the consumer to materialize. A stripe leaves the queue
+  // when the consumer takes it, so a request for a stripe that the consumer
+  // took before, as in a retry of a stripe that failed, fails at once rather
+  // than waiting for a stripe that never loads.
+  folly::coro::Task<ProjectedStripe> co_nextStripe(uint32_t stripeIndex) {
+    NIMBLE_USER_CHECK_LT(
+        numReturnedStripes_,
+        selections_.size(),
+        "Reset or seek before reading again after a prefetched stripe fails");
+    NIMBLE_USER_CHECK_EQ(
+        selections_[numReturnedStripes_].stripeIndex,
+        stripeIndex,
+        "Reset or seek before reading again after a prefetched stripe fails");
+    auto stripe = co_await co_dequeueStripe();
+    NIMBLE_CHECK_EQ(
+        stripe.selection.stripeIndex,
+        stripeIndex,
+        "Loaded stripe index does not match the selected stripe");
+    ++numReturnedStripes_;
+    co_return std::move(stripe);
+  }
+
+ private:
+  // Waits for and returns the next queued stripe.
+  folly::coro::Task<ProjectedStripe> co_dequeueStripe() {
     checkLoadError();
     if (currentBatchStripe_ == currentBatch_.size()) {
       folly::Try<std::vector<ProjectedStripe>> stripesOr;
@@ -115,7 +195,6 @@ class ScanPrefetcher {
     co_return std::move(stripe);
   }
 
- private:
   // Makes consumer retries fail promptly after a terminal load failure.
   void checkLoadError() const {
     if (loadError_) {
@@ -145,7 +224,8 @@ class ScanPrefetcher {
     }
   }
 
-  // Releases the batch after its last stripe is dequeued or its load fails.
+  // Releases a batch's slots after its last stripe is dequeued or loading
+  // stops.
   void releaseReservation(uint32_t numStripes) {
     if (numStripes == 0) {
       return;
@@ -156,59 +236,62 @@ class ScanPrefetcher {
     prefetchBaton_.post();
   }
 
-  // Loads consecutive full stripes and enqueues them for the consumer.
+  // Loads encoded stripe batches for the consumer to materialize.
   folly::coro::Task<void> run() {
-    while (nextStripeOffset_ < numStripes_ &&
+    // Stripes reserved for a batch that the consumer has not received, which
+    // the producer releases when it stops.
+    uint32_t reservedStripes{0};
+    while (nextStripeOffset_ < selections_.size() &&
            !stopped_.load(std::memory_order_acquire)) {
-      uint32_t reservedStripes{0};
       std::vector<ProjectedStripe> stripeStreams;
       try {
-        const auto numStripes =
-            std::min(maxBatchStripes_, numStripes_ - nextStripeOffset_);
+        const auto numStripes = std::min<uint32_t>(
+            maxBatchStripes_,
+            static_cast<uint32_t>(selections_.size() - nextStripeOffset_));
         NIMBLE_CHECK_GT(numStripes, 0);
         reservedStripes = co_await acquireReservation(numStripes);
         velox::common::testutil::TestValue::adjust(
             "facebook::nimble::ScanPrefetcher::run::afterReservation",
             &stopped_);
         if (reservedStripes == 0 || stopped_.load(std::memory_order_acquire)) {
-          releaseReservation(reservedStripes);
-          co_return;
+          break;
         }
         velox::common::testutil::TestValue::adjust(
             "facebook::nimble::ScanPrefetcher::run::beforeLoad", &stopped_);
         if (stopped_.load(std::memory_order_acquire)) {
           // The consumer can be destroyed before queued cancellation starts.
-          releaseReservation(reservedStripes);
-          co_return;
+          break;
         }
-        stripeStreams = projector_->loadStripeStreams(
-            stripeOffset_ + nextStripeOffset_, reservedStripes);
+        const auto firstStripe =
+            selections_.front().stripeIndex + nextStripeOffset_;
+        stripeStreams =
+            projector_->loadStripeStreams(firstStripe, reservedStripes);
         NIMBLE_CHECK_EQ(stripeStreams.size(), reservedStripes);
       } catch (...) {
-        releaseReservation(reservedStripes);
         loadedStripes_.enqueue(
             folly::Try<std::vector<ProjectedStripe>>{
                 folly::exception_wrapper{std::current_exception()}});
-        co_return;
+        break;
       }
+      nextStripeOffset_ += reservedStripes;
+      reservedStripes = 0;
       loadedStripes_.enqueue(
           folly::Try<std::vector<ProjectedStripe>>{std::move(stripeStreams)});
-      nextStripeOffset_ += reservedStripes;
     }
+    releaseReservation(reservedStripes);
   }
 
   // Keeps projector resources alive through detached producer cleanup.
   const ProjectorPtr projector_;
-  // First source stripe selected by the consumer's active scan.
-  const uint32_t stripeOffset_;
-  // Total source stripes selected for the active scan.
-  const uint32_t numStripes_;
+  // The stripes selected by the consumer's active scan, which are consecutive.
+  const std::vector<StripeSelection> selections_;
   // Keeps the background executor alive while this producer is active.
   const folly::Executor::KeepAlive<> prefetchExecutor_;
   // Maximum stripe streams queued ahead of the consumer.
   // TODO: Add a limit on projected stripe bytes.
   const uint32_t maxPrefetchStripes_;
-  // Targets two batches so loading can overlap consumption.
+  // Stripes that one batch loads in one read. With two or more batches,
+  // loading can overlap consumption.
   const uint32_t maxBatchStripes_;
   // First selected stripe that the producer has not loaded yet.
   uint32_t nextStripeOffset_{0};
@@ -223,7 +306,10 @@ class ScanPrefetcher {
   std::vector<ProjectedStripe> currentBatch_;
   // Next stripe to return from the consumer's current batch.
   size_t currentBatchStripe_{0};
-  // Retains the terminal producer failure for serialized consumer calls.
+  // Selected stripes returned to the consumer, which is the offset of the next
+  // one in 'selections_'.
+  size_t numReturnedStripes_{0};
+  // Retains producer failures, including cancellation, across consumer retries.
   folly::exception_wrapper loadError_;
   // Ensures the producer is scheduled only once.
   std::atomic_bool prefetchStarted_{false};
@@ -237,20 +323,52 @@ class ScanPrefetcher {
   folly::coro::CancellableAsyncScope prefetchScope_;
 };
 
+IndexScanCursor::StripeMaterializer::Entries::Entries(
+    folly::IOBufFactory& iobufFactory) {
+  keyStorage.setIOBufFactory(&iobufFactory);
+  valueStorage.setIOBufFactory(&iobufFactory);
+}
+
 std::shared_ptr<IndexScanCursor> IndexScanCursor::create(
     std::unique_ptr<NimbleIndexProjector> projector,
+    std::shared_ptr<StripeMaterializer> materializer,
     const NimbleIterator::Options& options) {
-  return std::shared_ptr<IndexScanCursor>{
-      new IndexScanCursor{std::move(projector), options}};
+  return std::shared_ptr<IndexScanCursor>{new IndexScanCursor{
+      std::move(projector), std::move(materializer), options}};
+}
+
+Encoding::Options IndexScanCursor::encodingOptions(
+    const NimbleIndexProjector& projector,
+    bool cacheEncodingView,
+    velox::BufferPool* bufferPool) {
+  return Encoding::Options{
+      .useVarintRowCount = projector.properties().compactRowCountEncoding(),
+      .bufferPool = bufferPool,
+      .cacheEncodingView = cacheEncodingView,
+  };
 }
 
 IndexScanCursor::IndexScanCursor(
     std::unique_ptr<NimbleIndexProjector> projector,
+    std::shared_ptr<StripeMaterializer> materializer,
     const NimbleIterator::Options& options)
     : projector_{velox::checkedNotNull(std::move(projector))},
       prefetchExecutor_{options.prefetchExecutor},
+      // A get reads the rows of one key, which a prefetch would not speed up,
+      // and reads the stripe that the materializer holds without loading it;
+      // canPrefetch() checks forGet_ dynamically so setForGet() takes effect.
       maxPrefetchStripes_{options.maxPrefetchStripes},
-      cacheEncodingView_{options.cacheEncodingView} {
+      numPrefetchBatches_{options.numPrefetchBatches},
+      stripeMaterializer_{velox::checkedNotNull(std::move(materializer))},
+      forGet_{options.forGet},
+      progressiveDecode_{options.progressiveDecode} {
+  NIMBLE_USER_CHECK_GT(
+      numPrefetchBatches_, 0, "Prefetch batch count must be positive");
+  if (forGet_) {
+    NIMBLE_USER_CHECK(
+        !progressiveDecode_,
+        "Progressive decode applies only to non-get iterators");
+  }
   NIMBLE_CHECK_LE(projector_->numRows(), std::numeric_limits<uint32_t>::max());
   projector_->setTimingEnabled(options.collectTimings);
 }
@@ -290,16 +408,57 @@ IndexScanCursor::~IndexScanCursor() {
 std::optional<RowRange> IndexScanCursor::seek(
     const velox::serializer::EncodedKeyBounds& bounds) {
   reset();
-  setStripeSelections(projector_->lookup(bounds));
+  auto selections = projector_->coLoadKeyStreams()
+      ? coLoadLookup(bounds)
+      : projector_->lookup(bounds, /*keyChunk=*/std::nullopt, keyCursor_);
+  setStripeSelections(std::move(selections));
   startPrefetch();
+  maybeSetProgressiveSeek(bounds);
   return range_;
 }
 
-std::optional<RowRange> IndexScanCursor::seek(std::string encodedKey) {
-  reset();
-  setStripeSelections(projector_->lookup(std::move(encodedKey)));
-  startPrefetch();
-  return range_;
+std::vector<StripeSelection> IndexScanCursor::coLoadLookup(
+    const velox::serializer::EncodedKeyBounds& bounds) {
+  const auto stripes = projector_->lookupStripes(bounds);
+  if (stripes.empty()) {
+    return {};
+  }
+  ProjectedStripe stripe;
+  const auto* loadedStripe =
+      stripeMaterializer_->loadedStripe(stripes.startStripe);
+  if (loadedStripe != nullptr) {
+    // The lookup needs only the key chunk of the stripe that the materializer
+    // holds, and the scan reads the stripe from the materializer.
+    stripe.keyChunk = loadedStripe->keyChunk;
+  } else {
+    auto loadStripes =
+        projector_->loadStripeStreams(stripes.startStripe, /*numStripes=*/1);
+    NIMBLE_CHECK_EQ(loadStripes.size(), 1);
+    stripe = std::move(loadStripes[0]);
+  }
+  NIMBLE_CHECK(
+      stripe.keyChunk.has_value(),
+      "A co-loaded stripe must come with its key chunk");
+  auto selections = projector_->lookup(bounds, stripe.keyChunk, keyCursor_);
+  if (selections.empty()) {
+    // No row has a key in the bounds, as when a key is missing, so no row
+    // comes from a stripe that the seek loaded.
+    if (loadedStripe == nullptr) {
+      ++numSkippedStripes_;
+    }
+    return selections;
+  }
+  // The selections can span several stripes, and start with the stripe that
+  // came with its key chunk.
+  NIMBLE_CHECK_EQ(
+      selections.front().stripeIndex,
+      stripes.startStripe,
+      "The selections must start with the first stripe of the bounds");
+  // co_nextStripe() reads a stripe that the materializer holds from it.
+  if (loadedStripe == nullptr) {
+    loadedStripe_ = std::move(stripe);
+  }
+  return selections;
 }
 
 std::optional<RowRange> IndexScanCursor::seekToFirst() {
@@ -316,9 +475,56 @@ void IndexScanCursor::reset() {
   if (scanPrefetcher_ != nullptr) {
     folly::coro::blockingWait(co_resetPrefetch());
   }
+
+  // An unfinished progressive slice leaves the materializer holding the first
+  // stripe. Release it so that only a get iterator holds a stripe, since a
+  // scan may prefetch or load that stripe again.
+  if (progressiveRowOffset_ > 0) {
+    stripeMaterializer_->releaseStripe();
+  }
   range_.reset();
   stripeSelections_.clear();
+  keyCursor_.reset();
+  loadedStripe_.reset();
   stripeOffset_ = 0;
+  progressiveSeek_ = false;
+  progressiveRowOffset_ = 0;
+}
+
+void IndexScanCursor::setVerifyStreamChecksums(bool verifyStreamChecksums) {
+  NIMBLE_USER_CHECK(
+      stripeSelections_.empty(),
+      "Stream checksum verification must not change during a scan");
+  projector_->setVerifyStreamChecksums(verifyStreamChecksums);
+}
+
+void IndexScanCursor::setForGet(bool forGet) {
+  NIMBLE_USER_CHECK(
+      stripeSelections_.empty(),
+      "Point-lookup mode must not change during a scan");
+  forGet_ = forGet;
+  if (forGet_) {
+    progressiveDecode_ = false;
+  }
+}
+
+void IndexScanCursor::setProgressiveDecode(bool progressiveDecode) {
+  NIMBLE_USER_CHECK(
+      stripeSelections_.empty(),
+      "Progressive decode mode must not change during a scan");
+  if (progressiveDecode) {
+    NIMBLE_USER_CHECK(
+        !forGet_, "Progressive decode applies only to non-get iterators");
+  }
+  progressiveDecode_ = progressiveDecode;
+}
+
+void IndexScanCursor::maybeSetProgressiveSeek(
+    const velox::serializer::EncodedKeyBounds& bounds) {
+  progressiveSeek_ = progressiveDecode_ && !forGet_ &&
+      !bounds.upperKey.has_value() && !stripeSelections_.empty() &&
+      scanPrefetcher_ == nullptr;
+  progressiveRowOffset_ = 0;
 }
 
 void IndexScanCursor::setStripeSelections(
@@ -349,80 +555,133 @@ void IndexScanCursor::setStripeSelections(
   stripeSelections_ = std::move(selections);
 }
 
-std::shared_ptr<const Type> IndexScanCursor::projectedNimbleType() const {
-  return projector_->projectedNimbleType();
-}
-
-Encoding::Options IndexScanCursor::encodingOptions(
-    velox::BufferPool* bufferPool) const {
-  return Encoding::Options{
-      .useVarintRowCount = projector_->properties().compactRowCountEncoding(),
-      .bufferPool = bufferPool,
-      .cacheEncodingView = cacheEncodingView_,
-  };
-}
-
-std::unique_ptr<index::KeyCursor> IndexScanCursor::keyCursor(
-    uint32_t row) const {
+const StripeSelection& IndexScanCursor::selectStripe(uint32_t row) const {
   NIMBLE_CHECK(range_.has_value(), "No index scan is active");
   NIMBLE_CHECK(
       range_->contains(row),
       "Row is outside the active scan: row {}, range {}",
       row,
       range_->toString());
-  return projector_->clusterIndex().keyCursor(RowRange{row, range_->endRow});
-}
-
-folly::coro::Task<ProjectedStripe> IndexScanCursor::co_nextStripe(
-    uint32_t row) {
-  NIMBLE_CHECK(range_.has_value(), "No index scan is active");
-  NIMBLE_CHECK(
-      range_->contains(row),
-      "Row is outside the active scan: row {}, range {}",
-      row,
-      range_->toString());
-  while (stripeOffset_ < stripeSelections_.size()) {
-    const auto& selection = stripeSelections_[stripeOffset_];
-    if (row < selection.selectedRowRange().endRow) {
-      break;
-    }
-    ++stripeOffset_;
-  }
   NIMBLE_CHECK_LT(
       stripeOffset_, stripeSelections_.size(), "No selected stripes remain");
   const auto& selection = stripeSelections_[stripeOffset_];
-  NIMBLE_CHECK(
-      selection.contains(row),
-      "Row is outside the selected stripe: row {}, selection {}",
+  NIMBLE_CHECK_EQ(
       row,
-      selection);
-  ProjectedStripe stripeStreams;
-  if (scanPrefetcher_ == nullptr) {
+      selection.selectedRowRange().startRow + progressiveRowOffset_,
+      "Row is not the first selected row of the next stripe");
+  return selection;
+}
+
+folly::coro::Task<std::unique_ptr<IndexScanCursor::StripeMaterializer::Entries>>
+IndexScanCursor::co_nextStripe(uint32_t row) {
+  const auto& selection = selectStripe(row);
+  ProjectedStripe stripe;
+  if (const auto* loadedStripe =
+          stripeMaterializer_->loadedStripe(selection.stripeIndex)) {
+    // The materializer decodes the selected rows from the streams that it
+    // holds, so the stripe comes without streams, which would bind its reader
+    // to them again.
+    NIMBLE_CHECK_NULL(
+        scanPrefetcher_, "A cursor that prefetches must load every stripe");
+    NIMBLE_CHECK(
+        !loadedStripe_.has_value(),
+        "A seek must not load a stripe that the materializer holds");
+    stripe.selection = selection;
+    stripe.keyChunk = loadedStripe->keyChunk;
+  } else if (loadedStripe_.has_value()) {
+    // The seek loaded the first selected stripe, which the prefetch skips.
+    NIMBLE_CHECK_EQ(
+        loadedStripe_->selection.stripeIndex,
+        selection.stripeIndex,
+        "Loaded stripe index does not match the selected stripe");
+    stripe = std::move(loadedStripe_.value());
+    loadedStripe_.reset();
+  } else if (scanPrefetcher_ != nullptr) {
+    stripe = co_await scanPrefetcher_->co_nextStripe(selection.stripeIndex);
+  } else {
     auto stripes =
         projector_->loadStripeStreams(selection.stripeIndex, /*numStripes=*/1);
     NIMBLE_CHECK_EQ(stripes.size(), 1);
-    stripeStreams = std::move(stripes.at(0));
-  } else {
-    // Discard loaded stripes skipped by row iteration.
-    while (true) {
-      stripeStreams = co_await scanPrefetcher_->co_nextStripe();
-      if (stripeStreams.selection.stripeIndex >= selection.stripeIndex) {
-        break;
-      }
-      ++numSkippedStripes_;
-    }
+    stripe = std::move(stripes.at(0));
   }
 
-  auto& loadedSelection = stripeStreams.selection;
-  NIMBLE_CHECK_EQ(
-      loadedSelection.stripeIndex,
-      selection.stripeIndex,
-      "Loaded stripe index does not match the selected stripe");
-  loadedSelection.rowRange =
-      RowRange{row - selection.startRow, selection.rowRange.endRow};
-  numOutputRows_ += loadedSelection.rowRange.numRows();
-  ++stripeOffset_;
-  co_return stripeStreams;
+  // Cumulative progressive slice boundaries: 1, 2, 16, 64 (1 + 1 + 14 + 48),
+  // then the remaining rows of the stripe.
+  static constexpr uint32_t kMaxProgressiveSliceRows{48};
+  const auto totalRows = selection.rowRange.numRows();
+  const auto remainingRows = totalRows - progressiveRowOffset_;
+  uint32_t sliceRows = remainingRows;
+  if (progressiveSeek_ && stripeOffset_ == 0 && totalRows > 8 &&
+      remainingRows > 1) {
+    if (progressiveRowOffset_ == 0) {
+      sliceRows = 1;
+    } else if (progressiveRowOffset_ == 1) {
+      sliceRows = 1;
+    } else if (progressiveRowOffset_ == 2) {
+      sliceRows = std::min<uint32_t>(14, remainingRows);
+    } else if (progressiveRowOffset_ == 16) {
+      sliceRows = std::min<uint32_t>(kMaxProgressiveSliceRows, remainingRows);
+    }
+  }
+  const bool isFinalSlice = (sliceRows == remainingRows);
+
+  stripe.selection.rowRange = RowRange{
+      selection.rowRange.startRow + progressiveRowOffset_,
+      selection.rowRange.startRow + progressiveRowOffset_ + sliceRows};
+  auto* scanKeyCursor = (keyCursor_ != nullptr && progressiveRowOffset_ > 0)
+      ? keyCursor_.get()
+      : ensureKeyCursor(selection, stripe.keyChunk);
+  StripeKeyCursor stripeKeyCursor{scanKeyCursor, sliceRows};
+
+  // A failed stripe or slice can stop the key cursor at any row, so a retry
+  // starts a fresh key cursor at selectedRowRange().startRow +
+  // progressiveRowOffset_ without rewinding already-returned slices.
+  auto resetKeyCursor = folly::makeGuard([this] { keyCursor_.reset(); });
+  auto entries = co_await stripeMaterializer_->materialize(
+      std::move(stripe), !isFinalSlice, stripeKeyCursor);
+  if (!isFinalSlice) {
+    // Advance past any keys left unread by the materializer so the reused
+    // key cursor stays aligned with the next progressive slice.
+    stripeKeyCursor.skip(stripeKeyCursor.numRemaining());
+    progressiveRowOffset_ += sliceRows;
+  } else {
+    progressiveRowOffset_ = 0;
+    progressiveSeek_ = false;
+    if (stripeOffset_ + 1 == stripeSelections_.size()) {
+      // The last stripe releases the key chunk that the key cursor holds.
+      keyCursor_.reset();
+    } else {
+      velox::common::testutil::TestValue::adjust(
+          "facebook::nimble::IndexScanCursor::co_nextStripe::beforeKeySkip",
+          this);
+
+      // Moves the key cursor of the scan past the keys that the materializer
+      // left unread, to the first row of the next stripe.
+      stripeKeyCursor.skip(stripeKeyCursor.numRemaining());
+    }
+    ++stripeOffset_;
+  }
+  resetKeyCursor.dismiss();
+  numOutputRows_ += sliceRows;
+  co_return entries;
+}
+
+index::KeyCursor* IndexScanCursor::ensureKeyCursor(
+    const StripeSelection& selection,
+    const std::optional<index::ClusterIndexBase::KeyChunk>& keyChunk) {
+  const auto baseSelectedRows = selection.selectedRowRange();
+  const RowRange selectedRows{
+      baseSelectedRows.startRow + progressiveRowOffset_,
+      baseSelectedRows.endRow};
+  if (keyChunk.has_value()) {
+    if (keyCursor_ == nullptr || stripeOffset_ > 0) {
+      keyCursor_ = projector_->clusterIndex().keyCursor(selectedRows, keyChunk);
+    }
+  } else if (keyCursor_ == nullptr) {
+    keyCursor_ = projector_->clusterIndex().keyCursor(
+        RowRange{selectedRows.startRow, range_->endRow});
+  }
+  return keyCursor_.get();
 }
 
 void IndexScanCursor::startPrefetch() {
@@ -430,17 +689,26 @@ void IndexScanCursor::startPrefetch() {
   if (!canPrefetch()) {
     return;
   }
+  // A co-load seek keeps the first selected stripe in 'loadedStripe_', which
+  // the scan reads first, so the prefetch loads the stripes after it.
+  const auto numLoadedStripes = loadedStripe_.has_value() ? 1 : 0;
   scanPrefetcher_ = std::make_shared<ScanPrefetcher>(
       projector_,
-      stripeSelections_.front().stripeIndex,
-      static_cast<uint32_t>(stripeSelections_.size()),
+      std::vector<StripeSelection>{
+          stripeSelections_.begin() + numLoadedStripes,
+          stripeSelections_.end()},
       prefetchExecutor_,
-      maxPrefetchStripes_);
+      maxPrefetchStripes_,
+      numPrefetchBatches_);
   scanPrefetcher_->start();
 }
 
 bool IndexScanCursor::canPrefetch() const {
-  return !stripeSelections_.empty() && prefetchExecutor_ &&
+  if (forGet_) {
+    return false;
+  }
+  const size_t numLoadedStripes = loadedStripe_.has_value() ? 1 : 0;
+  return stripeSelections_.size() > numLoadedStripes && prefetchExecutor_ &&
       maxPrefetchStripes_ > 0;
 }
 
@@ -459,12 +727,13 @@ NimbleIterator::Stats IndexScanCursor::stats() const {
   const auto projectorStats = projector_->stats();
   return {
       .numReadStripes = projectorStats.numReadStripes,
-      .numSkippedStripes = numSkippedStripes_,
       .numSlicedStripes = projectorStats.numSlicedStripes,
       .numReadRows = projectorStats.numReadRows,
       .numOutputRows = numOutputRows_,
       .numOutputBytes = projectorStats.numOutputBytes,
       .numPlannedBytes = projectorStats.numPlannedBytes,
+      .numKeyStreamCoLoads = projectorStats.numKeyStreamCoLoads,
+      .numSkippedStripes = numSkippedStripes_,
       .lookupTiming = projectorStats.lookupTiming,
       .prepareTiming = projectorStats.prepareTiming,
       .scanTiming = projectorStats.scanTiming,

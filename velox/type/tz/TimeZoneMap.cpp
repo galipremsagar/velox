@@ -506,6 +506,10 @@ TimeZone::milliseconds TimeZone::to_local(
 
 TimeZone::seconds TimeZone::correct_nonexistent_time(
     TimeZone::seconds timestamp) const {
+  // For a time point outside the supported range, evaluating the DST rules of
+  // the zone can run without end.
+  validateRange(date::sys_time<seconds>{timestamp});
+
   // If this is an offset time zone.
   if (tz_ == nullptr) {
     return timestamp;
@@ -531,6 +535,10 @@ TimeZone::seconds TimeZone::toLocalChecked(TimeZone::seconds timestamp) const {
     // VeloxRuntimeError to avoid it being suppressed by TRY().
     VELOX_FAIL_UNSUPPORTED_INPUT_UNCATCHABLE(error.what());
   }
+}
+
+TimeZone::seconds TimeZone::utcOffset(TimeZone::seconds timestamp) const {
+  return toLocalChecked(timestamp) - timestamp;
 }
 
 TimeZone::seconds TimeZone::toSysChecked(TimeZone::seconds timestamp) const {

@@ -24,6 +24,9 @@ add_executable(
   HashTableTest.cpp
   HashTestUtil.cpp
   AtomicTest.cu
+  IntSetTest.cu
+  ScanTest.cu
+  StringFunctionsTest.cu
 )
 
 add_test(velox_wave_common_test velox_wave_common_test)

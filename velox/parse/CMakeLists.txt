@@ -13,27 +13,17 @@
 # limitations under the License.
 velox_add_library(
   velox_parse_expression
-  ExprRewriter.cpp
   Expressions.cpp
   SqlExpressionsParser.cpp
   HEADERS
-  ExprRewriter.h
   Expressions.h
   IExpr.h
   SqlExpressionsParser.h
   TypeResolver.h
 )
-velox_link_libraries(velox_parse_expression velox_type velox_parse_utils velox_expression)
+velox_link_libraries(velox_parse_expression velox_type velox_expression)
 
-velox_add_library(
-  velox_parse_parser
-  ExpressionsParser.cpp
-  QueryPlanner.cpp
-  HEADERS
-  DuckLogicalOperator.h
-  ExpressionsParser.h
-  QueryPlanner.h
-)
+velox_add_library(velox_parse_parser ExpressionsParser.cpp HEADERS ExpressionsParser.h)
 velox_link_libraries(velox_parse_parser velox_parse_expression velox_type velox_duckdb_parser)
 
 velox_add_library(velox_parse_utils TypeResolver.cpp HEADERS PlanNodeIdGenerator.h)
@@ -41,13 +31,10 @@ velox_link_libraries(
   velox_parse_utils
   velox_buffer
   velox_exec
+  velox_parse_expression
   velox_type
   velox_vector
   velox_function_registry
 )
-
-if(${VELOX_BUILD_TESTING})
-  add_subdirectory(tests)
-endif()
 
 velox_add_library(velox_plan_node_id_generator INTERFACE HEADERS PlanNodeIdGenerator.h)

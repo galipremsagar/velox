@@ -263,7 +263,7 @@ class RowVector : public BaseVector {
   /// any unloaded lazy.
   ///
   /// This is used for example in writing Nimble ArrayWithOffsets and
-  /// SlidingWindowMap.
+  /// MapWithOffsets.
   static VectorPtr pushDictionaryToRowVectorLeaves(const VectorPtr& input);
 
   VectorPtr& rawVectorForBatchReader() {
@@ -363,12 +363,18 @@ struct ArrayVectorBase : BaseVector {
     return rawSizes_[index];
   }
 
-  BufferPtr mutableOffsets(vector_size_t size) {
+  /// Makes the offsets writable and able to hold 'size' rows, and returns the
+  /// buffer this vector owns. The reference is valid while the vector keeps the
+  /// buffer; a caller that keeps the buffer copies it. It is const because
+  /// replacing the buffer through it would leave rawOffsets() stale.
+  const BufferPtr& mutableOffsets(vector_size_t size) {
     BaseVector::resizeIndices(length_, size, pool_, offsets_, &rawOffsets_);
     return offsets_;
   }
 
-  BufferPtr mutableSizes(vector_size_t size) {
+  /// Makes the sizes writable and able to hold 'size' rows, and returns the
+  /// buffer this vector owns, as mutableOffsets() does for the offsets.
+  const BufferPtr& mutableSizes(vector_size_t size) {
     BaseVector::resizeIndices(length_, size, pool_, sizes_, &rawSizes_);
     return sizes_;
   }
@@ -391,6 +397,8 @@ struct ArrayVectorBase : BaseVector {
   }
 
   void transferOrCopyTo(velox::memory::MemoryPool* pool) override;
+
+  void prepareForReuse() override;
 
   /// Check if there is any overlapping [offset, size] ranges.
   bool hasOverlappingRanges() const {
@@ -442,6 +450,8 @@ struct ArrayVectorBase : BaseVector {
         offsets_->capacity(), BaseVector::length_ * sizeof(vector_size_t));
     VELOX_CHECK_GE(
         sizes_->capacity(), BaseVector::length_ * sizeof(vector_size_t));
+    VELOX_DCHECK_BUFFER_ALIGNED(offsets_, vector_size_t);
+    VELOX_DCHECK_BUFFER_ALIGNED(sizes_, vector_size_t);
   }
 
   void copyRangesImpl(

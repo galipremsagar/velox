@@ -13,7 +13,6 @@
 # limitations under the License.
 add_library(
   nimble_encodings_tests_utils
-  SharedDictionaryEncodingTestUtils.cpp
   TestUtils.cpp
   ../selection/tests/RandomEncodingSelectionPolicy.cpp
   TestUtils.h
@@ -35,25 +34,32 @@ add_executable(
   ALPRDSelectionTest.cpp
   ALPEncodingTest.cpp
   ALPEncodingViewTest.cpp
+  AlpParameterCacheTest.cpp
   BufferedEncodingTest.cpp
   BlockBitPackingEncodingViewTest.cpp
+  BlockBitPackingV2EncodingViewTest.cpp
   ConstantEncodingViewTest.cpp
   ConstantEncodingTest.cpp
+  DecodedStringBuffersTest.cpp
   DictionaryEncodingTest.cpp
   DictionaryEncodingViewTest.cpp
   EliasFanoEncodingTest.cpp
   EliasFanoEncodingViewTest.cpp
+  PartitionedEliasFanoEncodingTest.cpp
+  PartitionedEliasFanoEncodingViewTest.cpp
+  ReversedEncodingTest.cpp
   EncodingLayoutTest.cpp
+  EncodingRebindTest.cpp
   EncodingSelectionTest.cpp
   EncodingSliceTest.cpp
   EncodingViewFactoryTest.cpp
   EncodingViewUtilsTest.cpp
   CompressionTest.cpp
   EncodingTest.cpp
-  EncodingLegacyTest.cpp
   EncodingPrefixTest.cpp
   EncodingTypeDispatchTest.cpp
   FixedBitWidthEncodingViewTest.cpp
+  FixedBitWidthTypedLanesTest.cpp
   FsstEncodingTest.cpp
   FsstEncodingViewTest.cpp
   HuffmanEncodingTest.cpp
@@ -64,6 +70,7 @@ add_executable(
   FrequencyPartitionEncodingTest.cpp
   MainlyConstantEncodingTest.cpp
   MainlyConstantEncodingViewTest.cpp
+  MainlyIntegerEncodingTest.cpp
   NullableEncodingTest.cpp
   NullableEncodingViewTest.cpp
   OpenZLCompressorTest.cpp
@@ -74,7 +81,10 @@ add_executable(
   RLEEncodingTest.cpp
   SentinelEncodingTest.cpp
   SentinelEncodingViewTest.cpp
+  SequenceEncodingTest.cpp
+  SequenceEncodingViewTest.cpp
   SharedDictionaryBuilderTest.cpp
+  SharedDictionaryEncodingRandomizedTest.cpp
   SharedDictionaryEncodingTest.cpp
   SimdForBitpackEncodingViewTest.cpp
   SliceEncodingTest.cpp
@@ -97,10 +107,10 @@ target_link_libraries(
   nimble_encoding_layout_test_helper
   nimble_encodings_tests_utils
   nimble_encodings
-  nimble_encodings_legacy
   nimble_common
   nimble_tools_common
   velox_common_base
+  velox_test_util
   gmock
   gtest
   gtest_main

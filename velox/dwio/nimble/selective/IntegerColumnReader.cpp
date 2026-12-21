@@ -16,7 +16,7 @@
 
 #include "velox/dwio/nimble/selective/IntegerColumnReader.h"
 
-#include "velox/dwio/nimble/encodings/legacy/EncodingUtils.h"
+#include "velox/dwio/nimble/encodings/common/EncodingUtils.h"
 
 namespace facebook::nimble {
 
@@ -57,6 +57,20 @@ bool IntegerColumnReader::estimateMaterializedSize(
   rowCount = *decoderRowCount;
   byteSize = (1 << ((int)requestedType_->kind() - 1)) * rowCount;
   return true;
+}
+
+bool IntegerColumnReader::rebind(dwio::common::FormatParams& /*params*/) {
+  // A scalar column decodes its nulls with its values, so 'decoder_' is its
+  // only decoder.
+  if (!formatData().as<NimbleData>().rebindScalarDecoder(decoder_)) {
+    return false;
+  }
+  resetReadState();
+  return true;
+}
+
+void IntegerColumnReader::unbind() {
+  decoder_.unbindStream();
 }
 
 } // namespace facebook::nimble
