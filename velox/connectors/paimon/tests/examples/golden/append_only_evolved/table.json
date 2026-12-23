@@ -1,0 +1,102 @@
+{
+  "schemaId" : 2,
+  "columns" : [ {
+    "name" : "rank",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 5
+    }
+  }, {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "label",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "score",
+    "type" : "double",
+    "fieldId" : {
+      "id" : 3
+    }
+  }, {
+    "name" : "tag",
+    "type" : "int",
+    "fieldId" : {
+      "id" : 4
+    }
+  } ],
+  "primaryKeys" : [ ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "-1",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "name",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "tag",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "score",
+      "type" : "float",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  }, {
+    "id" : 2,
+    "columns" : [ {
+      "name" : "rank",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 5
+      }
+    }, {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "label",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "score",
+      "type" : "double",
+      "fieldId" : {
+        "id" : 3
+      }
+    }, {
+      "name" : "tag",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 4
+      }
+    } ]
+  } ]
+}

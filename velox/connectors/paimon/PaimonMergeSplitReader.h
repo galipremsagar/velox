@@ -68,8 +68,6 @@ class PaimonMergeSplitReader : public PaimonSplitReader {
 
   // Split whose data files the merge reads.
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;
-  // Primary keys and merge options of the table.
-  const std::shared_ptr<const PaimonTableHandle> paimonTableHandle_;
 
   // Row selection of each data file, as rowSelection() returns it. Empty until
   // the keys are merged.

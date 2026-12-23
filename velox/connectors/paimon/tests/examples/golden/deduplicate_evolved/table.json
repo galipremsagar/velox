@@ -1,0 +1,91 @@
+{
+  "schemaId" : 2,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "label",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "total",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 3
+    }
+  }, {
+    "name" : "tag",
+    "type" : "int",
+    "fieldId" : {
+      "id" : 4
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "k",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "name",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "tag",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 2
+      }
+    }, {
+      "name" : "total",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 3
+      }
+    } ]
+  }, {
+    "id" : 2,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "label",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "total",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 3
+      }
+    }, {
+      "name" : "tag",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 4
+      }
+    } ]
+  } ]
+}

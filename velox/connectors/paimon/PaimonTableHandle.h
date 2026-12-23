@@ -17,116 +17,16 @@
 
 #include <limits>
 #include <optional>
+#include <unordered_map>
+#include <vector>
 
 #include "velox/connectors/common/FileTableHandle.h"
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonMergeEngine.h"
+#include "velox/connectors/paimon/PaimonSpecialFields.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
-
-/// Names of the Paimon table options that PaimonTableHandle parses into
-/// PaimonTableHandle::MergeOptions, as Paimon Java's CoreOptions names them.
-class PaimonTableOptions {
- public:
-  /// Merge engine of a primary-key table, one of the PaimonMergeEngine values.
-  static constexpr const char* kMergeEngine = "merge-engine";
-
-  /// Whether merge-on-read skips DELETE and UPDATE_BEFORE rows. When it is not
-  /// set, the first of the three fallback names below that is set applies,
-  /// whatever the merge engine.
-  static constexpr const char* kIgnoreDelete = "ignore-delete";
-
-  /// First fallback name of kIgnoreDelete.
-  static constexpr const char* kFirstRowIgnoreDelete =
-      "first-row.ignore-delete";
-
-  /// Second fallback name of kIgnoreDelete.
-  static constexpr const char* kDeduplicateIgnoreDelete =
-      "deduplicate.ignore-delete";
-
-  /// Third fallback name of kIgnoreDelete.
-  static constexpr const char* kPartialUpdateIgnoreDelete =
-      "partial-update.ignore-delete";
-
-  /// Comma-separated columns that order the rows of a key before their
-  /// sequence numbers do.
-  static constexpr const char* kSequenceField = "sequence.field";
-
-  /// Order of the sequence fields, 'ascending' or 'descending'.
-  static constexpr const char* kSequenceFieldSortOrder =
-      "sequence.field.sort-order";
-
-  /// Whether the rows of a key are ordered by the snapshot that committed them.
-  static constexpr const char* kSequenceSnapshotOrdering =
-      "sequence.snapshot-ordering";
-
-  /// How a primary-key table writes changelog files, one of the
-  /// PaimonChangelogProducer values.
-  static constexpr const char* kChangelogProducer = "changelog-producer";
-
-  /// Whether writes mark replaced rows in deletion vectors.
-  static constexpr const char* kDeletionVectorsEnabled =
-      "deletion-vectors.enabled";
-
-  /// Whether compaction looks up keys in higher levels even if no other option
-  /// asks for it.
-  static constexpr const char* kForceLookup = "force-lookup";
-
-  /// Aggregate function of the columns of an aggregation table that do not set
-  /// one with fieldAggregateFunction(), one of the PaimonAggregateFunction
-  /// values.
-  static constexpr const char* kFieldsDefaultAggregateFunction =
-      "fields.default-aggregate-function";
-
-  /// Whether a DELETE row of an aggregation table replaces the merged row of
-  /// its key.
-  static constexpr const char* kAggregationRemoveRecordOnDelete =
-      "aggregation.remove-record-on-delete";
-
-  /// Whether a DELETE row of a partial-update table without sequence groups
-  /// replaces the merged row of its key.
-  static constexpr const char* kPartialUpdateRemoveRecordOnDelete =
-      "partial-update.remove-record-on-delete";
-
-  /// Comma-separated sequence fields of a partial-update table whose sequence
-  /// groups let a DELETE row replace the merged row of its key.
-  static constexpr const char* kPartialUpdateRemoveRecordOnSequenceGroup =
-      "partial-update.remove-record-on-sequence-group";
-
-  /// Returns the name of the option that sets the aggregate function of
-  /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
-  /// Its value is one of the PaimonAggregateFunction values.
-  static std::string fieldAggregateFunction(std::string_view column);
-
-  /// Returns the name of the option that makes the aggregate function of
-  /// 'column' in an aggregation table keep its value on DELETE and
-  /// UPDATE_BEFORE rows, 'fields.<column>.ignore-retract'.
-  static std::string fieldIgnoreRetract(std::string_view column);
-
-  /// Returns the name of the option that makes 'collect' and 'listagg' skip
-  /// the values of 'column' they already have, 'fields.<column>.distinct'.
-  static std::string fieldDistinct(std::string_view column);
-
-  /// Returns the name of the option that sets the delimiter 'listagg' joins
-  /// the strings of 'column' with, 'fields.<column>.list-agg-delimiter'.
-  static std::string fieldListAggDelimiter(std::string_view column);
-
-  /// Returns the name of the option that sets the comma-separated fields that
-  /// identify a row of the nested table in 'column' for 'nested_update' and
-  /// 'nested_partial_update', 'fields.<column>.nested-key'. See
-  /// PaimonTableHandle::MergeOptions::FieldAggregation::nestedKey.
-  static std::string fieldNestedKey(std::string_view column);
-
-  /// Returns the name of the option that sets the number of rows of the
-  /// nested table in 'column' from which 'nested_update' takes no more,
-  /// 'fields.<column>.count-limit'.
-  static std::string fieldCountLimit(std::string_view column);
-
-  /// Returns the name of the option that sets the field of the map values of
-  /// 'column' that orders them for 'merge_map_with_keytime',
-  /// 'fields.<column>.ts-field'.
-  static std::string fieldTsField(std::string_view column);
-};
 
 /// Values of the PaimonTableOptions::kChangelogProducer table option, which
 /// Paimon Java accepts in any capitalization.
@@ -226,8 +126,8 @@ class PaimonAggregateFunction {
 };
 
 /// Table handle for Paimon scans. Stores the fixed table definition and scan
-/// conditions, including a schema version ID and stable field IDs aligned with
-/// the top-level columns of its Velox RowType.
+/// conditions, including a schema version ID and stable field IDs of the
+/// columns of its Velox RowType and of the fields nested in them.
 class PaimonTableHandle final : public connector::FileTableHandle {
  public:
   static constexpr int32_t kSerdeVersion = 1;
@@ -407,17 +307,31 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     std::vector<std::string> partialUpdateRemoveRecordOnSequenceGroup;
   };
 
-  /// rowType includes partition columns; fieldIds follow its column order.
+  /// A schema of the table, with the field IDs of its columns at every level.
+  /// A data file records the schema it was written with, and readers check the
+  /// types of its columns against the types of the current schema.
+  struct Schema {
+    /// Columns of the schema, partition columns included.
+    RowTypePtr rowType{};
+
+    /// Field IDs of the columns of 'rowType', one tree per column in order.
+    std::vector<PaimonFieldId> fieldIds{};
+  };
+
+  /// rowType includes partition columns; fieldIds follow its column order, one
+  /// tree per column with the IDs of the fields nested in it.
   /// dataColumns() is the complete rowType because Paimon data files store
   /// partition columns too. options are resolved by the caller. primaryKeys
   /// are the primary key columns of a primary-key table, which merge-on-read
-  /// needs.
+  /// needs. schemas are the table schemas by ID that data files were written
+  /// with: empty when every file has schema schemaId, or else schema schemaId,
+  /// whose columns are rowType and fieldIds, and every other schema of a file.
   PaimonTableHandle(
       std::string connectorId,
       std::string tableName,
       int64_t schemaId,
       RowTypePtr rowType,
-      std::vector<int32_t> fieldIds,
+      std::vector<PaimonFieldId> fieldIds,
       PaimonTableType tableType,
       std::vector<std::string> partitionKeys = {},
       std::unordered_map<std::string, std::string> options = {},
@@ -426,7 +340,14 @@ class PaimonTableHandle final : public connector::FileTableHandle {
       std::vector<connector::FileColumnHandlePtr> filterColumnHandles = {},
       double sampleRate = 1.0,
       std::string dbName = "",
-      std::vector<std::string> primaryKeys = {});
+      std::vector<std::string> primaryKeys = {},
+      std::unordered_map<int64_t, Schema> schemas = {});
+
+  /// Builds a field ID tree when the caller has only the column ID. Array
+  /// elements and map keys and values do not need independent IDs. Throws if
+  /// the type contains a row, whose fields require their own schema IDs.
+  static PaimonFieldId
+  fieldIdFromColumnId(const std::string& name, int32_t id, const Type& type);
 
   /// Identifier of the fixed table schema, distinct from a snapshot ID.
   int64_t schemaId() const {
@@ -438,9 +359,11 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     return rowType_;
   }
 
-  /// Stable Paimon field IDs aligned with rowType()'s top-level columns.
-  /// IDs identify fields independently of their names and positions.
-  const std::vector<int32_t>& fieldIds() const {
+  /// Stable Paimon field IDs of rowType()'s columns, one tree per column in
+  /// order. IDs identify fields, nested ones included, independently of their
+  /// names and positions. Readers bind the columns of data files to the table
+  /// columns by these IDs.
+  const std::vector<PaimonFieldId>& fieldIds() const {
     return fieldIds_;
   }
 
@@ -476,6 +399,12 @@ class PaimonTableHandle final : public connector::FileTableHandle {
     return mergeOptions_;
   }
 
+  /// Table schemas by ID that data files were written with. Empty when every
+  /// file has schema schemaId().
+  const std::unordered_map<int64_t, Schema>& schemas() const {
+    return schemas_;
+  }
+
   std::vector<connector::FileColumnHandlePtr> filterColumnHandles()
       const override {
     return filterColumnHandles_;
@@ -491,7 +420,7 @@ class PaimonTableHandle final : public connector::FileTableHandle {
  private:
   const int64_t schemaId_;
   const RowTypePtr rowType_;
-  const std::vector<int32_t> fieldIds_;
+  const std::vector<PaimonFieldId> fieldIds_;
   const PaimonTableType tableType_;
   const std::vector<std::string> partitionKeys_;
   const std::unordered_map<std::string, std::string> options_;
@@ -499,6 +428,7 @@ class PaimonTableHandle final : public connector::FileTableHandle {
   const std::vector<std::string> primaryKeys_;
   const std::vector<std::string> nonPartitionPrimaryKeys_;
   const MergeOptions mergeOptions_;
+  const std::unordered_map<int64_t, Schema> schemas_;
 };
 
 } // namespace facebook::velox::connector::paimon

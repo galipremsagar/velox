@@ -18,10 +18,12 @@
 #include "velox/expression/ExprConstants.h"
 
 #include <fmt/ranges.h>
+#include <folly/Conv.h>
 #include <folly/container/F14Map.h>
 #include <numeric>
 
 #include "velox/common/memory/MemoryArbitrator.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
@@ -319,7 +321,7 @@ void PythonCall::initialize() {
   addRuntimeStat(
       PythonCallStatNames::kNumFunctions,
       RuntimeCounter(workerOptions_.functions.size()));
-  // Holds only reservations, so they add to what the operator allocates.
+  // Charges the worker's memory next to the operator's own allocations.
   workerPool_ = pool()->parent()->addLeafChild(
       fmt::format("{}.pythonWorker", pool()->name()),
       /*threadSafe=*/true,
@@ -390,22 +392,19 @@ void PythonCall::accountForWorker() {
       unpickleRecorded_ = true;
     }
   }
+  auto stats = worker_->processStats();
+  common::testutil::TestValue::adjust(
+      "facebook::velox::exec::PythonCall::accountForWorker", &stats);
   // The worker's memory and the results buffered from it, which live outside
   // any pool.
   const auto workerBytes =
-      worker_->processStats().peakMemoryBytes + worker_->bufferedBytes();
-  if (workerBytes <= reservedWorkerBytes_) {
-    return;
+      folly::to<int64_t>(stats.residentMemoryBytes + worker_->bufferedBytes());
+  if (workerBytes > workerMemoryBytes_) {
+    workerPool_->reportExternalAllocation(workerBytes - workerMemoryBytes_);
+  } else if (workerBytes < workerMemoryBytes_) {
+    workerPool_->reportExternalFree(workerMemoryBytes_ - workerBytes);
   }
-  // maybeReserve makes 'workerBytes' of the reservation unused; the pool never
-  // allocates, so that is the total reserved.
-  if (!workerPool_->maybeReserve(workerBytes)) {
-    VELOX_MEM_POOL_CAP_EXCEEDED(
-        fmt::format(
-            "Python worker memory exceeds what the query may use: {}",
-            succinctBytes(workerBytes)));
-  }
-  reservedWorkerBytes_ = workerBytes;
+  workerMemoryBytes_ = workerBytes;
 }
 
 RowVectorPtr PythonCall::getOutput() {
@@ -489,10 +488,11 @@ void PythonCall::close() {
   }
   pending_.clear();
   workerResults_ = nullptr;
-  if (workerPool_ != nullptr) {
-    workerPool_->release();
-    workerPool_.reset();
+  if (workerMemoryBytes_ > 0) {
+    workerPool_->reportExternalFree(workerMemoryBytes_);
+    workerMemoryBytes_ = 0;
   }
+  workerPool_.reset();
   Operator::close();
 }
 

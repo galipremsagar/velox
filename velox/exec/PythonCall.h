@@ -107,11 +107,10 @@ class PythonCall : public Operator {
   RowVectorPtr workerResults_;
   // Whether the unpickling time is in the runtime stats yet.
   bool unpickleRecorded_{false};
-  // A pool that holds the worker's memory as a reservation, outside the
-  // operator's own allocations.
+  // Tracks memory outside the operator's own allocations.
   std::shared_ptr<memory::MemoryPool> workerPool_;
-  // The bytes reserved in 'workerPool_'.
-  uint64_t reservedWorkerBytes_{0};
+  // The outstanding external-memory charge in 'workerPool_'.
+  int64_t workerMemoryBytes_{0};
 };
 
 } // namespace facebook::velox::exec

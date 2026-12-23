@@ -93,6 +93,10 @@ class Config : public velox::config::ConfigBase {
   /// filters cannot skip it. Defaults to 64.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<uint32_t> CHUNK_STATS_MAX_STRING_SIZE;
+  /// Records the order of each stream's chunk bounds in each stripe. Only V2
+  /// chunk stats record it. Defaults to false.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<bool> ENABLE_CHUNK_STATS_BOUNDARY_ORDER;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_MEMORY_LOW_THRESHOLD;
   static Entry<uint64_t> CHUNKING_WRITER_TARGET_STRIPE_STORAGE_SIZE;

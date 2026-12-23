@@ -33,6 +33,26 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     fmt::fmt
   )
 
+  add_executable(velox_paimon_insert_table_handle_test PaimonInsertTableHandleTest.cpp)
+  add_test(velox_paimon_insert_table_handle_test velox_paimon_insert_table_handle_test)
+  target_link_libraries(
+    velox_paimon_insert_table_handle_test
+    velox_paimon_insert_table_handle
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_executable(velox_paimon_table_options_test PaimonTableOptionsTest.cpp)
+  add_test(velox_paimon_table_options_test velox_paimon_table_options_test)
+  target_link_libraries(
+    velox_paimon_table_options_test
+    velox_paimon_table_options
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_table_handle_test PaimonTableHandleTest.cpp)
   add_test(velox_paimon_table_handle_test velox_paimon_table_handle_test)
   target_link_libraries(
@@ -42,6 +62,16 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_hive_connector
     GTest::gtest
     GTest::gtest_main
+  )
+
+  add_executable(velox_paimon_schema_evolution_test PaimonSchemaEvolutionTest.cpp)
+  add_test(velox_paimon_schema_evolution_test velox_paimon_schema_evolution_test)
+  target_link_libraries(
+    velox_paimon_schema_evolution_test
+    velox_paimon_connector
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
   )
 
   add_executable(
@@ -149,10 +179,35 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
       velox_hive_connector
       velox_exec_test_lib
       nimble_velox_selective
+      velox_dwio_orc_reader
       velox_type_fbhive
       velox_encode
       GTest::gtest
       GTest::gtest_main
+    )
+  endif()
+
+  # OSS builds have no Nimble writer factory, so the data sink test writes only
+  # Parquet files.
+  if(VELOX_ENABLE_PARQUET)
+    add_executable(velox_paimon_data_sink_test PaimonDataSinkTest.cpp)
+    add_test(
+      NAME velox_paimon_data_sink_test
+      COMMAND velox_paimon_data_sink_test
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(
+      velox_paimon_data_sink_test
+      velox_paimon_connector
+      velox_hive_connector
+      velox_exec_test_lib
+      velox_dwio_common_test_utils
+      velox_dwio_parquet_reader
+      velox_dwio_parquet_writer
+      re2::re2
+      GTest::gtest
+      GTest::gtest_main
+      GTest::gmock
     )
   endif()
 
@@ -212,6 +267,110 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_paimon_split
     GTest::gtest
     GTest::gtest_main
+    fmt::fmt
+  )
+
+  add_executable(velox_paimon_binary_row_test PaimonBinaryRowTest.cpp)
+  add_test(
+    NAME velox_paimon_binary_row_test
+    COMMAND velox_paimon_binary_row_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_binary_row_test
+    velox_paimon_binary_row
+    velox_dwio_common_test_utils
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    fmt::fmt
+  )
+
+  add_executable(velox_paimon_commit_message_test PaimonCommitMessageTest.cpp)
+  add_test(
+    NAME velox_paimon_commit_message_test
+    COMMAND velox_paimon_commit_message_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_commit_message_test
+    velox_paimon_commit_message
+    velox_paimon_binary_row
+    velox_dwio_common_test_utils
+    GTest::gtest
+    GTest::gtest_main
+  )
+
+  add_executable(
+    velox_paimon_partition_computer_test
+    PaimonPartitionComputerTest.cpp
+    PaimonPartitionPathTest.cpp
+  )
+  add_test(
+    NAME velox_paimon_partition_computer_test
+    COMMAND velox_paimon_partition_computer_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_partition_computer_test
+    velox_paimon_partition_computer
+    velox_dwio_common_test_utils
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+    fmt::fmt
+  )
+
+  add_executable(velox_paimon_special_fields_test PaimonSpecialFieldsTest.cpp)
+  add_test(
+    NAME velox_paimon_special_fields_test
+    COMMAND velox_paimon_special_fields_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_special_fields_test
+    velox_paimon_special_fields
+    velox_dwio_common_test_utils
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_executable(velox_paimon_chars_test PaimonCharsTest.cpp)
+  add_test(
+    NAME velox_paimon_chars_test
+    COMMAND velox_paimon_chars_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_chars_test
+    velox_paimon_chars
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+
+  add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)
+  add_test(
+    NAME velox_paimon_bucket_function_test
+    COMMAND velox_paimon_bucket_function_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_bucket_function_test
+    velox_paimon_bucket_function
+    velox_dwio_common_test_utils
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
     fmt::fmt
   )
 endif()

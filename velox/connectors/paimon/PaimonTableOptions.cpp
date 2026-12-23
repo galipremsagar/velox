@@ -1,0 +1,181 @@
+/*
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#include "velox/connectors/paimon/PaimonTableOptions.h"
+
+#include <algorithm>
+#include <cctype>
+#include <limits>
+#include <optional>
+
+#include <fmt/format.h>
+#include <folly/Conv.h>
+#include <folly/String.h>
+
+#include "velox/common/base/Exceptions.h"
+
+namespace facebook::velox::connector::paimon {
+namespace {
+
+bool isDigit(char c) {
+  return std::isdigit(static_cast<unsigned char>(c)) != 0;
+}
+
+// Removes leading and trailing characters up to ' ', as Java's String.trim()
+// does.
+std::string_view trim(std::string_view value) {
+  while (!value.empty() && static_cast<unsigned char>(value.front()) <= ' ') {
+    value.remove_prefix(1);
+  }
+  while (!value.empty() && static_cast<unsigned char>(value.back()) <= ' ') {
+    value.remove_suffix(1);
+  }
+  return value;
+}
+
+// Returns the number of bytes of the lowercase memory size unit 'unit', as
+// Paimon Java's MemorySize.MemoryUnit has them, 1 for no unit, or nullopt for
+// an unknown unit.
+std::optional<int64_t> memoryUnitBytes(std::string_view unit) {
+  if (unit.empty() || unit == "b" || unit == "bytes") {
+    return 1;
+  }
+  if (unit == "k" || unit == "kb" || unit == "kibibytes") {
+    return int64_t{1} << 10;
+  }
+  if (unit == "m" || unit == "mb" || unit == "mebibytes") {
+    return int64_t{1} << 20;
+  }
+  if (unit == "g" || unit == "gb" || unit == "gibibytes") {
+    return int64_t{1} << 30;
+  }
+  if (unit == "t" || unit == "tb" || unit == "tebibytes") {
+    return int64_t{1} << 40;
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+// static
+bool PaimonTableOptions::parseBoolean(
+    std::string_view key,
+    std::string_view value) {
+  std::string lower{value};
+  folly::toLowerAscii(lower);
+  if (lower == "true") {
+    return true;
+  }
+  VELOX_USER_CHECK_EQ(
+      lower, "false", "Paimon table option must be true or false: {}", key);
+  return false;
+}
+
+// static
+int32_t PaimonTableOptions::parseInteger(
+    std::string_view key,
+    std::string_view value) {
+  // folly::tryTo skips whitespace around a number, which Java's
+  // Integer.parseInt rejects.
+  const bool javaNumber = !value.empty() && isDigit(value.back()) &&
+      (isDigit(value.front()) || value.front() == '-' || value.front() == '+');
+  VELOX_USER_CHECK(
+      javaNumber, "Paimon table option must be an integer: {}", key);
+  const auto result = folly::tryTo<int32_t>(value);
+  VELOX_USER_CHECK(
+      result.hasValue(), "Paimon table option must be an integer: {}", key);
+  return result.value();
+}
+
+// static
+int64_t PaimonTableOptions::parseMemorySize(
+    std::string_view key,
+    std::string_view value) {
+  const auto trimmed = trim(value);
+  const auto numDigits = static_cast<size_t>(
+      std::find_if_not(trimmed.begin(), trimmed.end(), isDigit) -
+      trimmed.begin());
+  VELOX_USER_CHECK_GT(
+      numDigits, 0, "Paimon table option must be a memory size: {}", key);
+  std::string unit{trim(trimmed.substr(numDigits))};
+  folly::toLowerAscii(unit);
+  const auto unitBytes = memoryUnitBytes(unit);
+  VELOX_USER_CHECK(
+      unitBytes.has_value(),
+      "Paimon table option must be a memory size: {}",
+      key);
+  const auto number = folly::tryTo<int64_t>(trimmed.substr(0, numDigits));
+  VELOX_USER_CHECK(
+      number.hasValue(), "Paimon table option must be a memory size: {}", key);
+  int64_t bytes{0};
+  const bool overflow =
+      __builtin_mul_overflow(number.value(), *unitBytes, &bytes);
+  VELOX_USER_CHECK(
+      !overflow, "Paimon table option must be a memory size: {}", key);
+  return bytes;
+}
+
+// static
+std::vector<std::string> PaimonTableOptions::splitList(std::string_view value) {
+  if (value.find(',') == std::string_view::npos) {
+    return {std::string(value)};
+  }
+  std::vector<std::string_view> fields;
+  folly::split(',', value, fields);
+  // Not folly::split's 'ignoreEmpty', which also drops empty fields in the
+  // middle. Java keeps those, so 'a,,b' fails as an unknown column.
+  while (!fields.empty() && fields.back().empty()) {
+    fields.pop_back();
+  }
+  return {fields.begin(), fields.end()};
+}
+
+// static
+std::string PaimonTableOptions::fieldAggregateFunction(
+    std::string_view column) {
+  return fmt::format("fields.{}.aggregate-function", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldIgnoreRetract(std::string_view column) {
+  return fmt::format("fields.{}.ignore-retract", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldDistinct(std::string_view column) {
+  return fmt::format("fields.{}.distinct", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldListAggDelimiter(std::string_view column) {
+  return fmt::format("fields.{}.list-agg-delimiter", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldNestedKey(std::string_view column) {
+  return fmt::format("fields.{}.nested-key", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldCountLimit(std::string_view column) {
+  return fmt::format("fields.{}.count-limit", column);
+}
+
+// static
+std::string PaimonTableOptions::fieldTsField(std::string_view column) {
+  return fmt::format("fields.{}.ts-field", column);
+}
+
+} // namespace facebook::velox::connector::paimon

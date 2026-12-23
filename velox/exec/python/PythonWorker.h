@@ -99,13 +99,16 @@ class PythonWorker {
     uint64_t functionWallNanos{0};
   };
 
-  /// CPU time and peak resident memory of the worker process.
+  /// CPU time and resident memory of the worker process.
   struct ProcessStats {
     /// User and system CPU time.
     uint64_t cpuNanos{0};
 
     /// Peak resident memory.
     uint64_t peakMemoryBytes{0};
+
+    /// Current resident memory. Zero when no worker process is running.
+    uint64_t residentMemoryBytes{0};
   };
 
   /// Starts the worker in the background and returns without waiting.
@@ -141,10 +144,10 @@ class PythonWorker {
   /// modules they import, once it is ready.
   std::optional<uint64_t> unpickleNanos() const;
 
-  /// Returns the worker process's CPU time and peak resident memory. Once the
+  /// Returns the worker process's CPU time and resident memory. Once the
   /// worker answered END, these are the final values it reported. Otherwise
   /// they are read from /proc while the process is this worker's; after stop()
-  /// they are the last values read.
+  /// CPU time and peak memory are the last values read.
   ProcessStats processStats();
 
   /// Returns the bytes of the results received and not yet returned by

@@ -49,6 +49,7 @@
 #include "velox/dwio/nimble/common/SchemaTypes.h"
 #include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryCatalog.h"
 #include "velox/dwio/nimble/encodings/SharedDictionaryEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
@@ -786,12 +787,19 @@ class WriterStreamContext : public StreamContext {
     sharedDictionaryWriter_ = std::move(writer);
   }
 
+  // FSST symbol table kept across this stream's chunks when
+  // WriterOptions::enableFsstSymbolTableCache is set. Empty otherwise.
+  FsstSymbolTableCache& fsstSymbolTableCache() {
+    return fsstSymbolTableCache_;
+  }
+
  private:
   bool isNullStream_{false};
   std::vector<offset_size> flatMapValueStreamOffsets_;
   std::optional<EncodingLayout> encoding_;
   std::optional<SharedDictionaryConfig> sharedDictionaryConfig_;
   mutable std::unique_ptr<SharedDictionaryWriter> sharedDictionaryWriter_;
+  FsstSymbolTableCache fsstSymbolTableCache_;
 };
 
 // Context attached to one FlatMap TypeBuilder node. It carries the per-key
@@ -842,6 +850,18 @@ bool hasDictionaryConfig(const StreamData& streamData) {
       streamData.descriptor().context<WriterStreamContext>();
   return streamContext != nullptr &&
       streamContext->sharedDictionaryConfig().has_value();
+}
+
+// A stripe-scoped shared dictionary is evaluated once, over every value of the
+// stripe, so its value stream is not chunked before the stripe flushes. Memory
+// pressure that chunking cannot relieve flushes the whole stripe instead.
+bool usesStripeSharedDictionary(const StreamData& streamData) {
+  const auto* streamContext =
+      streamData.descriptor().context<WriterStreamContext>();
+  return streamContext != nullptr &&
+      streamContext->sharedDictionaryConfig().has_value() &&
+      streamContext->sharedDictionaryConfig()->scope ==
+      SharedDictionaryScope::Stripe;
 }
 
 bool isSharedDictionaryScalarKind(ScalarKind scalarKind) {
@@ -921,12 +941,92 @@ TypedSharedDictionaryWriter<T>* sharedDictionaryWriter(
       .encodingOptions = std::move(encodingOptions),
       .resolver =
           writerOptions.experimentalSharedDictionaryEncoding.externalResolver,
+      .integerEfficacyThreshold = config->integerEfficacyThreshold,
+      .stringEfficacyThreshold = config->stringEfficacyThreshold,
+      .alphabetCompressionOptions = config->compressAlphabet
+          ? std::optional{writerOptions.compressionOptions}
+          : std::nullopt,
   };
   auto writer = std::make_unique<TypedSharedDictionaryWriter<T>>(
       &buffer.getMemoryPool(), dictionaryOptions);
   auto* writerPtr = writer.get();
   streamContext->setSharedDictionaryWriter(std::move(writer));
   return writerPtr;
+}
+
+template <typename T>
+void evaluateStripeDictionaryTyped(
+    StreamData& streamData,
+    detail::WriterContext& context,
+    Buffer& buffer,
+    velox::BufferPool* encodingScratchBufferPool,
+    EncodingBufferPool* encodingBufferPool) {
+  auto* writer = sharedDictionaryWriter<T>(
+      streamData,
+      context,
+      buffer,
+      encodingScratchBufferPool,
+      encodingBufferPool);
+  if (writer == nullptr) {
+    return;
+  }
+  // String streams expose their values only once materialized.
+  streamData.materialize();
+  const auto data = streamData.data();
+  // An all-null stripe has no values to measure. It stays undecided, and its
+  // chunks take regular selection.
+  if (data.empty()) {
+    return;
+  }
+  // Early evaluation: decides for the whole stripe before the stream is cut
+  // into chunks, so every chunk follows one decision.
+  writer->evaluate(
+      {reinterpret_cast<const T*>(data.data()), data.size() / sizeof(T)},
+      context.getStripeIndex());
+}
+
+// Evaluates a stripe-scoped shared dictionary once for the stripe, over every
+// value of the stream, before any of them is encoded, so all of the stripe's
+// chunks follow the result. The encoding selection policy reads the result and
+// never evaluates. A no-op for other streams and once evaluated.
+void evaluateStripeDictionary(
+    StreamData& streamData,
+    detail::WriterContext& context,
+    Buffer& buffer,
+    velox::BufferPool* encodingScratchBufferPool,
+    EncodingBufferPool* encodingBufferPool) {
+  if (!usesStripeSharedDictionary(streamData)) {
+    return;
+  }
+  const auto scalarKind = streamData.descriptor().scalarKind();
+  switch (scalarKind) {
+#define NIMBLE_EVALUATE_STRIPE_DICTIONARY(kind, type) \
+  case ScalarKind::kind:                              \
+    return evaluateStripeDictionaryTyped<type>(       \
+        streamData,                                   \
+        context,                                      \
+        buffer,                                       \
+        encodingScratchBufferPool,                    \
+        encodingBufferPool);
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int8, int8_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt8, uint8_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int16, int16_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt16, uint16_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int32, int32_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt32, uint32_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Int64, int64_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(UInt64, uint64_t)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(String, std::string_view)
+    NIMBLE_EVALUATE_STRIPE_DICTIONARY(Binary, std::string_view)
+#undef NIMBLE_EVALUATE_STRIPE_DICTIONARY
+    case ScalarKind::Float:
+    case ScalarKind::Double:
+    case ScalarKind::Bool:
+    case ScalarKind::Undefined:
+      break;
+  }
+  NIMBLE_UNREACHABLE(
+      "Shared dictionary configuration accepted unsupported {}.", scalarKind);
 }
 
 template <typename T>
@@ -1016,9 +1116,9 @@ void configureDictionary(
       configureDictionary(
           typeBuilder.asMap().values(), std::move(config), schemaBuilder);
       return;
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       configureDictionary(
-          typeBuilder.asSlidingWindowMap().values(),
+          typeBuilder.asMapWithOffsets().values(),
           std::move(config),
           schemaBuilder);
       return;
@@ -1088,7 +1188,8 @@ std::string_view encode(
     Buffer& buffer,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool,
-    const StreamData& streamData) {
+    const StreamData& streamData,
+    FsstSymbolTableCache* fsstSymbolTableCache) {
   NIMBLE_DCHECK_EQ(
       streamData.data().size() % sizeof(T),
       0,
@@ -1118,6 +1219,7 @@ std::string_view encode(
 
   auto encodingOptions = makeEncodingOptions(
       context.options(), encodingScratchBufferPool, encodingBufferPool);
+  encodingOptions.fsstSymbolTableCache = fsstSymbolTableCache;
   velox::common::testutil::TestValue::adjust(
       "facebook::nimble::Writer::encode", &encodingOptions);
 
@@ -1144,7 +1246,8 @@ std::string_view encodeWithFallback(
     Buffer& buffer,
     velox::BufferPool* encodingScratchBufferPool,
     EncodingBufferPool* encodingBufferPool,
-    const StreamData& streamData) {
+    const StreamData& streamData,
+    FsstSymbolTableCache* fsstSymbolTableCache) {
   NIMBLE_CHECK_NOT_NULL(
       encodingLayout,
       "encodeWithFallback requires a saved encoding layout to replay.");
@@ -1155,7 +1258,8 @@ std::string_view encodeWithFallback(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        fsstSymbolTableCache);
   } catch (const std::exception&) {
     // A saved layout can fail to apply to this chunk's data in ways beyond a
     // clean IncompatibleEncoding, so retry on any error rather than keying
@@ -1166,7 +1270,8 @@ std::string_view encodeWithFallback(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        fsstSymbolTableCache);
   }
 }
 
@@ -1214,6 +1319,17 @@ std::string_view encodeStreamTyped(
       streamData.descriptor().context<WriterStreamContext>();
   const bool hasDictionary = hasDictionaryConfig(streamData);
 
+  // A string stream keeps one FSST symbol table across its chunks, in all
+  // stripes, when the writer option is on, unless a shared dictionary encodes
+  // the stream.
+  FsstSymbolTableCache* symbolTableCache{nullptr};
+  if constexpr (std::is_same_v<T, std::string_view>) {
+    if (!hasDictionary && context.options().enableFsstSymbolTableCache) {
+      symbolTableCache =
+          &streamContext(streamData.descriptor()).fsstSymbolTableCache();
+    }
+  }
+
   // Replay an externally provided (EncodingLayoutTree) or previously captured
   // layout, falling back to a fresh selection if it no longer fits the data.
   // TODO: Replace the exception-based best-effort replay in encodeWithFallback
@@ -1226,7 +1342,8 @@ std::string_view encodeStreamTyped(
         buffer,
         encodingScratchBufferPool,
         encodingBufferPool,
-        streamData);
+        streamData,
+        symbolTableCache);
   }
 
   // No layout to replay: run a fresh selection.
@@ -1236,7 +1353,8 @@ std::string_view encodeStreamTyped(
       buffer,
       encodingScratchBufferPool,
       encodingBufferPool,
-      streamData);
+      streamData,
+      symbolTableCache);
 
   // Cache the data layout from this first encode so later chunks/stripes replay
   // it, skipping the full selection cascade. EncodingLayoutCapture::capture()
@@ -1550,6 +1668,13 @@ bool noChunking(const StreamData& streamData) {
   return streamData.noChunking();
 }
 
+// Streams chunked only when their stripe flushes. noChunking() streams are
+// then written as one chunk; stripe shared dictionary streams are cut into
+// regular chunks.
+bool disableEarlyChunking(const StreamData& streamData) {
+  return noChunking(streamData) || usesStripeSharedDictionary(streamData);
+}
+
 void initializeEncodingLayouts(
     const TypeBuilder& typeBuilder,
     const EncodingLayoutTree& encodingLayoutTree);
@@ -1854,20 +1979,20 @@ void initializeEncodingLayouts(
 
         break;
       }
-      case Kind::SlidingWindowMap: {
+      case Kind::MapWithOffsets: {
         NIMBLE_CHECK_EQ(
             encodingLayoutTree.schemaKind(),
-            Kind::SlidingWindowMap,
-            "Incompatible encoding layout node. Expecting SlidingWindowMap node.");
-        auto& mapBuilder = typeBuilder.asSlidingWindowMap();
+            Kind::MapWithOffsets,
+            "Incompatible encoding layout node. Expecting MapWithOffsets node.");
+        auto& mapBuilder = typeBuilder.asMapWithOffsets();
         SET_STREAM_CONTEXT(
-            mapBuilder, offsetsDescriptor, SlidingWindowMap::OffsetsStream);
+            mapBuilder, offsetsDescriptor, MapWithOffsets::OffsetsStream);
         SET_STREAM_CONTEXT(
-            mapBuilder, lengthsDescriptor, SlidingWindowMap::LengthsStream);
+            mapBuilder, lengthsDescriptor, MapWithOffsets::LengthsStream);
         if (encodingLayoutTree.childrenCount() > 0) {
           NIMBLE_CHECK(
               encodingLayoutTree.childrenCount() == 2,
-              "Invalid encoding layout tree. SlidingWindowMap node should have exactly two children.");
+              "Invalid encoding layout tree. MapWithOffsets node should have exactly two children.");
           initializeEncodingLayouts(
               mapBuilder.keys(), encodingLayoutTree.child(0));
           initializeEncodingLayouts(
@@ -2187,6 +2312,8 @@ Writer::Writer(
            .chunkStatsVersion = context_->options().chunkStatsVersion,
            .chunkStatsMinAvgChunks = context_->options().chunkStatsMinAvgChunks,
            .maxChunkStringStatSize = context_->options().maxChunkStringStatSize,
+           .recordChunkBoundaryOrder =
+               context_->options().recordChunkBoundaryOrder,
            .stripeGroupEncodingLayout =
                context_->options().experimentalStripeGroupEncodingLayout,
            .stripeGroupEncodingLayoutReadFactors =
@@ -3273,6 +3400,14 @@ void Writer::encodeStream(
   // NOTE: we always expect the stream to be empty as encodeStream is only
   // used in non-chunked mode.
   NIMBLE_CHECK(encodedStream.chunks.empty());
+  // With chunking off the stream is encoded once, whole, so this is where its
+  // stripe shared dictionary is evaluated.
+  evaluateStripeDictionary(
+      streamData,
+      *context_,
+      *encodingBuffer_,
+      encodingScratchBufferPool,
+      encodingBufferPool);
   auto& chunk = encodedStream.chunks.emplace_back();
   const auto chunkBytes = encodeChunk(
       streamData, chunk, encodingScratchBufferPool, encodingBufferPool);
@@ -3420,14 +3555,21 @@ bool Writer::encodeStreamChunk(
     uint64_t& streamBytes,
     std::atomic_uint64_t& chunkBytes,
     std::atomic_uint64_t& logicalBytes) {
-  const bool chunkingDisabled = noChunking(streamData);
-  if (chunkingDisabled && !lastChunk) {
+  if (disableEarlyChunking(streamData) && !lastChunk) {
     return false;
   }
+
+  evaluateStripeDictionary(
+      streamData,
+      *context_,
+      *encodingBuffer_,
+      encodingScratchBufferPool,
+      encodingBufferPool);
 
   bool writtenChunk{false};
   logicalBytes += streamData.memoryUsed();
   auto& streamChunks = encodedStream.chunks;
+  const bool chunkingDisabled = noChunking(streamData);
   // Protected streams reach this path only at stripe close. Raising the cap
   // to the complete buffered size makes the chunker emit at most one chunk.
   const auto streamMaxChunkSize = chunkingDisabled
@@ -3815,7 +3957,7 @@ bool Writer::evaluateFlushPolicy() {
       std::vector<uint32_t> indices;
       indices.reserve(streamCount);
       for (uint32_t streamIndex = 0; streamIndex < streamCount; ++streamIndex) {
-        if (!noChunking(*streams[streamIndex].second) &&
+        if (!disableEarlyChunking(*streams[streamIndex].second) &&
             streams[streamIndex].second->memoryUsed() >= maxChunkSize) {
           indices.push_back(streamIndex);
         }
@@ -3854,7 +3996,7 @@ bool Writer::evaluateFlushPolicy() {
         streamIndices.reserve(streams.size());
         for (uint32_t streamIndex = 0; streamIndex < streams.size();
              ++streamIndex) {
-          if (!noChunking(*streams[streamIndex].second)) {
+          if (!disableEarlyChunking(*streams[streamIndex].second)) {
             streamIndices.push_back(streamIndex);
           }
         }

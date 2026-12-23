@@ -3,15 +3,21 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
-    "id" : 0
+    "fieldId" : {
+      "id" : 0
+    }
   }, {
     "name" : "theta",
     "type" : "binary",
-    "id" : 1
+    "fieldId" : {
+      "id" : 1
+    }
   }, {
     "name" : "hll",
     "type" : "binary",
-    "id" : 2
+    "fieldId" : {
+      "id" : 2
+    }
   } ],
   "primaryKeys" : [ "id" ],
   "partitionKeys" : [ ],

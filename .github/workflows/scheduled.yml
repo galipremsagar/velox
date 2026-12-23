@@ -459,11 +459,53 @@ jobs:
           path: velox/_build/debug/velox/exec/fuzzer/velox_spatial_join_fuzzer
           retention-days: ${{ env.RETENTION }}
 
+      # The fuzzer jobs run the binaries in other images, which can lack the
+      # shared libraries that this image links them with: libatomic, and the
+      # dependencies that this image builds from source into /usr/local. The
+      # loader of the Presto and Spark images does not search /usr/local, and
+      # their dependencies there are Release builds, which must not mix with
+      # this Debug Velox. Each job puts the downloaded libvelox artifact on
+      # LD_LIBRARY_PATH, so these libraries ship in it, each under the name
+      # the binaries ask for. The loader of this image does not search
+      # /usr/local either, so ldd gets it on LD_LIBRARY_PATH, and any library
+      # that ldd still cannot find fails the step.
+      - name: Collect libvelox and its runtime libraries
+        run: |
+          mkdir -p _build/debug/fuzzer-libs
+          cp _build/debug/lib/libvelox.so _build/debug/fuzzer-libs/
+          libraries="$(
+            LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}" \
+            ldd _build/debug/lib/libvelox.so \
+            _build/debug/velox/expression/fuzzer/velox_expression_fuzzer_test \
+            _build/debug/velox/expression/fuzzer/spark_expression_fuzzer_test \
+            _build/debug/velox/functions/sparksql/fuzzer/spark_aggregation_fuzzer_test \
+            _build/debug/velox/functions/prestosql/fuzzer/velox_aggregation_fuzzer_test \
+            _build/debug/velox/exec/fuzzer/velox_join_fuzzer \
+            _build/debug/velox/exec/fuzzer/velox_exchange_fuzzer \
+            _build/debug/velox/functions/prestosql/fuzzer/velox_window_fuzzer_test \
+            _build/debug/velox/exec/fuzzer/velox_cache_fuzzer \
+            _build/debug/velox/exec/tests/velox_table_evolution_fuzzer_test \
+            _build/debug/velox/exec/fuzzer/velox_memory_arbitration_fuzzer \
+            _build/debug/velox/exec/fuzzer/velox_row_number_fuzzer \
+            _build/debug/velox/exec/fuzzer/velox_topn_row_number_fuzzer \
+            _build/debug/velox/functions/prestosql/fuzzer/velox_writer_fuzzer_test \
+            _build/debug/velox/exec/fuzzer/velox_spatial_join_fuzzer
+          )"
+          if grep -F 'not found' <<<"$libraries"; then
+            exit 1
+          fi
+          awk '$2 == "=>" && ($3 ~ /^\/usr\/local\// || $1 ~ /^libatomic\.so/) { print $1, $3 }' <<<"$libraries" |
+            sort -u |
+            while read -r name path; do
+              cp -L "$path" "_build/debug/fuzzer-libs/$name"
+            done
+          ls -l _build/debug/fuzzer-libs
+
       - name: Upload shared library
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: libvelox
-          path: velox/_build/debug/lib/libvelox.so
+          path: velox/_build/debug/fuzzer-libs/
           retention-days: ${{ env.RETENTION }}
 
   compile-baseline-local-runner:

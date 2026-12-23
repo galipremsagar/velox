@@ -451,6 +451,79 @@ TEST_F(OperatorUtilsTest, gatherCopy) {
   }
 }
 
+TEST_F(OperatorUtilsTest, gatherCopyRunsOfComplexRows) {
+  constexpr vector_size_t kNumRows{20};
+  const auto makeSource = [&](int32_t base) {
+    return makeRowVector({
+        makeArrayVector<int32_t>(
+            kNumRows,
+            [](auto row) { return row % 3; },
+            [base](auto row) { return base + row; },
+            [](auto row) { return row == 5; }),
+        makeRowVector(
+            {makeFlatVector<int32_t>(
+                kNumRows, [base](auto row) { return base + row; })},
+            [](auto row) { return row == 7; }),
+        makeMapVector<int32_t, int64_t>(
+            kNumRows,
+            [](auto row) { return row % 2; },
+            [base](auto row) { return base + row; },
+            [](auto row) { return row; }),
+    });
+  };
+  const auto first = makeSource(0);
+  const auto second = makeSource(1'000);
+
+  // Runs of consecutive rows of one source, a run cut by a gap in the source
+  // rows, and alternating sources.
+  const std::vector<std::pair<const RowVector*, vector_size_t>> rows{
+      {first.get(), 3},
+      {first.get(), 4},
+      {first.get(), 5},
+      {first.get(), 6},
+      {first.get(), 7},
+      {first.get(), 9},
+      {first.get(), 10},
+      {second.get(), 11},
+      {second.get(), 12},
+      {first.get(), 13},
+      {second.get(), 0},
+      {second.get(), 19},
+  };
+  std::vector<const RowVector*> sources;
+  std::vector<vector_size_t> sourceIndices;
+  for (const auto& [source, row] : rows) {
+    sources.emplace_back(source);
+    sourceIndices.emplace_back(row);
+  }
+
+  constexpr vector_size_t kTargetIndex{4};
+  auto target =
+      BaseVector::create<RowVector>(first->type(), kNumRows, pool_.get());
+  for (auto i = 0; i < target->childrenSize(); ++i) {
+    target->childAt(i)->resize(kNumRows);
+  }
+  gatherCopy(
+      target.get(),
+      kTargetIndex,
+      static_cast<vector_size_t>(rows.size()),
+      sources,
+      sourceIndices);
+
+  for (auto column = 0; column < target->childrenSize(); ++column) {
+    SCOPED_TRACE(fmt::format("column {}", column));
+    const auto& vector = target->childAt(column);
+    for (auto i = 0; i < rows.size(); ++i) {
+      const auto* source = sources[i]->childAt(column).get();
+      ASSERT_EQ(
+          vector->isNullAt(kTargetIndex + i),
+          source->isNullAt(sourceIndices[i]));
+      ASSERT_TRUE(
+          vector->equalValueAt(source, kTargetIndex + i, sourceIndices[i]));
+    }
+  }
+}
+
 TEST_F(OperatorUtilsTest, gatherCopyEncoding) {
   std::shared_ptr<const RowType> rowType;
   std::shared_ptr<const RowType> reversedRowType;

@@ -21,9 +21,10 @@
 #include <folly/container/F14Set.h>
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <optional>
 #include <unordered_set>
+
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -82,18 +83,6 @@ std::vector<std::string> checkPrimaryKeys(
   return nonPartitionKeys;
 }
 
-// Parses 'value' of the boolean table option 'key', in any capitalization.
-bool parseBooleanOption(std::string_view key, std::string_view value) {
-  std::string lower{value};
-  folly::toLowerAscii(lower);
-  if (lower == "true") {
-    return true;
-  }
-  VELOX_USER_CHECK_EQ(
-      lower, "false", "Paimon table option must be true or false: {}", key);
-  return false;
-}
-
 // Returns 'value' of the 'changelog-producer' table option in lower case, after
 // checking that it is a PaimonChangelogProducer value in any capitalization.
 std::string parseChangelogProducer(std::string_view value) {
@@ -109,56 +98,8 @@ std::string parseChangelogProducer(std::string_view value) {
   return lower;
 }
 
-// Parses an int option as Java's Integer.parseInt does: an optional sign, then
-// decimal digits.
-int32_t parseIntegerOption(std::string_view key, std::string_view value) {
-  auto digits = value;
-  const bool negative = digits.starts_with('-');
-  if (negative || digits.starts_with('+')) {
-    digits.remove_prefix(1);
-  }
-  const bool isNumber = !digits.empty() &&
-      std::all_of(digits.begin(), digits.end(), [](char digit) {
-        return digit >= '0' && digit <= '9';
-      });
-  VELOX_USER_CHECK(isNumber, "Paimon table option must be an integer: {}", key);
-  int64_t magnitude{0};
-  for (const char digit : digits) {
-    magnitude = magnitude * 10 + (digit - '0');
-    // 2^31 is the magnitude of the smallest int.
-    VELOX_USER_CHECK_LE(
-        magnitude,
-        int64_t{1} << 31,
-        "Paimon table option must be an integer: {}",
-        key);
-  }
-  const auto result = negative ? -magnitude : magnitude;
-  VELOX_USER_CHECK_LE(
-      result,
-      std::numeric_limits<int32_t>::max(),
-      "Paimon table option must be an integer: {}",
-      key);
-  return static_cast<int32_t>(result);
-}
-
 bool contains(const std::vector<std::string>& names, const std::string& name) {
   return std::find(names.begin(), names.end(), name) != names.end();
-}
-
-// Splits a list option as Java's String.split(",") does: drops trailing empty
-// fields, and returns a value without commas whole.
-std::vector<std::string> splitList(std::string_view value) {
-  if (value.find(',') == std::string_view::npos) {
-    return {std::string(value)};
-  }
-  std::vector<std::string_view> pieces;
-  folly::split(',', value, pieces);
-  // Not folly::split's 'ignoreEmpty', which also drops empty fields in the
-  // middle. Java keeps those, so 'a,,b' fails as an unknown column.
-  while (!pieces.empty() && pieces.back().empty()) {
-    pieces.pop_back();
-  }
-  return {pieces.begin(), pieces.end()};
 }
 
 using FieldAggregation = PaimonTableHandle::MergeOptions::FieldAggregation;
@@ -193,14 +134,16 @@ FieldAggregation makeFieldAggregation(
   aggregation.function = std::move(function);
   if (auto it = options.find(PaimonTableOptions::fieldIgnoreRetract(column));
       it != options.end()) {
-    aggregation.ignoreRetract = parseBooleanOption(it->first, it->second);
+    aggregation.ignoreRetract =
+        PaimonTableOptions::parseBoolean(it->first, it->second);
   }
   const auto& name = aggregation.function;
   if (name == PaimonAggregateFunction::kCollect ||
       name == PaimonAggregateFunction::kListAgg) {
     if (auto it = options.find(PaimonTableOptions::fieldDistinct(column));
         it != options.end()) {
-      aggregation.distinct = parseBooleanOption(it->first, it->second);
+      aggregation.distinct =
+          PaimonTableOptions::parseBoolean(it->first, it->second);
     }
   }
   if (name == PaimonAggregateFunction::kListAgg) {
@@ -214,7 +157,7 @@ FieldAggregation makeFieldAggregation(
       name == PaimonAggregateFunction::kNestedPartialUpdate) {
     if (auto it = options.find(PaimonTableOptions::fieldNestedKey(column));
         it != options.end()) {
-      for (const auto& field : splitList(it->second)) {
+      for (const auto& field : PaimonTableOptions::splitList(it->second)) {
         aggregation.nestedKey.emplace_back(folly::trimWhitespace(field));
       }
     }
@@ -222,7 +165,8 @@ FieldAggregation makeFieldAggregation(
   if (name == PaimonAggregateFunction::kNestedUpdate) {
     if (auto it = options.find(PaimonTableOptions::fieldCountLimit(column));
         it != options.end()) {
-      aggregation.countLimit = parseIntegerOption(it->first, it->second);
+      aggregation.countLimit =
+          PaimonTableOptions::parseInteger(it->first, it->second);
     }
   }
   if (name == PaimonAggregateFunction::kMergeMapWithKeyTime) {
@@ -287,7 +231,7 @@ std::vector<SequenceGroup> parseSequenceGroups(
   for (const auto& key : keys) {
     const auto index = groups.size();
     SequenceGroup group;
-    group.sequenceFields = splitList(
+    group.sequenceFields = PaimonTableOptions::splitList(
         std::string_view(key).substr(
             kPrefix.size(), key.size() - kPrefix.size() - kSuffix.size()));
     // Only a key of commas, such as 'fields.,.sequence-group', has none. Such a
@@ -299,7 +243,7 @@ std::vector<SequenceGroup> parseSequenceGroups(
     for (const auto& name : group.sequenceFields) {
       checkColumn(name);
     }
-    for (auto& name : splitList(options.at(key))) {
+    for (auto& name : PaimonTableOptions::splitList(options.at(key))) {
       checkColumn(name);
       // A sequence field that its own group lists stays a sequence field, as
       // in Paimon Java.
@@ -382,7 +326,7 @@ void parsePartialUpdateOptions(
           options.find(PaimonTableOptions::kPartialUpdateRemoveRecordOnDelete);
       it != options.end()) {
     mergeOptions.partialUpdateRemoveRecordOnDelete =
-        parseBooleanOption(it->first, it->second);
+        PaimonTableOptions::parseBoolean(it->first, it->second);
   }
   mergeOptions.sequenceGroups = parseSequenceGroups(rowType, options);
   mergeOptions.fieldAggregations = parsePartialUpdateAggregations(
@@ -414,7 +358,7 @@ void parsePartialUpdateOptions(
   if (removeRecordIt == options.end()) {
     return;
   }
-  for (auto& name : splitList(removeRecordIt->second)) {
+  for (auto& name : PaimonTableOptions::splitList(removeRecordIt->second)) {
     const bool sequenceField = std::any_of(
         mergeOptions.sequenceGroups.begin(),
         mergeOptions.sequenceGroups.end(),
@@ -453,7 +397,8 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
         PaimonTableOptions::kDeduplicateIgnoreDelete,
         PaimonTableOptions::kPartialUpdateIgnoreDelete}) {
     if (auto it = options.find(key); it != options.end()) {
-      mergeOptions.ignoreDelete = parseBooleanOption(key, it->second);
+      mergeOptions.ignoreDelete =
+          PaimonTableOptions::parseBoolean(key, it->second);
       break;
     }
   }
@@ -493,7 +438,7 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
   if (auto it = options.find(PaimonTableOptions::kSequenceSnapshotOrdering);
       it != options.end()) {
     mergeOptions.sequenceSnapshotOrdering =
-        parseBooleanOption(it->first, it->second);
+        PaimonTableOptions::parseBoolean(it->first, it->second);
   }
   VELOX_USER_CHECK(
       mergeOptions.sequenceFields.empty() ||
@@ -512,7 +457,8 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
        {PaimonTableOptions::kDeletionVectorsEnabled,
         PaimonTableOptions::kForceLookup}) {
     if (auto it = options.find(key); it != options.end()) {
-      mergeOptions.needLookup |= parseBooleanOption(key, it->second);
+      mergeOptions.needLookup |=
+          PaimonTableOptions::parseBoolean(key, it->second);
     }
   }
 
@@ -522,7 +468,7 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
             options.find(PaimonTableOptions::kAggregationRemoveRecordOnDelete);
         it != options.end()) {
       mergeOptions.aggregationRemoveRecordOnDelete =
-          parseBooleanOption(it->first, it->second);
+          PaimonTableOptions::parseBoolean(it->first, it->second);
     }
   }
   if (mergeOptions.mergeEngine == PaimonMergeEngine::kAggregation) {
@@ -535,42 +481,98 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
   return mergeOptions;
 }
 
+// Checks that 'id' is a field ID that no other field of the table has, and adds
+// it to 'ids'.
+void checkFieldId(int32_t id, std::unordered_set<int32_t>& ids) {
+  VELOX_USER_CHECK_GE(id, 0, "Paimon field ID must be nonnegative");
+  VELOX_USER_CHECK(ids.insert(id).second, "Duplicate Paimon field ID {}", id);
+}
+
+// Checks that 'fieldId' holds the field IDs of the fields nested in a column of
+// 'type', and adds them to 'ids'.
+void checkNestedFieldIds(
+    const Type& type,
+    const PaimonFieldId& fieldId,
+    std::unordered_set<int32_t>& ids) {
+  VELOX_USER_CHECK_EQ(
+      fieldId.children.size(),
+      type.size(),
+      "Paimon field IDs must be aligned to nested fields: field {}",
+      fieldId.id);
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    const auto& child = fieldId.children[i];
+    if (type.isRow()) {
+      checkFieldId(child.id, ids);
+    } else {
+      VELOX_USER_CHECK_EQ(
+          child.id,
+          -1,
+          "Paimon array elements and map keys and values must have no field "
+          "ID: field {}",
+          fieldId.id);
+    }
+    checkNestedFieldIds(*type.childAt(i), child, ids);
+  }
+}
+
+// Checks 'schemas' of a table handle whose current schema 'schemaId' has
+// columns 'rowType' with field IDs 'fieldIds'.
+void checkSchemas(
+    const std::unordered_map<int64_t, PaimonTableHandle::Schema>& schemas,
+    int64_t schemaId,
+    const RowType& rowType,
+    const std::vector<PaimonFieldId>& fieldIds) {
+  if (schemas.empty()) {
+    return;
+  }
+  for (const auto& [id, schema] : schemas) {
+    VELOX_USER_CHECK_GE(id, 0, "Paimon schema ID must be nonnegative");
+    VELOX_USER_CHECK_NOT_NULL(
+        schema.rowType, "Paimon schema must have columns: {}", id);
+    VELOX_USER_CHECK_EQ(
+        schema.fieldIds.size(),
+        schema.rowType->size(),
+        "Paimon field IDs must be aligned to the columns of schema {}",
+        id);
+    std::unordered_set<int32_t> ids;
+    for (column_index_t i = 0; i < schema.rowType->size(); ++i) {
+      checkFieldId(schema.fieldIds[i].id, ids);
+      checkNestedFieldIds(*schema.rowType->childAt(i), schema.fieldIds[i], ids);
+    }
+  }
+  const auto it = schemas.find(schemaId);
+  VELOX_USER_CHECK(
+      it != schemas.end(),
+      "Paimon table schemas must include the current schema: {}",
+      schemaId);
+  const auto& [_, current] = *it;
+  VELOX_USER_CHECK(
+      *current.rowType == rowType,
+      "Paimon schema must have the columns of the table: {}",
+      schemaId);
+  VELOX_USER_CHECK(
+      current.fieldIds == fieldIds,
+      "Paimon schema must have the field IDs of the table: {}",
+      schemaId);
+}
+
 } // namespace
 
 // static
-std::string PaimonTableOptions::fieldAggregateFunction(
-    std::string_view column) {
-  return fmt::format("fields.{}.aggregate-function", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldIgnoreRetract(std::string_view column) {
-  return fmt::format("fields.{}.ignore-retract", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldDistinct(std::string_view column) {
-  return fmt::format("fields.{}.distinct", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldListAggDelimiter(std::string_view column) {
-  return fmt::format("fields.{}.list-agg-delimiter", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldNestedKey(std::string_view column) {
-  return fmt::format("fields.{}.nested-key", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldCountLimit(std::string_view column) {
-  return fmt::format("fields.{}.count-limit", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldTsField(std::string_view column) {
-  return fmt::format("fields.{}.ts-field", column);
+PaimonFieldId PaimonTableHandle::fieldIdFromColumnId(
+    const std::string& name,
+    int32_t id,
+    const Type& type) {
+  VELOX_USER_CHECK(
+      !type.isRow(),
+      "Paimon table handle must have the field IDs of nested row fields: {}",
+      name);
+  PaimonFieldId fieldId{.id = id, .children = {}};
+  fieldId.children.reserve(type.size());
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    fieldId.children.push_back(fieldIdFromColumnId(name, -1, *type.childAt(i)));
+  }
+  return fieldId;
 }
 
 PaimonTableHandle::PaimonTableHandle(
@@ -578,7 +580,7 @@ PaimonTableHandle::PaimonTableHandle(
     std::string tableName,
     int64_t schemaId,
     RowTypePtr rowType,
-    std::vector<int32_t> fieldIds,
+    std::vector<PaimonFieldId> fieldIds,
     PaimonTableType tableType,
     std::vector<std::string> partitionKeys,
     std::unordered_map<std::string, std::string> options,
@@ -587,16 +589,18 @@ PaimonTableHandle::PaimonTableHandle(
     std::vector<connector::FileColumnHandlePtr> filterColumnHandles,
     double sampleRate,
     std::string dbName,
-    std::vector<std::string> primaryKeys)
+    std::vector<std::string> primaryKeys,
+    std::unordered_map<int64_t, Schema> schemas)
     : connector::FileTableHandle(
           std::move(connectorId),
           std::move(tableName),
+          std::move(dbName),
           std::move(subfieldFilters),
           std::move(remainingFilter),
           storedDataColumns(rowType, partitionKeys),
           /*tableParameters=*/{},
           sampleRate,
-          std::move(dbName)),
+          /*requiredSubfieldsComplete=*/false),
       schemaId_(schemaId),
       rowType_(std::move(rowType)),
       fieldIds_(std::move(fieldIds)),
@@ -608,17 +612,19 @@ PaimonTableHandle::PaimonTableHandle(
       nonPartitionPrimaryKeys_(
           checkPrimaryKeys(tableType_, rowType_, primaryKeys_, partitionKeys_)),
       mergeOptions_(
-          parseMergeOptions(tableType_, rowType_, primaryKeys_, options_)) {
+          parseMergeOptions(tableType_, rowType_, primaryKeys_, options_)),
+      schemas_(std::move(schemas)) {
   VELOX_USER_CHECK_GE(schemaId_, 0, "Paimon schema ID must be nonnegative");
   VELOX_USER_CHECK_EQ(
       fieldIds_.size(),
       rowType_->size(),
       "Paimon field IDs must be aligned to table columns");
   std::unordered_set<int32_t> ids;
-  for (auto id : fieldIds_) {
-    VELOX_USER_CHECK_GE(id, 0, "Paimon field ID must be nonnegative");
-    VELOX_USER_CHECK(ids.insert(id).second, "Duplicate Paimon field ID {}", id);
+  for (column_index_t i = 0; i < rowType_->size(); ++i) {
+    checkFieldId(fieldIds_[i].id, ids);
+    checkNestedFieldIds(*rowType_->childAt(i), fieldIds_[i], ids);
   }
+  checkSchemas(schemas_, schemaId_, *rowType_, fieldIds_);
   VELOX_USER_CHECK(
       std::isfinite(sampleRate) && sampleRate > 0 && sampleRate <= 1,
       "Paimon sample rate must be finite and in (0, 1]");
@@ -628,7 +634,7 @@ std::string PaimonTableHandle::toString() const {
   return fmt::format(
       "PaimonTableHandle[table {}, schemaId {}, tableType {}, dataColumns {}, "
       "sampleRate {}]",
-      tableName(),
+      name(),
       schemaId_,
       tableType_,
       dataColumns()->toString(),
@@ -641,21 +647,25 @@ folly::dynamic PaimonTableHandle::serialize() const {
         filter,
         "Null filter for subfield '{}' in table '{}'",
         subfield.toString(),
-        tableName());
+        name());
   }
   for (size_t i = 0; i < filterColumnHandles_.size(); ++i) {
     VELOX_USER_CHECK_NOT_NULL(
         filterColumnHandles_[i],
         "Null filter column handle at index {} in table '{}'",
         i,
-        tableName());
+        name());
   }
 
   folly::dynamic obj = serializeFileFields("PaimonTableHandle");
   obj["version"] = kSerdeVersion;
   obj["schemaId"] = schemaId_;
   obj["rowType"] = rowType_->serialize();
-  obj["fieldIds"] = ISerializable::serialize(fieldIds_);
+  auto fieldIds = folly::dynamic::array();
+  for (const auto& fieldId : fieldIds_) {
+    fieldIds.push_back(fieldId.serialize());
+  }
+  obj["fieldIds"] = std::move(fieldIds);
   obj["tableType"] = paimonTableTypeString(tableType_);
   obj["partitionKeys"] = ISerializable::serialize(partitionKeys_);
   obj["options"] = folly::dynamic::object;
@@ -664,6 +674,29 @@ folly::dynamic PaimonTableHandle::serialize() const {
   }
   if (!primaryKeys_.empty()) {
     obj["primaryKeys"] = ISerializable::serialize(primaryKeys_);
+  }
+  if (!schemas_.empty()) {
+    // In ID order, so that equal handles serialize equally.
+    std::vector<int64_t> ids;
+    ids.reserve(schemas_.size());
+    for (const auto& [id, _] : schemas_) {
+      ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+    auto schemaObjects = folly::dynamic::array();
+    for (const auto id : ids) {
+      const auto& schema = schemas_.at(id);
+      auto schemaFieldIds = folly::dynamic::array();
+      for (const auto& fieldId : schema.fieldIds) {
+        schemaFieldIds.push_back(fieldId.serialize());
+      }
+      folly::dynamic schemaObject = folly::dynamic::object;
+      schemaObject["id"] = id;
+      schemaObject["rowType"] = schema.rowType->serialize();
+      schemaObject["fieldIds"] = std::move(schemaFieldIds);
+      schemaObjects.push_back(std::move(schemaObject));
+    }
+    obj["schemas"] = std::move(schemaObjects);
   }
   return obj;
 }
@@ -717,13 +750,51 @@ ConnectorTableHandlePtr PaimonTableHandle::create(
     primaryKeys =
         ISerializable::deserialize<std::vector<std::string>>(it->second);
   }
+  auto rowType =
+      ISerializable::deserialize<RowType>(obj.at("rowType"), context);
+  const auto& fieldIdObjects = obj.at("fieldIds");
+  VELOX_USER_CHECK(fieldIdObjects.isArray(), "Expected Paimon field ID array");
+  VELOX_USER_CHECK_EQ(
+      fieldIdObjects.size(),
+      rowType->size(),
+      "Paimon field IDs must be aligned to table columns");
+  std::vector<PaimonFieldId> fieldIds;
+  fieldIds.reserve(fieldIdObjects.size());
+  for (column_index_t i = 0; i < rowType->size(); ++i) {
+    const auto& fieldIdObject = fieldIdObjects[i];
+    if (!fieldIdObject.isInt()) {
+      fieldIds.emplace_back(PaimonFieldId::create(fieldIdObject));
+      continue;
+    }
+    // Handles serialized before nested field IDs held one ID per column.
+    const auto fieldId =
+        PaimonFieldId::create(folly::dynamic::object("id", fieldIdObject));
+    fieldIds.emplace_back(fieldIdFromColumnId(
+        rowType->nameOf(i), fieldId.id, *rowType->childAt(i)));
+  }
+  std::unordered_map<int64_t, Schema> schemas;
+  if (auto it = obj.find("schemas"); it != obj.items().end()) {
+    VELOX_USER_CHECK(it->second.isArray(), "Expected Paimon schema array");
+    for (const auto& schemaObject : it->second) {
+      Schema schema{
+          .rowType = ISerializable::deserialize<RowType>(
+              schemaObject.at("rowType"), context),
+          .fieldIds = {}};
+      for (const auto& fieldId : schemaObject.at("fieldIds")) {
+        schema.fieldIds.push_back(PaimonFieldId::create(fieldId));
+      }
+      const auto id = schemaObject.at("id").asInt();
+      const bool inserted = schemas.emplace(id, std::move(schema)).second;
+      VELOX_USER_CHECK(inserted, "Duplicate Paimon schema: {}", id);
+    }
+  }
 
   return std::make_shared<PaimonTableHandle>(
       std::move(connectorId),
       std::move(tableName),
       ISerializable::deserialize<int64_t>(obj.at("schemaId")),
-      ISerializable::deserialize<RowType>(obj.at("rowType"), context),
-      ISerializable::deserialize<std::vector<int32_t>>(obj.at("fieldIds")),
+      std::move(rowType),
+      std::move(fieldIds),
       paimonTableTypeFromString(obj.at("tableType").asString()),
       ISerializable::deserialize<std::vector<std::string>>(
           obj.at("partitionKeys")),
@@ -733,7 +804,8 @@ ConnectorTableHandlePtr PaimonTableHandle::create(
       std::move(filterColumns),
       sampleRate,
       std::move(dbName),
-      std::move(primaryKeys));
+      std::move(primaryKeys),
+      std::move(schemas));
 }
 
 void PaimonTableHandle::registerSerDe() {

@@ -550,6 +550,14 @@ These stats are reported only by connector data or index sources.
        stripe instead of building new ones (Nimble). The index reader keeps the
        readers of each FlatMap key it read, and rebinds them to the next stripe
        that has the key. Reported only when greater than zero.
+   * - numChunkStatsBoundReads
+     -
+     - The number of chunks whose stored bounds chunk stats pruning read
+       (Nimble). Pruning reads the bounds of every chunk of a filtered column,
+       except in a stripe where the writer recorded that the column's chunk
+       bounds are sorted and the filter is a single range: there it
+       binary-searches them, reading at most about 2 * log2(chunks) chunks'
+       bounds. Reported only when greater than zero.
    * - indexStripeLoadWallNanos
      - nanos
      - Wall time spent loading stripes (or equivalent format-specific load
@@ -681,3 +689,10 @@ engines, a merged split reads each file once and reports only IO stats.
      - nanos
      - The CPU time spent decoding column data. Reported across all columns,
        and by column.
+   * - | nimble.inputCopyBytes
+       | nimble.column_<nodeId>.<type>.inputCopyBytes
+     - bytes
+     - The bytes the Nimble decoder copied to join column data that its input
+       stream returned in separate pieces, such as a chunk spanning two IOBuf
+       segments of a zero-copy read. Reported across all columns and by
+       column.

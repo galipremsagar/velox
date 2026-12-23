@@ -690,6 +690,9 @@ TEST_F(PrintPlanWithStatsTest, tableWriterWithTableScan) {
           {MatchesRegex(
               "      numWrittenFiles\\s+sum: .+, count: 1, min: .+, max: .+")},
           {MatchesRegex(
+               "      queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
+           true},
+          {MatchesRegex(
               "      runningAddInputWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
           {MatchesRegex(
               "      runningFinishWallNanos\\s+sum: .+, count: 1, min: .+, max: .+")},
@@ -761,6 +764,11 @@ TEST_F(PrintPlanWithStatsTest, tableWriterWithTableScan) {
               "        processedStrides [ ]* sum: 1, count: 1, min: 1, max: 1, avg: 1")},
           {MatchesRegex(
               "        processedUnits   [ ]* sum: .+, count: .+, min: .+, max: .+")},
+          // A driver reports the time it waited in the executor queue on the
+          // operator it resumes at, only if it waited.
+          {MatchesRegex(
+               "        queuedWallNanos\\s+sum: .+, count: 1, min: .+, max: .+"),
+           true},
           {MatchesRegex(
                "        preloadedSplits[ ]+sum: .+, count: .+, min: .+, max: .+"),
            true},

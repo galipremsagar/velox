@@ -3,19 +3,27 @@
   "columns" : [ {
     "name" : "id",
     "type" : "bigint",
-    "id" : 0
+    "fieldId" : {
+      "id" : 0
+    }
   }, {
     "name" : "name",
     "type" : "string",
-    "id" : 1
+    "fieldId" : {
+      "id" : 1
+    }
   }, {
     "name" : "score",
     "type" : "double",
-    "id" : 2
+    "fieldId" : {
+      "id" : 2
+    }
   }, {
     "name" : "count",
     "type" : "int",
-    "id" : 3
+    "fieldId" : {
+      "id" : 3
+    }
   } ],
   "primaryKeys" : [ "id" ],
   "partitionKeys" : [ ],
