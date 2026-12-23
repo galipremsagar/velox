@@ -1010,12 +1010,12 @@ class NimbleScanTest : public HiveConnectorTestBase {
 
   // Returns the parsed data streams of the top level scalar columns of each
   // stripe of the last written file.
-  std::vector<std::vector<wave::NimbleStream>> parseStripes() {
+  std::vector<std::vector<wave::EncodedStream>> parseStripes() {
     auto file = std::make_shared<LocalReadFile>(files_.back()->getPath());
     auto readerBase = openReader();
     const auto& tablet = readerBase->tablet();
     const auto& row = readerBase->nimbleSchema()->asRow();
-    std::vector<std::vector<wave::NimbleStream>> stripes;
+    std::vector<std::vector<wave::EncodedStream>> stripes;
     for (uint32_t stripe = 0; stripe < tablet.stripeCount(); ++stripe) {
       auto& columns = stripes.emplace_back();
       for (const auto& child : row.children()) {

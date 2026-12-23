@@ -25,8 +25,8 @@ namespace facebook::nimble {
 /// Returns a reader of a column that outputs 'requestedType', an OPAQUE type,
 /// without decoding the column. It reads the column's streams as chunks, and
 /// hands each batch's chunks to 'decoder', which makes the output vector.
-/// Reads scalar columns, with no filters. A stripe of only nulls gets a reader
-/// of nulls.
+/// Reads scalar columns, and ARRAY columns of scalars, deduplicated or not,
+/// with no filters. A stripe of only nulls gets a reader of nulls.
 std::unique_ptr<velox::dwio::common::SelectiveColumnReader>
 createEncodedColumnReader(
     const velox::TypePtr& requestedType,

@@ -179,8 +179,7 @@ PaimonMergeSplitReader::PaimonMergeSplitReader(
           fileHandleFactory,
           executor,
           scanSpec),
-      paimonSplit_(std::move(paimonSplit)),
-      paimonTableHandle_(tableHandle) {}
+      paimonSplit_(std::move(paimonSplit)) {}
 
 uint64_t PaimonMergeSplitReader::next(uint64_t size, VectorPtr& output) {
   if (rowSelections_.empty()) {

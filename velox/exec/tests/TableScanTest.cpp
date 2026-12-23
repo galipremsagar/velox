@@ -2014,6 +2014,84 @@ TEST_F(TableScanTest, preloadingSplitClose) {
   latch.wait();
 }
 
+// The scan takes the second split once its preload is done, at which point the
+// task stops tracking the split, and then fails before taking the split's data
+// source. Only the scan can then close the data source, which references the
+// split and holds memory from the query's pools.
+DEBUG_ONLY_TEST_F(TableScanTest, failAfterTakingPreloadedSplit) {
+  const auto vectors = makeVectors(2, 100);
+  const auto filePaths = writeToFiles(vectors);
+  const auto plan = tableScanNode();
+  const auto scanNodeId = plan->id();
+  auto firstSplit = makeHiveSplit(filePaths[0]->getPath());
+  auto secondSplit = makeHiveSplit(filePaths[1]->getPath());
+  const std::weak_ptr<connector::ConnectorSplit> weakSecondSplit =
+      secondSplit.connectorSplit;
+
+  // Holds the driver until both splits are queued, so that its first split
+  // request preloads both.
+  std::atomic_bool driverStarted{false};
+  folly::Baton<> driverWaiting;
+  folly::Baton<> splitsAdded;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (driverStarted.exchange(true)) {
+          return;
+        }
+        driverWaiting.post();
+        splitsAdded.wait();
+      }));
+
+  folly::Baton<> secondSplitPrepared;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::AsyncSource::makeItem::afterNotify",
+      std::function<void(void*)>([&](void* source) {
+        const auto split = weakSecondSplit.lock();
+        if (split != nullptr && split->dataSource.get() == source) {
+          secondSplitPrepared.post();
+        }
+      }));
+
+  std::atomic_int numSplits{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getOutput::gotSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (++numSplits == 1) {
+          // Lets the next split request take the second split ready.
+          secondSplitPrepared.wait();
+          return;
+        }
+        VELOX_FAIL("Injected failure");
+      }));
+
+  std::weak_ptr<Task> weakTask;
+  std::weak_ptr<memory::MemoryPool> weakQueryPool;
+  std::thread queryThread([&]() {
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .maxDrivers(1)
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+            .beforeTaskStart([&](Task& task) {
+              weakTask = task.shared_from_this();
+              weakQueryPool = task.queryCtx()->pool()->shared_from_this();
+            })
+            .copyResults(pool()),
+        "Injected failure");
+  });
+  driverWaiting.wait();
+  {
+    const auto task = weakTask.lock();
+    task->addSplit(scanNodeId, std::move(firstSplit));
+    task->addSplit(scanNodeId, std::move(secondSplit));
+    task->noMoreSplits(scanNodeId);
+  }
+  splitsAdded.post();
+  queryThread.join();
+  TaskMonitor::waitForAllTasksDeleted();
+  EXPECT_TRUE(weakQueryPool.expired());
+}
+
 TEST_F(TableScanTest, waitForSplit) {
   auto vectors = makeVectors(10, 1'000);
   auto filePaths = writeToFiles(vectors);

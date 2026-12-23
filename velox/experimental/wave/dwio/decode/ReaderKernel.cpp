@@ -132,6 +132,10 @@ const char* filterName(WaveFilterKind kind) {
       return "kBytesValues";
     case WaveFilterKind::kNegatedBytesValues:
       return "kNegatedBytesValues";
+    case WaveFilterKind::kHugeintRange:
+      return "kHugeintRange";
+    case WaveFilterKind::kTimestampRange:
+      return "kTimestampRange";
     default:
       VELOX_FAIL(
           "Filter kind has no compiled reader implementation: {}",
@@ -174,6 +178,9 @@ WaveTypeKind integerKind(WaveTypeKind kind) {
     case WaveTypeKind::BOOLEAN:
       // A byte per row, 0 or 1.
       return WaveTypeKind::TINYINT;
+    case WaveTypeKind::TIMESTAMP:
+    case WaveTypeKind::HUGEINT:
+      return kind;
     case WaveTypeKind::TINYINT:
     case WaveTypeKind::SMALLINT:
     case WaveTypeKind::INTEGER:
@@ -202,6 +209,10 @@ const char* typeName(WaveTypeKind kind, bool isSigned) {
       return isSigned ? "int64_t" : "uint64_t";
     case WaveTypeKind::VARCHAR:
       return "StringView";
+    case WaveTypeKind::TIMESTAMP:
+      return "WaveTimestamp";
+    case WaveTypeKind::HUGEINT:
+      return "WaveInt128";
     default:
       VELOX_UNREACHABLE();
   }
@@ -489,6 +500,10 @@ const char* filterDescription(WaveFilterKind kind) {
       return "string NOT IN, string hash set";
     case WaveFilterKind::kDictFilter:
       return "bitmap of passing dictionary indices";
+    case WaveFilterKind::kHugeintRange:
+      return "HUGEINT range";
+    case WaveFilterKind::kTimestampRange:
+      return "TIMESTAMP range";
   }
   return "unknown";
 }
@@ -497,6 +512,14 @@ const char* filterDescription(WaveFilterKind kind) {
 constexpr std::pair<const char*, const char*> kAccessorLegend[] = {
     {"NNullable", "nulls, then the values of the non-null rows"},
     {"NDict", "dictionary: indices, then the alphabet"},
+    {"NRleBp", "Parquet RLE / bit-packed hybrid runs"},
+    {"NLevelBits", "Parquet definition levels as nulls"},
+    {"NPlainByteArray", "Parquet PLAIN strings, offsets from prepare"},
+    {"NOffsetStrings", "strings at offsets from prepare"},
+    {"NByteStreamSplit", "Parquet BYTE_STREAM_SPLIT values"},
+    {"NTimestamp", "Parquet TIMESTAMP from integers of a unit"},
+    {"NInt96", "Parquet INT96 TIMESTAMP"},
+    {"NFlba", "Parquet FIXED_LEN_BYTE_ARRAY decimals"},
     {"NRle", "run lengths and run values"},
     {"NMainlyConstantString", "common string with exceptions"},
     {"NMainlyConstant", "common value with exceptions"},
@@ -524,6 +547,12 @@ constexpr std::pair<const char*, const char*> kPrepareLegend[] = {
      "with offsets from the element starts of its distinct arrays."},
     {"prepareStructNulls",
      "Makes the rank bitmap of the non-null rows of a struct."},
+    {"prepareLevelLengths",
+     "Makes the element starts, ends and nulls of a Parquet array or map from "
+     "the levels of a leaf."},
+    {"prepareLevelStructNulls",
+     "Makes the rank bitmap of the non-null rows of a struct from Parquet "
+     "definition levels."},
     {"prepareStringOffsets",
      "Makes the offsets of the strings of a Trivial string node from their "
      "lengths."},
@@ -949,7 +978,7 @@ folly::Synchronized<folly::F14FastSet<std::string>>& requestedKeys() {
 KernelSpec readerKernelSpec(const ReaderKernelKey& key) {
   KernelSpec spec;
   spec.code =
-      "#include \"velox/experimental/wave/dwio/decode/EncodingOps.cuh\"\n"
+      "#include \"velox/experimental/wave/dwio/decode/ParquetOps.cuh\"\n"
       "\nnamespace facebook::velox::wave {\n\n" +
       readerOpText(key) + fmt::format(kReaderEntries, key.blockSize) +
       "\n} // namespace facebook::velox::wave\n";

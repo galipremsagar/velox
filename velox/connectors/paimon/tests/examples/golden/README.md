@@ -1,12 +1,16 @@
 # Paimon golden tables
 
-Paimon Java 1.4.1 wrote each table here in Nimble, planned its splits and read
-them. Each case directory holds:
+Paimon Java 1.4.1 wrote each table here in Nimble, or in ORC for the `_evolved`
+cases of schema changes, which the `_evolved_nimble` cases repeat in Nimble. It
+planned the splits of each table and read them. Each case directory holds:
 
-- `table.json`: the columns as Hive type strings, their field IDs, the primary
-  and partition keys, and the table options.
+- `table.json`: the columns as Hive type strings, the field IDs of the fields
+  nested in them as `PaimonFieldId` JSON, the primary and partition keys, and
+  the table options. When data files have older schemas, also the columns and
+  field IDs of those schemas and the current one.
 - `splits.json`: the splits Paimon Java planned, as `PaimonConnectorSplit` JSON
-  with paths relative to the case directory.
+  with paths relative to the case directory. Data files of older schemas name
+  their schemas.
 - `expected.json`: the rows Paimon Java read from those splits, one JSON array
   per row. Decimals are strings, binary values are base64, and maps are arrays
   of [key, value] pairs in the order Paimon Java returned them, which the test

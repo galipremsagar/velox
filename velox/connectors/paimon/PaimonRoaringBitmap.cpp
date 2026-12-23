@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -230,12 +232,38 @@ bool efficientRun(int32_t numRuns, int32_t cardinality) {
   return 2 + 4 * numRuns <= std::min(kRoaringBitmapBytes, 2 * cardinality + 2);
 }
 
+// Returns whether 'values', the values of an array container as stored,
+// strictly increase, as Java's arrays do. Deserialization does not check it.
+// std::is_sorted() would accept repeated values.
+bool increasing(const std::vector<uint16_t>& values) {
+  return std::adjacent_find(
+             values.begin(), values.end(), std::greater_equal<uint16_t>()) ==
+      values.end();
+}
+
 // Returns the container Java's Container.ior returns for 'input' ORed into
 // 'container'.
 RoaringContainer orRoaringContainers(
     const RoaringContainer& container,
     const RoaringContainer& input) {
   using Kind = RoaringContainer::Kind;
+  // Arrays whose values fit an array merge into the array that the bitmap
+  // below would give, without its 8 KB of words. std::set_union() returns the
+  // union only of strictly increasing inputs. Arrays of malformed bitmaps
+  // take the bitmap, which accepts values in any order.
+  if (container.kind == Kind::kArray && input.kind == Kind::kArray &&
+      container.values.size() + input.values.size() <= kRoaringMaxArrayValues &&
+      increasing(container.values) && increasing(input.values)) {
+    RoaringContainer result{Kind::kArray};
+    result.values.reserve(container.values.size() + input.values.size());
+    std::set_union(
+        container.values.begin(),
+        container.values.end(),
+        input.values.begin(),
+        input.values.end(),
+        std::back_inserter(result.values));
+    return result;
+  }
   RoaringWords words{};
   setRoaringValues(container, words.data());
   setRoaringValues(input, words.data());

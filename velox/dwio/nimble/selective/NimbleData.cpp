@@ -53,8 +53,8 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
       return &type.asMap().lengthsDescriptor();
     case Kind::ArrayWithOffsets:
       return &type.asArrayWithOffsets().offsetsDescriptor();
-    case Kind::SlidingWindowMap:
-      return &type.asSlidingWindowMap().offsetsDescriptor();
+    case Kind::MapWithOffsets:
+      return &type.asMapWithOffsets().offsetsDescriptor();
     case Kind::SlidingWindowArray:
       return &type.asSlidingWindowArray().offsetsDescriptor();
     case Kind::FlatMap:
@@ -83,13 +83,13 @@ NimbleData::NimbleData(
       nullsDescriptor_(nullsDescriptor(*nimbleType)),
       streams_(&streams),
       pool_(&memoryPool),
-      inMapDecoder_(inMapDecoder),
       encodingFactory_(&encodingFactory),
       lazyColumnIo_(lazyColumnIo),
       preserveDictionaryEncoding_(preserveDictionaryEncoding),
       decodingStats_(decodingStats),
       dictionaryAwareReads_(dictionaryAwareReads),
-      scanFastPath_(scanFastPath) {
+      scanFastPath_(scanFastPath),
+      inMapDecoder_(inMapDecoder) {
   nullsDecoder_ = makeNullsDecoder();
 
   // Nimble encodings hand out StringViews into decoder-owned buffers, which the
@@ -98,8 +98,21 @@ NimbleData::NimbleData(
 }
 
 void NimbleData::setNullsOnlyDecoder(ChunkedDecoder* decoder) {
-  if (scanFastPath_ && inMapDecoder_ == nullptr) {
+  NIMBLE_CHECK_NULL(
+      nullsDecoder_.get(),
+      "Nulls-only reads must not be enabled on a column with a nulls stream.");
+  if (scanFastPath_) {
     nullsOnlyDecoder_ = decoder;
+  }
+}
+
+void NimbleData::setInMapDecoder(ChunkedDecoder* inMapDecoder) {
+  inMapDecoder_ = inMapDecoder;
+
+  // Drops the in-map bits of the previous stripe. This stripe has the key in
+  // every row, so inMapBuffer() must return null, not the old bits.
+  if (inMapDecoder_ == nullptr) {
+    inMap_.reset();
   }
 }
 
@@ -128,19 +141,23 @@ void NimbleData::readNulls(
   }
   nulls->setSize(numBytes);
   auto* nullsPtr = nulls->asMutable<uint64_t>();
+  const uint64_t* inMap{nullptr};
+  if (inMapDecoder_ != nullptr) {
+    dwio::common::ensureCapacity<char>(inMap_, numBytes, pool_);
+    inMapDecoder_->nextBools(
+        inMap_->asMutable<uint64_t>(), numValues, incomingNulls);
+    inMap = inMap_->as<uint64_t>();
+  }
   if (readScalarNulls) {
-    nullsOnlyDecoder_->nextNulls(nullsPtr, numValues, incomingNulls);
-  } else if (inMapDecoder_) {
+    // Rows without the key have no entry in the value stream, and come out
+    // null.
+    nullsOnlyDecoder_->nextNulls(
+        nullsPtr, numValues, inMap != nullptr ? inMap : incomingNulls);
+  } else if (inMap != nullptr) {
     if (nullsDecoder_) {
-      dwio::common::ensureCapacity<char>(inMap_, numBytes, pool_);
-      inMapDecoder_->nextBools(
-          inMap_->asMutable<uint64_t>(), numValues, incomingNulls);
-      nullsDecoder_->nextBools(nullsPtr, numValues, inMap_->as<uint64_t>());
+      nullsDecoder_->nextBools(nullsPtr, numValues, inMap);
     } else {
-      dwio::common::ensureCapacity<char>(inMap_, numBytes, pool_);
-      inMapDecoder_->nextBools(
-          inMap_->asMutable<uint64_t>(), numValues, incomingNulls);
-      std::memcpy(nullsPtr, inMap_->as<uint64_t>(), numBytes);
+      std::memcpy(nullsPtr, inMap, numBytes);
     }
   } else if (nullsDecoder_) {
     nullsDecoder_->nextBools(nullsPtr, numValues, incomingNulls);
@@ -156,7 +173,10 @@ const velox::BufferPtr& NimbleData::getPreloadedValues() {
 
 uint64_t NimbleData::skipNulls(uint64_t numValues, bool nullsOnly) {
   if (nullsOnly && nullsOnlyDecoder_ != nullptr) {
-    nullsOnlyDecoder_->skip(static_cast<int64_t>(numValues));
+    // Skips the in-map stream, if any, and counts the rows with the key, which
+    // are the rows the value stream has an entry for.
+    const auto numRowsWithKey = skipNulls(numValues, /*nullsOnly=*/false);
+    nullsOnlyDecoder_->skip(static_cast<int64_t>(numRowsWithKey));
     return 0;
   }
   if (!nullsDecoder_ && !inMapDecoder_) {
@@ -199,10 +219,10 @@ const uint64_t* NimbleData::readSkippedNulls(velox::vector_size_t numValues) {
 
 ChunkedDecoder NimbleData::makeScalarDecoder() {
   const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -250,7 +270,7 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeNullsDecoder() {
 }
 
 bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
 
   // The current stripe has no data in the stream, for example the elements
   // stream of an array column whose arrays in that stripe are all empty.
@@ -259,7 +279,7 @@ bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
   }
   decoder.rebindStream(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       streams_->dictionaryAlphabetLoader(streamId));
   return true;
 }
@@ -268,10 +288,10 @@ ChunkedDecoder NimbleData::makeMicrosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().microsDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -285,10 +305,10 @@ ChunkedDecoder NimbleData::makeNanosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().nanosDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -308,9 +328,9 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
       return makeDecoder(
           nimbleType_->asSlidingWindowArray().lengthsDescriptor(),
           /*decodeValuesWithNulls=*/false);
-    case Kind::SlidingWindowMap:
+    case Kind::MapWithOffsets:
       return makeDecoder(
-          nimbleType_->asSlidingWindowMap().lengthsDescriptor(),
+          nimbleType_->asMapWithOffsets().lengthsDescriptor(),
           /*decodeValuesWithNulls=*/false);
     case Kind::Scalar:
     case Kind::TimestampMicroNano:

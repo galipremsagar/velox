@@ -267,6 +267,126 @@ void addMixesSection() {
               [](auto& testCase) { testCase.rowsPerSort = 256; })),
       });
 }
+
+// Section 6: packed prefix sort against fixed-slot (at both default 128-byte
+// and 56-byte caps) and normalization off. Covers single fixed-width keys,
+// types fixed-slot cannot normalize (BOOLEAN, TINYINT), shared-prefix strings,
+// and composite string/bigint keys at 56-byte (64-byte entry) and 128-byte
+// caps.
+void addPackedSection() {
+  const std::vector<NamedConfig> configs{
+      {"fixed-default", {}},
+      {"fixed-56", config([](auto& fixedConfig) {
+         fixedConfig.maxNormalizedKeyBytes = 56;
+       })},
+      {"packed-56", config([](auto& packedConfig) {
+         packedConfig.packedPrefixEnabled = true;
+         packedConfig.maxNormalizedKeyBytes = 56;
+       })},
+      {"packed-128", config([](auto& packedConfig) {
+         packedConfig.packedPrefixEnabled = true;
+         packedConfig.maxNormalizedKeyBytes = 128;
+       })},
+  };
+  auto makeCase = [](std::string name,
+                     std::vector<TypePtr> types,
+                     SortKeyCardinality cardinality,
+                     size_t sharedPrefix,
+                     double nullRatio) {
+    return variant(std::move(name), [&](auto& testCase) {
+      testCase.keyTypes = std::move(types);
+      testCase.sortOrders.assign(testCase.keyTypes.size(), core::kAscNullsLast);
+      testCase.cardinality = cardinality;
+      testCase.sharedStringPrefixLength = sharedPrefix;
+      testCase.nullRatio = nullRatio;
+    });
+  };
+  addSection(
+      "6. Packed prefix sort: off vs fixed-default vs fixed-56 vs packed-56 vs packed-128",
+      "packed",
+      {
+          compareConfigs(
+              makeCase(
+                  "1-bigint",
+                  {BIGINT()},
+                  SortKeyCardinality::kDistinct,
+                  0,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "1-boolean",
+                  {BOOLEAN()},
+                  SortKeyCardinality::kUniform,
+                  0,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "1-tinyint",
+                  {TINYINT()},
+                  SortKeyCardinality::kUniform,
+                  0,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "1-varchar-0-40B",
+                  {VARCHAR()},
+                  SortKeyCardinality::kDistinct,
+                  0,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "1-varchar-shared-20B",
+                  {VARCHAR()},
+                  SortKeyCardinality::kDistinct,
+                  20,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "varchar,bigint-1K-values",
+                  {VARCHAR(), BIGINT()},
+                  SortKeyCardinality::kUniform,
+                  0,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "varchar-shared-20B,bigint",
+                  {VARCHAR(), BIGINT()},
+                  SortKeyCardinality::kUniform,
+                  20,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "varchar,varchar,bigint-1K-values",
+                  {VARCHAR(), VARCHAR(), BIGINT()},
+                  SortKeyCardinality::kUniform,
+                  0,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "bigint,varchar,varchar,bigint-1K-values",
+                  {BIGINT(), VARCHAR(), VARCHAR(), BIGINT()},
+                  SortKeyCardinality::kUniform,
+                  0,
+                  0.05),
+              configs),
+          compareConfigs(
+              makeCase(
+                  "2-bigint-90%-nulls",
+                  {BIGINT(), BIGINT()},
+                  SortKeyCardinality::kDistinct,
+                  0,
+                  0.9),
+              configs),
+      });
+}
 } // namespace
 } // namespace facebook::velox::exec::sort_benchmark
 
@@ -297,6 +417,7 @@ int main(int argc, char** argv) {
   addStringPrefixSection();
   addKeyLimitSection();
   addMixesSection();
+  addPackedSection();
   folly::runBenchmarks();
   releaseInputs();
   return 0;

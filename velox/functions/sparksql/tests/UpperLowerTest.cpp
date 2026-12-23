@@ -32,6 +32,10 @@ class UpperLowerTest : public SparkFunctionBaseTest {
 
 TEST_F(UpperLowerTest, lowerAscii) {
   EXPECT_EQ("abcdefg", lower("ABCDEFG"));
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "lcase(c0)", std::optional<std::string>("ABCDEFG")),
+      "abcdefg");
   EXPECT_EQ("abcdefg", lower("abcdefg"));
   EXPECT_EQ("a b c d e f g", lower("a B c D e F g"));
 }
@@ -106,6 +110,10 @@ TEST_F(UpperLowerTest, lowerGreek) {
 
 TEST_F(UpperLowerTest, upperAscii) {
   EXPECT_EQ("ABCDEFG", upper("abcdefg"));
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "ucase(c0)", std::optional<std::string>("abcdefg")),
+      "ABCDEFG");
   EXPECT_EQ("ABCDEFG", upper("ABCDEFG"));
   EXPECT_EQ("A B C D E F G", upper("a B c D e F g"));
 }

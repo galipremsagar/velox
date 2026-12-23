@@ -3033,16 +3033,28 @@ TEST_P(SpillTest, mergeStreamMixedCompareFlagsAndUnknownGuard) {
 }
 
 TEST_P(SpillTest, mergeStreamFixedWidthNullAtPrefixBoundary) {
-  // Exercises nullable BIGINT (1 + 8 = 9 bytes) followed by TINYINT right
-  // across the 64-byte boundary:
-  //   - 53 'p's -> offset 55 (55 + 9 == 64: BIGINT fits, TINYINT stops)
-  //   - 54 'p's -> offset 56 (56 + 9 == 65 > 64: both NULL and non-NULL BIGINT
-  //                must stop so zero-fill never collides with nullsFirst 0x00)
+  // Exercises nullable BIGINT (1B null, 1 + 8 = 9B non-null) followed by
+  // TINYINT across the 64-byte boundary:
+  //   - 53 'p's -> offset 55 (55 + 9 == 64: non-NULL BIGINT fits, NULL packs
+  //   TINYINT)
+  //   - 54 'p's -> offset 56 (56 + 9 == 65 > 64: non-NULL BIGINT writes marker
+  //   and stops; NULL packs TINYINT)
   //   - 55 'p's -> offset 57 (57 + 9 == 66 > 64)
+  //   - 60 'p's -> offset 62 (62 + 1 == 63: NULL BIGINT fits, non-NULL TINYINT
+  //   stops after marker)
+  //   - 61 'p's -> offset 63 (63 + 1 == 64: NULL BIGINT fits at last byte,
+  //   TINYINT stops)
+  //   - 62 'p's -> offset 64 (0 bytes left: both NULL and non-NULL BIGINT stop)
   std::vector<std::optional<std::string>> c0;
   std::vector<std::optional<int64_t>> c1;
   std::vector<std::optional<int8_t>> c2;
-  for (size_t strLen : {size_t{53}, size_t{54}, size_t{55}}) {
+  for (size_t strLen :
+       {size_t{53},
+        size_t{54},
+        size_t{55},
+        size_t{60},
+        size_t{61},
+        size_t{62}}) {
     const std::string prefix(strLen, 'p');
     for (const auto& bigVal : {
              std::optional<int64_t>{std::nullopt},

@@ -125,12 +125,7 @@ void SpillMergeStream::initBatchPrefixKey() {
   // lexicographical key priority.
   for (const auto& [channel, flags] : sortKeys) {
     const auto* child = children[channel]->loadedVector();
-    if (flags.equalsOnly ||
-        flags.nullHandlingMode !=
-            CompareFlags::NullHandlingMode::kNullAsValue ||
-        child->type()->providesCustomComparison() ||
-        !child->type()->isPrimitiveType() ||
-        child->typeKind() == TypeKind::UNKNOWN) {
+    if (!serializer::KeyEncoder::canEncode(child->type(), flags)) {
       break;
     }
     if (numEncodable >= prefixKey_->keys.size()) {
@@ -227,8 +222,9 @@ int32_t SpillMergeStream::compareWithPrefix(
       }
     }
     // Reaching here means all 64 prefix bytes matched. Because every key
-    // encoding is self-delimiting (fixed-width 1 + sizeof(T) or NUL-terminated
-    // with 0x01 escaping), both streams completed the exact same key count.
+    // encoding is self-delimiting (1-byte null marker, 1 + sizeof(T) non-null
+    // fixed-width, or NUL-terminated with 0x01 escaping), both streams
+    // completed the exact same key count.
     VELOX_CHECK_EQ(
         prefixKey_->numCompleteKeys, otherStream.prefixKey_->numCompleteKeys);
     if (prefixKey_->numCompleteKeys == sortingKeys().size()) {

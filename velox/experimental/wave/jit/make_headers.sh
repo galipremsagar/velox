@@ -54,6 +54,7 @@ $STRINGIFY "velox/experimental/wave/dwio/decode/DecodeOp.h" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/dwio/decode/DecodeOps.cuh" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/dwio/decode/ColumnOps.cuh" >>$JIT/Headers.h
 $STRINGIFY "velox/experimental/wave/dwio/decode/EncodingOps.cuh" >>$JIT/Headers.h
+$STRINGIFY "velox/experimental/wave/dwio/decode/ParquetOps.cuh" >>$JIT/Headers.h
 cd velox/experimental/breeze || exit
 $STRINGIFY "breeze/platforms/cuda.cuh" >>../../../$JIT/Headers.h
 $STRINGIFY "breeze/platforms/specialization/cuda-ptx.cuh" >>../../../$JIT/Headers.h

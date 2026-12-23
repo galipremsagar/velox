@@ -132,6 +132,9 @@ struct ParquetWriterOptions : public dwio::common::FormatSpecificOptions {
   std::shared_ptr<CodecOptions> codecOptions;
   std::unordered_map<std::string, common::CompressionKind>
       columnCompressionsMap;
+  /// Encodings of the values that are not dictionary encoded, by column
+  /// path, e.g. "c0" or "c1.f0", instead of 'encoding'.
+  std::unordered_map<std::string, arrow::Encoding::type> columnEncodingsMap;
 
   /// Timestamp unit for Parquet write through Arrow bridge.
   /// Default if not specified: TimestampPrecision::kNanoseconds (9).

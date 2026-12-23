@@ -3726,6 +3726,107 @@ TEST_F(TestReader, missingSubfieldsNoResultReusing) {
   assertEqualVectors(expected, actual);
 }
 
+// A subfield missing in the middle of a file struct reads as null, and the
+// subfields after it bind by name. In position mode, a file schema first
+// renames the file subfields by position. In field-ID mode, the field IDs
+// rename them.
+TEST_F(TestReader, missingSubfieldInMiddle) {
+  constexpr int kSize = 10;
+  const auto batch = makeRowVector({
+      makeRowVector(
+          {"a", "c"},
+          {
+              makeFlatIdentityVector<int64_t>(kSize),
+              makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; }),
+          }),
+  });
+  auto sink =
+      std::make_unique<MemorySink>(1 << 20, FileSink::Options{.pool = pool()});
+  auto* sinkPtr = sink.get();
+  auto dwrfOptions =
+      std::make_shared<DwrfWriterOptions>(std::make_shared<dwrf::Config>());
+  // Stamps the field IDs of c0, a and c, keyed by pre-order node ID.
+  dwrfOptions->schemaAttributes = {
+      {1, {{"iceberg.id", "1"}}},
+      {2, {{"iceberg.id", "2"}}},
+      {3, {{"iceberg.id", "4"}}},
+  };
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.schema = batch->type();
+  writerOptions.formatSpecificOptions = dwrfOptions;
+  dwrf::Writer writer{writerOptions, std::move(sink), *rootPool_};
+  writer.write(batch);
+  writer.close();
+  const std::string data(sinkPtr->data(), sinkPtr->size());
+
+  const auto requestedType =
+      ROW("c0", ROW({{"a", BIGINT()}, {"b", BIGINT()}, {"c", BIGINT()}}));
+  // Field IDs of 'requestedType', which only field-ID mode reads.
+  const std::vector<FieldId> fieldIds{{1, {{2, {}}, {3, {}}, {4, {}}}}};
+  const auto byName = makeRowVector({
+      makeRowVector(
+          {"a", "b", "c"},
+          {
+              makeFlatIdentityVector<int64_t>(kSize),
+              BaseVector::createNullConstant(BIGINT(), kSize, pool()),
+              makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; }),
+          }),
+  });
+  const auto byPosition = makeRowVector({
+      makeRowVector(
+          {"a", "b", "c"},
+          {
+              makeFlatIdentityVector<int64_t>(kSize),
+              makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; }),
+              BaseVector::createNullConstant(BIGINT(), kSize, pool()),
+          }),
+  });
+
+  struct TestParam {
+    ColumnMappingMode mappingMode;
+    // Names the file subfields take by position, or null to keep the file
+    // names.
+    RowTypePtr fileSchema;
+    RowVectorPtr expected;
+
+    std::string debugString() const {
+      return fmt::format(
+          "mappingMode {}, fileSchema {}",
+          mappingMode,
+          fileSchema == nullptr ? "null" : fileSchema->toString());
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {ColumnMappingMode::kPosition, nullptr, byName},
+      {ColumnMappingMode::kPosition,
+       ROW("c0", ROW({{"a", BIGINT()}, {"c", BIGINT()}, {"b", BIGINT()}})),
+       byName},
+      {ColumnMappingMode::kPosition, requestedType, byPosition},
+      {ColumnMappingMode::kName, requestedType, byName},
+      {ColumnMappingMode::kFieldId, requestedType, byName},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto spec = std::make_shared<common::ScanSpec>("<root>");
+    spec->addAllChildFields(*requestedType);
+    dwio::common::ReaderOptions readerOpts(pool(), spec);
+    readerOpts.setFileFormat(FileFormat::DWRF);
+    readerOpts.setColumnMappingMode(testData.mappingMode);
+    readerOpts.setFileSchema(testData.fileSchema);
+    readerOpts.setFieldIds(fieldIds);
+    auto reader = DwrfReader::create(
+        std::make_unique<BufferedInput>(
+            std::make_shared<InMemoryReadFile>(data),
+            FileIoContext{.pool = pool()}),
+        readerOpts);
+    RowReaderOptions rowReaderOpts;
+    auto rowReader = reader->createRowReader(rowReaderOpts);
+    VectorPtr actual = BaseVector::create(requestedType, 0, pool());
+    ASSERT_EQ(rowReader->next(1'024, actual), kSize);
+    assertEqualVectors(testData.expected, actual);
+  }
+}
+
 // Ensure there is enough data before switching to fast path.
 TEST_F(TestReader, selectiveStringDirectFastPath) {
   auto genStr = [](auto i) {

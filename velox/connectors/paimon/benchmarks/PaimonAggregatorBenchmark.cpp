@@ -20,10 +20,12 @@
 // a flat vector of a batch of merged rows. Keys have 2 or 8 rows, as a key
 // has one row in each sorted run it appears in. Inputs are batches of 1,024
 // rows, as a merge reader reads them, so that the strings of a batch share a
-// string buffer or two. Reports the time per input row and, per input row,
-// the bytes allocated from the memory pool (the merged vectors) and the other
-// heap bytes (state of the functions, which the memory pool does not track),
-// read from jemalloc.
+// string buffer or two. The rows of a key are consecutive rows of one batch,
+// and for complex types also rows of 2 or 8 batches, as when each sorted run
+// has its own batch (benchmarks '<case>_<n>batches'). Reports the time per
+// input row and, per input row, the bytes allocated from the memory pool (the
+// merged vectors) and the other heap bytes (state of the functions, which the
+// memory pool does not track), read from jemalloc.
 
 #include <fmt/format.h>
 #include <folly/Benchmark.h>
@@ -32,9 +34,12 @@
 #include <folly/memory/Malloc.h>
 #include <gflags/gflags.h>
 #include <algorithm>
+#include <bit>
 #include <numeric>
 #include <random>
+#include <type_traits>
 
+#include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/connectors/paimon/PaimonFieldAggregator.h"
 #include "velox/connectors/paimon/PaimonHllSketch.h"
@@ -46,7 +51,8 @@
 DEFINE_int32(
     paimon_aggregator_rows,
     32'768,
-    "Number of input rows of each benchmark");
+    "Number of input rows of each benchmark, rounded up to a multiple of 8 "
+    "batches of 1,024 rows");
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -63,6 +69,9 @@ constexpr int32_t kNumElements{8};
 constexpr int32_t kElementDomain{32};
 // Distinct bitmap and sketch images, which the rows cycle through.
 constexpr int32_t kNumImages{1'024};
+// Most rows of a key, and so batches that the rows of a key come from. Inputs
+// have a multiple of this many batches.
+constexpr vector_size_t kMaxRowsPerKey{8};
 
 // Heap bytes the calling thread has allocated, from jemalloc. 0 without
 // jemalloc.
@@ -77,6 +86,7 @@ uint64_t threadAllocatedBytes() {
 
 template <typename T>
 void appendLittleEndian(T value, std::string& bytes) {
+  static_assert(std::is_integral_v<T>);
   for (size_t i = 0; i < sizeof(T); ++i) {
     bytes.push_back(static_cast<char>(static_cast<uint64_t>(value) >> (8 * i)));
   }
@@ -365,7 +375,7 @@ class InputMaker {
       std::string image{2, 3, 3, 0, 0, 0x1a};
       appendLittleEndian<uint16_t>(0x93cc, image);
       appendLittleEndian(static_cast<int32_t>(hashes.size()), image);
-      appendLittleEndian(1.0f, image);
+      appendLittleEndian(std::bit_cast<uint32_t>(1.0f), image);
       for (const auto hash : hashes) {
         appendLittleEndian(hash, image);
       }
@@ -703,33 +713,138 @@ std::vector<AggregatorCase> aggregatorCases() {
 // Input batches of a case, of kBatchRows rows each.
 using InputBatches = std::vector<VectorPtr>;
 
+// Output vectors of merged rows, as a merge reader makes them: each merged
+// value goes to the next row of a vector of kBatchRows rows, which a new vector
+// replaces when full.
+class MergedRows {
+ public:
+  MergedRows(TypePtr type, memory::MemoryPool* pool)
+      : type_(std::move(type)), pool_(pool) {}
+
+  // Writes the merged value of 'aggregator' to the next row.
+  void write(const PaimonFieldAggregator& aggregator) {
+    if (row_ == kBatchRows) {
+      output_ = BaseVector::create(type_, kBatchRows, pool_);
+      row_ = 0;
+    }
+    aggregator.write(row_++, *output_);
+  }
+
+ private:
+  const TypePtr type_;
+  memory::MemoryPool* const pool_;
+  VectorPtr output_;
+  vector_size_t row_{kBatchRows};
+};
+
 // Merges the keys of 'batches', each of 'rowsPerKey' consecutive rows of a
-// batch, as a merge reader does: writes each merged value to the next row of
-// an output vector of 'type' and kBatchRows rows, which a new vector replaces
-// when full.
-void mergeKeys(
+// batch. Returns the number of input rows.
+uint64_t mergeKeys(
     PaimonFieldAggregator& aggregator,
     const InputBatches& batches,
     vector_size_t rowsPerKey,
-    const TypePtr& type,
-    memory::MemoryPool* pool) {
-  VectorPtr output;
-  vector_size_t outputRow{kBatchRows};
+    MergedRows& output) {
+  uint64_t numRows{0};
   for (const auto& batch : batches) {
     const auto numKeys = batch->size() / rowsPerKey;
     for (vector_size_t key = 0; key < numKeys; ++key) {
-      if (outputRow == kBatchRows) {
-        output = BaseVector::create(type, kBatchRows, pool);
-        outputRow = 0;
-      }
       aggregator.reset();
       const auto firstRow = key * rowsPerKey;
       for (auto row = firstRow; row < firstRow + rowsPerKey; ++row) {
         aggregator.add(*batch, row);
       }
-      aggregator.write(outputRow++, *output);
+      output.write(aggregator);
     }
+    numRows += numKeys * rowsPerKey;
   }
+  return numRows;
+}
+
+// Merges keys of one row in each of 'rowsPerKey' batches: key i of each group
+// of 'rowsPerKey' batches has row i of each batch of the group. Leaves out the
+// batches of an incomplete last group, which inputs do not have. Returns the
+// number of input rows.
+uint64_t mergeKeysAcrossBatches(
+    PaimonFieldAggregator& aggregator,
+    const InputBatches& batches,
+    vector_size_t rowsPerKey,
+    MergedRows& output) {
+  uint64_t numRows{0};
+  for (size_t first = 0; first + rowsPerKey <= batches.size();
+       first += rowsPerKey) {
+    for (vector_size_t key = 0; key < kBatchRows; ++key) {
+      aggregator.reset();
+      for (size_t batch = first; batch < first + rowsPerKey; ++batch) {
+        aggregator.add(*batches[batch], key);
+      }
+      output.write(aggregator);
+    }
+    numRows += static_cast<uint64_t>(rowsPerKey) * kBatchRows;
+  }
+  return numRows;
+}
+
+// Function that merges the keys of input batches with an aggregator and
+// returns the number of input rows, as mergeKeys() does.
+using MergeFunction = std::function<uint64_t(
+    PaimonFieldAggregator&,
+    const InputBatches&,
+    vector_size_t rowsPerKey,
+    MergedRows&)>;
+
+// Registers benchmark 'name', which merges the keys of 'input' with 'merge'
+// and makes 'input' at its first run. Reports the bytes per input row
+// allocated from 'pool' and, with jemalloc, the other heap bytes.
+void registerBenchmark(
+    const std::string& name,
+    const AggregatorCase& aggregatorCase,
+    vector_size_t rowsPerKey,
+    MergeFunction merge,
+    std::shared_ptr<InputBatches> input,
+    std::shared_ptr<InputMaker> inputMaker,
+    memory::MemoryPool* pool) {
+  folly::addBenchmark(
+      __FILE__,
+      name,
+      [aggregatorCase,
+       rowsPerKey,
+       merge = std::move(merge),
+       input = std::move(input),
+       inputMaker = std::move(inputMaker),
+       pool](folly::UserCounters& counters, unsigned iterations) {
+        const auto aggregator = PaimonFieldAggregator::create(
+            aggregatorCase.aggregation, "c0", aggregatorCase.type);
+        {
+          folly::BenchmarkSuspender suspender;
+          while (static_cast<int64_t>(input->size()) * kBatchRows <
+                     FLAGS_paimon_aggregator_rows ||
+                 input->size() % kMaxRowsPerKey != 0) {
+            input->push_back(aggregatorCase.makeInput(*inputMaker, kBatchRows));
+          }
+        }
+        MergedRows output(aggregatorCase.type, pool);
+        const auto poolBytes = pool->stats().cumulativeBytes;
+        const auto heapBytes = threadAllocatedBytes();
+        uint64_t numRows{0};
+        for (unsigned i = 0; i < iterations; ++i) {
+          numRows += merge(*aggregator, *input, rowsPerKey, output);
+        }
+        const auto newPoolBytes = pool->stats().cumulativeBytes - poolBytes;
+        const auto newHeapBytes = threadAllocatedBytes() - heapBytes;
+        counters["pool_B/row"] = folly::UserMetric(
+            static_cast<double>(newPoolBytes) / static_cast<double>(numRows),
+            folly::UserMetric::Type::METRIC);
+        // jemalloc also counts the allocations of the memory pool.
+        if (folly::usingJEMalloc()) {
+          counters["heap_B/row"] = folly::UserMetric(
+              newHeapBytes > newPoolBytes
+                  ? static_cast<double>(newHeapBytes - newPoolBytes) /
+                      static_cast<double>(numRows)
+                  : 0.0,
+              folly::UserMetric::Type::METRIC);
+        }
+        return static_cast<unsigned>(numRows);
+      });
 }
 
 // Registers the benchmarks of each case and returns their inputs, which the
@@ -738,45 +853,34 @@ std::vector<std::shared_ptr<InputBatches>> registerBenchmarks(
     memory::MemoryPool* pool) {
   std::vector<std::shared_ptr<InputBatches>> inputs;
   auto inputMaker = std::make_shared<InputMaker>(pool);
-  for (auto& aggregatorCase : aggregatorCases()) {
-    // Made at the first run of the case, which its runs of both numbers of
-    // rows per key share.
+  for (const auto& aggregatorCase : aggregatorCases()) {
+    // Made at the first run of the case, which all its benchmarks share.
     auto input = std::make_shared<InputBatches>();
     inputs.push_back(input);
-    for (const vector_size_t rowsPerKey : {2, 8}) {
-      folly::addBenchmark(
-          __FILE__,
+    for (const vector_size_t rowsPerKey : {2, kMaxRowsPerKey}) {
+      registerBenchmark(
           fmt::format("{}_{}rows", aggregatorCase.name, rowsPerKey),
-          [aggregatorCase, rowsPerKey, input, inputMaker, pool](
-              folly::UserCounters& counters, unsigned iterations) {
-            const auto aggregator = PaimonFieldAggregator::create(
-                aggregatorCase.aggregation, "c0", aggregatorCase.type);
-            {
-              folly::BenchmarkSuspender suspender;
-              while (input->size() * kBatchRows <
-                     FLAGS_paimon_aggregator_rows) {
-                input->push_back(
-                    aggregatorCase.makeInput(*inputMaker, kBatchRows));
-              }
-            }
-            const uint64_t numRows =
-                static_cast<uint64_t>(input->size()) * kBatchRows * iterations;
-            const auto poolBytes = pool->stats().cumulativeBytes;
-            const auto heapBytes = threadAllocatedBytes();
-            for (unsigned i = 0; i < iterations; ++i) {
-              mergeKeys(
-                  *aggregator, *input, rowsPerKey, aggregatorCase.type, pool);
-            }
-            const auto newPoolBytes = pool->stats().cumulativeBytes - poolBytes;
-            const auto newHeapBytes = threadAllocatedBytes() - heapBytes;
-            counters["pool_B/row"] = folly::UserMetric(
-                static_cast<double>(newPoolBytes) / numRows,
-                folly::UserMetric::Type::METRIC);
-            counters["heap_B/row"] = folly::UserMetric(
-                static_cast<double>(newHeapBytes - newPoolBytes) / numRows,
-                folly::UserMetric::Type::METRIC);
-            return static_cast<unsigned>(numRows);
-          });
+          aggregatorCase,
+          rowsPerKey,
+          mergeKeys,
+          input,
+          inputMaker,
+          pool);
+    }
+    // Copies of complex values cost more when the rows of a key come from
+    // different vectors.
+    if (aggregatorCase.type->isPrimitiveType()) {
+      continue;
+    }
+    for (const vector_size_t rowsPerKey : {2, kMaxRowsPerKey}) {
+      registerBenchmark(
+          fmt::format("{}_{}batches", aggregatorCase.name, rowsPerKey),
+          aggregatorCase,
+          rowsPerKey,
+          mergeKeysAcrossBatches,
+          input,
+          inputMaker,
+          pool);
     }
   }
   return inputs;
@@ -787,6 +891,10 @@ std::vector<std::shared_ptr<InputBatches>> registerBenchmarks(
 
 int main(int argc, char** argv) {
   folly::Init init{&argc, &argv};
+  VELOX_USER_CHECK_GT(
+      FLAGS_paimon_aggregator_rows,
+      0,
+      "--paimon_aggregator_rows must be positive");
   facebook::velox::memory::MemoryManager::initialize(
       facebook::velox::memory::MemoryManager::Options{});
   // A leaf pool of a root pool tracks its allocations.

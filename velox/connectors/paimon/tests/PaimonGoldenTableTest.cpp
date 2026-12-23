@@ -33,6 +33,7 @@
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/dwio/nimble/selective/SelectiveNimbleReader.h"
+#include "velox/dwio/orc/reader/OrcReader.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -233,12 +234,12 @@ GoldenTable readGoldenTable(const std::string& name) {
   const auto table = readJson(directory + "/table.json");
   std::vector<std::string> names;
   std::vector<TypePtr> types;
-  std::vector<int32_t> fieldIds;
+  std::vector<PaimonFieldId> fieldIds;
   type::fbhive::HiveTypeParser typeParser;
   for (const auto& column : table["columns"]) {
     names.emplace_back(column["name"].asString());
     types.emplace_back(typeParser.parse(column["type"].asString()));
-    fieldIds.emplace_back(column["id"].asInt());
+    fieldIds.emplace_back(PaimonFieldId::create(column["fieldId"]));
   }
   golden.rowType = ROW(std::move(names), std::move(types));
   std::vector<std::string> primaryKeys;
@@ -255,6 +256,26 @@ GoldenTable readGoldenTable(const std::string& name) {
   }
   const auto tableType = primaryKeys.empty() ? PaimonTableType::kAppendOnly
                                              : PaimonTableType::kPrimaryKey;
+  // Tables whose data files have older schemas list them with the current one.
+  std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas;
+  if (const auto* schemaObjects = table.get_ptr("schemas");
+      schemaObjects != nullptr) {
+    for (const auto& schemaObject : *schemaObjects) {
+      std::vector<std::string> schemaNames;
+      std::vector<TypePtr> schemaTypes;
+      std::vector<PaimonFieldId> schemaFieldIds;
+      for (const auto& column : schemaObject["columns"]) {
+        schemaNames.emplace_back(column["name"].asString());
+        schemaTypes.emplace_back(typeParser.parse(column["type"].asString()));
+        schemaFieldIds.emplace_back(PaimonFieldId::create(column["fieldId"]));
+      }
+      schemas.emplace(
+          schemaObject["id"].asInt(),
+          PaimonTableHandle::Schema{
+              .rowType = ROW(std::move(schemaNames), std::move(schemaTypes)),
+              .fieldIds = std::move(schemaFieldIds)});
+    }
+  }
   golden.tableHandle = std::make_shared<PaimonTableHandle>(
       kPaimonConnectorId,
       name,
@@ -269,7 +290,8 @@ GoldenTable readGoldenTable(const std::string& name) {
       std::vector<connector::FileColumnHandlePtr>{},
       /*sampleRate=*/1.0,
       /*dbName=*/"",
-      std::move(primaryKeys));
+      std::move(primaryKeys),
+      std::move(schemas));
 
   for (auto split : readJson(directory + "/splits.json")) {
     split["connectorId"] = kPaimonConnectorId;
@@ -295,6 +317,7 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
   void SetUp() override {
     HiveConnectorTestBase::SetUp();
     nimble::registerSelectiveNimbleReaderFactory();
+    orc::registerOrcReaderFactory();
     auto connector = PaimonConnectorFactory().newConnector(
         kPaimonConnectorId,
         std::make_shared<config::ConfigBase>(
@@ -304,6 +327,7 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
 
   void TearDown() override {
     ConnectorRegistry::global().erase(kPaimonConnectorId);
+    orc::unregisterOrcReaderFactory();
     nimble::unregisterSelectiveNimbleReaderFactory();
     HiveConnectorTestBase::TearDown();
   }
@@ -316,7 +340,7 @@ class PaimonGoldenTableTest : public exec::test::HiveConnectorTestBase {
       const auto& name = golden.rowType->nameOf(i);
       assignments[name] = std::make_shared<PaimonColumnHandle>(
           name,
-          golden.tableHandle->fieldIds()[i],
+          golden.tableHandle->fieldIds()[i].id,
           connector::FileColumnHandle::ColumnType::kRegular,
           golden.rowType->childAt(i));
     }
@@ -388,6 +412,40 @@ TEST_F(PaimonGoldenTableTest, javaTables) {
       // A merge split of a partial-update table whose sequence group collects
       // arrays and merges maps of older rows.
       "partial_update_collections",
+      // A raw split of append files of two schemas, between which a column
+      // was renamed, two were widened, one was dropped and another added
+      // under its name, and one was added first.
+      "append_only_evolved",
+      // A merge split of level-0 files of two schemas, between which the key
+      // and a column were renamed, a column widened, and a column dropped and
+      // another added under its name.
+      "deduplicate_evolved",
+      // A raw split of a compacted primary-key file of an older schema, since
+      // which a column was renamed, one widened, and one dropped and another
+      // added under its name.
+      "deduplicate_raw_evolved",
+      // A merge split of an aggregation table whose summed column was renamed
+      // and widened between its two files.
+      "aggregation_evolved",
+      // The four cases above, written in Nimble rather than ORC.
+      "append_only_evolved_nimble",
+      "deduplicate_evolved_nimble",
+      "deduplicate_raw_evolved_nimble",
+      "aggregation_evolved_nimble",
+      // A raw split of append files of two schemas, between which a nested
+      // row gained a field in the middle and had fields renamed and widened,
+      // the rows of an array and a map gained fields first, one replacing a
+      // dropped field of its name, and a row had its only field replaced, so
+      // that it reads as null from the older file.
+      "append_only_nested_evolved",
+      // A merge split of level-0 files of two schemas, between which a nested
+      // row gained a field in the middle and had one renamed, and a row had
+      // its only field replaced.
+      "deduplicate_nested_evolved",
+      // A merge split of an aggregation table whose nested row gained a field
+      // in the middle and whose array rows had a field renamed between its two
+      // files.
+      "aggregation_nested_evolved",
   };
   for (const auto& name : cases) {
     SCOPED_TRACE(name);

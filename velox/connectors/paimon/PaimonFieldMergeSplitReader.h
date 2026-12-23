@@ -72,6 +72,10 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   // its filter, so the split returns no row.
   bool open(uint64_t batchSize);
 
+  // Returns merged_, ready for 'numRows' merged rows. Reuses the vector of the
+  // previous call unless something still refers to its columns.
+  RowVector* ensureMergeVector(vector_size_t numRows);
+
   // Writes the row of the current key, if any, to row numOutputRows_ of
   // 'output', and clears the rows of the key.
   void finishKey(RowVector& output);
@@ -89,7 +93,6 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   void flushCopies(RowVector& output);
 
   const std::shared_ptr<const PaimonConnectorSplit> paimonSplit_;
-  const std::shared_ptr<const PaimonTableHandle> paimonTableHandle_;
   // Columns the scan reads that the merge reads after the merge columns: all
   // but the partition columns, which take their values from the split, and the
   // merge columns. The merge function builds each of them from several rows of
@@ -106,6 +109,8 @@ class PaimonFieldMergeSplitReader : public PaimonSplitReader {
   bool atEnd_{false};
 
   std::vector<KeyRow> keyRows_;
+  // Merged rows of next(), kept for reuse by the next call.
+  VectorPtr merged_;
   vector_size_t numOutputRows_{0};
   // Batch and ranges of the pending copies of copyRow().
   RowVectorPtr copySource_;

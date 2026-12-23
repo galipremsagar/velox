@@ -219,6 +219,9 @@ std::shared_ptr<WriterProperties> getArrowParquetWriterOptions(
         getArrowParquetCompression(columnCompressionValues.second));
   }
   properties = properties->encoding(parquetOptions.encoding);
+  for (const auto& [path, encoding] : parquetOptions.columnEncodingsMap) {
+    properties = properties->encoding(path, encoding);
+  }
   properties = properties->dataPagesize(parquetOptions.dataPageSize.value_or(
       facebook::velox::parquet::arrow::kDefaultDataPageSize));
   properties = properties->writeBatchSize(parquetOptions.batchSize.value_or(

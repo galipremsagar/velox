@@ -1056,12 +1056,14 @@ void DwrfReader::updateColumnNamesFromFieldIds() {
   const std::string_view key = options.fieldIdAttributeKey().empty()
       ? kIcebergFieldIdKey
       : std::string_view(options.fieldIdAttributeKey());
+  // With required field IDs, the file fails below on its first column.
   if (std::none_of(
           attributesByNode.begin(),
           attributesByNode.end(),
           [&](const auto& node) {
             return fieldIdOf(attributesByNode, node.first, key).has_value();
-          })) {
+          }) &&
+      !options.requireFieldIds()) {
     // The file carries no field ids under 'key' (written before field-id
     // support, by a writer without field ids, or a Hive-migrated table).
     // Field-id resolution is impossible, so fall back to position-based name
@@ -1080,7 +1082,8 @@ void DwrfReader::updateColumnNamesFromFieldIds() {
       [&](uint32_t nodeId) { return fieldIdOf(attributesByNode, nodeId, key); },
       tableSchema,
       fieldIds,
-      "$dwrf_unmatched_");
+      options.requireFieldIds(),
+      readerBase_->bufferedInput().getName());
   readerBase_->setSchema(std::dynamic_pointer_cast<const RowType>(renamed));
 }
 

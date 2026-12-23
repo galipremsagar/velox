@@ -16,7 +16,7 @@
 #include <folly/Benchmark.h>
 #include <folly/init/Init.h>
 #include "velox/buffer/Buffer.h"
-#include "velox/exec/sort/PrefixSortAlgorithm.h"
+#include "velox/exec/sort/EntryQuickSort.h"
 #include "velox/exec/sort/tests/utils/EncoderTestUtils.h"
 
 DEFINE_int32(sort_data_seed, 1, "random test data generate seed.");
@@ -36,9 +36,8 @@ class PrefixSortAlgorithmBenchmark {
     char* start = (char*)vec.data();
     uint32_t entrySize = sizeof(int64_t);
     auto swapBuffer = AlignedBuffer::allocate<char>(entrySize, pool_.get());
-    auto sortRunner =
-        prefixsort::PrefixSortRunner(entrySize, swapBuffer->asMutable<char>());
-    sortRunner.quickSort(
+    EntryQuickSort quickSort(entrySize, swapBuffer->asMutable<char>());
+    quickSort.quickSort(
         start, start + entrySize * vec.size(), [&](char* a, char* b) {
           return memcmp(a, b, 8);
         });
@@ -49,7 +48,7 @@ class PrefixSortAlgorithmBenchmark {
     std::generate(randomTestVec.begin(), randomTestVec.end(), [&]() {
       return folly::Random::rand64(rng_);
     });
-    prefixsort::test::encodeInPlace(randomTestVec);
+    test::encodeInPlace(randomTestVec);
     return randomTestVec;
   }
 

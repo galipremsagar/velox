@@ -71,6 +71,11 @@ enum class WaveFilterKind : uint8_t {
   /// 'strings' is the set of failing strings.
   kNegatedBytesValues,
   kDictFilter,
+  /// 'wideRange' is the inclusive range of HUGEINT values.
+  kHugeintRange,
+  /// 'wideRange' is the inclusive range of TIMESTAMP values, the seconds in
+  /// 'high' and the nanos in 'low'.
+  kTimestampRange,
 };
 
 struct alignas(16) WaveFilterBase {
@@ -78,6 +83,12 @@ struct alignas(16) WaveFilterBase {
     int64_t int64Range[2];
     float floatRange[2];
     double doubleRange[2];
+    // Bounds of 128 bits, compared by the signed 'high', then the unsigned
+    // 'low'.
+    struct {
+      int64_t high;
+      uint64_t low;
+    } wideRange[2];
     // Bits of the values in [min, min + range] in device memory.
     struct {
       int64_t min;
@@ -101,6 +112,48 @@ struct alignas(16) WaveFilterBase {
   bool upperUnbounded;
   bool lowerExclusive;
   bool upperExclusive;
+};
+
+/// Codes in EncodingNode::encoding of the encodings that the Wave decoders
+/// share. The values are those of the Nimble encodings that they decode. A
+/// format adds codes for its own encodings from kFirstFormatEncoding, e.g.
+/// ParquetEncoding.
+enum class WaveEncoding : uint8_t {
+  kTrivial = 0,
+  kRle = 1,
+  kDictionary = 2,
+  kFixedBitWidth = 3,
+  kNullable = 5,
+  kSparseBool = 6,
+  kVarint = 7,
+  kDelta = 8,
+  kConstant = 9,
+  kMainlyConstant = 10,
+  kSimdForBitpack = 14,
+  kBlockBitPacking = 15,
+  kDeltaBlock = 21,
+  kBlockBitPackingV2 = 28,
+};
+
+/// The first code of the encodings that a format adds to WaveEncoding.
+constexpr uint8_t kFirstFormatEncoding = 100;
+
+/// Codes in EncodingNode::dataType of the type of the values of a node. The
+/// values are those of the Nimble data types.
+enum class WaveDataType : uint8_t {
+  kUndefined = 0,
+  kInt8 = 1,
+  kUint8 = 2,
+  kInt16 = 3,
+  kUint16 = 4,
+  kInt32 = 5,
+  kUint32 = 6,
+  kInt64 = 7,
+  kUint64 = 8,
+  kFloat = 9,
+  kDouble = 10,
+  kBool = 11,
+  kString = 12,
 };
 
 /// Node of an encoding tree in device memory, e.g. of a Nimble stream or a
@@ -139,9 +192,9 @@ struct EncodingNode {
   /// Bit width of FixedBitWidth, Trivial and SimdForBitpack values.
   /// BlockBitPacking: bits of the physical type, the width of a raw block.
   uint8_t bitWidth;
-  /// Nimble EncodingType.
+  /// WaveEncoding, or an encoding that a format adds, e.g. ParquetEncoding.
   uint8_t encoding;
-  /// Nimble DataType.
+  /// WaveDataType.
   uint8_t dataType;
   /// Bits of EncodingNodeFlags.
   uint8_t flags;
@@ -159,6 +212,143 @@ struct EncodingNodeFlags {
   /// data.
   static constexpr uint8_t kRunFilter = 4;
 };
+
+/// Codes of Parquet encodings in EncodingNode::encoding, from
+/// kFirstFormatEncoding. Parquet pages also use the WaveEncoding codes for
+/// what the formats share: PLAIN values are Trivial, dictionary pages are the
+/// alphabet of a Dictionary, and def levels make a Nullable.
+struct ParquetEncoding {
+  /// The RLE / bit-packed hybrid encoding of levels and dictionary indices.
+  /// 'dataOffset' is the start of the runs, 'extra' the end of the bytes
+  /// that hold them, 'numRows' the number of values, 'bitWidth' the bit width
+  /// and 'value' the definition level from which a level counts as non-null
+  /// (NLevelBits). The prepare op writes the run table to 'aux'. See
+  /// RleBpTable.
+  static constexpr uint8_t kRleBp = 100;
+  /// PLAIN BYTE_ARRAY: each value is a u32 length and its bytes. 'dataOffset'
+  /// is the first length, 'extra' the end of the values and 'numRows' a bound
+  /// on their number. The prepare op writes the offset of the bytes of each
+  /// value from the start of the column data to 'aux', then the offset after
+  /// the next length of the last value.
+  static constexpr uint8_t kPlainByteArray = 101;
+  /// The levels of a page of a leaf below an array or map, for the lengths or
+  /// nulls of the array, map or struct above. 'children' are the kRleBp
+  /// repetition and definition levels, 'numRows' the number of entries.
+  /// 'value' is LevelRules::pack(). See prepareLevelLengths().
+  static constexpr uint8_t kLevelLengths = 102;
+  /// DELTA_BINARY_PACKED integers. 'dataOffset' is the header, 'extra' the
+  /// end of the page, 'numRows' a bound on the number of values, 'bitWidth'
+  /// 32 for INT32 and 64 for INT64. The prepare op writes each value as 64
+  /// bits to 'aux', read with NDelta.
+  static constexpr uint8_t kDeltaBinaryPacked = 103;
+  /// DELTA_LENGTH_BYTE_ARRAY strings: DELTA_BINARY_PACKED lengths, then the
+  /// bytes. Like kDeltaBinaryPacked, but the prepare op writes the offset of
+  /// each string from the start of the column data to 'aux', then the end of
+  /// the last.
+  static constexpr uint8_t kDeltaLengthByteArray = 104;
+  /// BYTE_STREAM_SPLIT values of 'bitWidth' / 8 bytes: byte k of each value,
+  /// for k = 0, 1, ... 'dataOffset' is the first byte, 'extra' the end.
+  static constexpr uint8_t kByteStreamSplit = 105;
+  /// TIMESTAMP values stored as integers, in node 'children[0]', of 'value'
+  /// units per second. Read with NTimestamp.
+  static constexpr uint8_t kTimestamp = 106;
+};
+
+/// A TIMESTAMP result. The same layout as velox::Timestamp.
+struct WaveTimestamp {
+  int64_t seconds;
+  uint64_t nanos;
+
+  WaveTimestamp() = default;
+
+  WAVE_DEVICE_HOST WaveTimestamp(int64_t seconds, uint64_t nanos)
+      : seconds(seconds), nanos(nanos) {}
+
+  /// From the integer of a Constant encoding, e.g. of a column that is not in
+  /// the file, whose rows are all null.
+  WAVE_DEVICE_HOST explicit WaveTimestamp(int64_t seconds)
+      : seconds(seconds), nanos(0) {}
+};
+
+/// A HUGEINT result. The same layout as int128_t on little-endian machines.
+struct WaveInt128 {
+  uint64_t low;
+  int64_t high;
+
+  WaveInt128() = default;
+
+  WAVE_DEVICE_HOST WaveInt128(uint64_t low, int64_t high)
+      : low(low), high(high) {}
+
+  /// From the integer of a Constant encoding, e.g. of a column that is not in
+  /// the file, whose rows are all null.
+  WAVE_DEVICE_HOST explicit WaveInt128(int64_t value)
+      : low(static_cast<uint64_t>(value)), high(value < 0 ? -1 : 0) {}
+};
+
+/// Where the rows and elements of a struct, array or map start in the levels
+/// of a leaf below it, as in ParquetColumn. The 'value' of a
+/// ParquetEncoding::kLevelLengths node.
+///
+/// Each entry of repetition level at most 'rowRepeat' starts a row, and the
+/// rows are numbered in the order of these entries. This includes the
+/// entries of null or empty arrays and maps and null structs above, which
+/// make rows that no array above refers to. So all leaves below an array or
+/// map number its elements alike, and the rows of the innermost one are the
+/// entries of the leaf. Below no array or map, the rows are the top rows.
+struct LevelRules {
+  int32_t rowRepeat;
+  /// The row is not null if the definition level of its first entry is at
+  /// least 'nonNullDefine'.
+  int32_t nonNullDefine;
+  /// Arrays and maps: the elements are numbered like the rows of the column
+  /// below, by the entries of repetition level at most 'elementRepeat'. A row
+  /// has elements if the definition level of its first entry is at least
+  /// 'elementDefine'.
+  int32_t elementRepeat;
+  int32_t elementDefine;
+
+  /// Bits 0-15 'nonNullDefine', 16-31 'elementDefine', 32-39 'rowRepeat',
+  /// 40-47 'elementRepeat'.
+  WAVE_DEVICE_HOST int64_t pack() const {
+    return static_cast<int64_t>(
+        static_cast<uint64_t>(nonNullDefine) |
+        (static_cast<uint64_t>(elementDefine) << 16) |
+        (static_cast<uint64_t>(rowRepeat) << 32) |
+        (static_cast<uint64_t>(elementRepeat) << 40));
+  }
+
+  WAVE_DEVICE_HOST static LevelRules unpack(int64_t value) {
+    const auto bits = static_cast<uint64_t>(value);
+    LevelRules rules{};
+    rules.nonNullDefine = static_cast<int32_t>(bits & 0xffff);
+    rules.elementDefine = static_cast<int32_t>((bits >> 16) & 0xffff);
+    rules.rowRepeat = static_cast<int32_t>((bits >> 32) & 0xff);
+    rules.elementRepeat = static_cast<int32_t>((bits >> 40) & 0xff);
+    return rules;
+  }
+};
+
+/// Flags of a ParquetEncoding::kRleBp node. Disjoint from EncodingNodeFlags.
+struct RleBpFlags {
+  /// The runs follow a u32 byte length at 'dataOffset', as the levels of a
+  /// data page v1. The prepare op sets the 'dataOffset' of node
+  /// 'children[0]', unless -1, to the end of the runs, which is where the
+  /// next part of the page starts.
+  static constexpr uint8_t kLengthPrefix = 8;
+  /// The runs follow a byte with the bit width, as dictionary indices.
+  static constexpr uint8_t kBitWidthByte = 16;
+  /// With kLengthPrefix: only sets the 'dataOffset' of 'children[0]', e.g.
+  /// to skip the repetition levels of a data page v1. Makes no run table.
+  static constexpr uint8_t kSkipOnly = 32;
+};
+
+/// Returns the size of the run table of a ParquetEncoding::kRleBp node with
+/// at most 'maxRuns' runs: two int32 header fields, then a {start, info} pair
+/// per run and one after the last run. See RleBpTable.
+WAVE_DEVICE_HOST inline int32_t rleBpTableBytes(int32_t maxRuns) {
+  return static_cast<int32_t>((2 + (maxRuns + 1) * 2) * sizeof(int32_t));
+}
 
 /// Maximum number of nullable structs enclosing a column.
 constexpr int32_t kMaxLevels = 3;

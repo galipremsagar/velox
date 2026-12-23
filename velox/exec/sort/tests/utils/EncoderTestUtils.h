@@ -15,9 +15,10 @@
  */
 #pragma once
 
-#include "velox/exec/sort/PrefixSortEncoder.h"
+#include <cstdint>
+#include <vector>
 
-namespace facebook::velox::exec::prefixsort::test {
+namespace facebook::velox::exec::test {
 
 /// Replace the elements in data with encoded ones(compatible with sorting in
 /// ascending order), assuming that the elements in data are all non-null.
@@ -28,4 +29,4 @@ void encodeInPlace(std::vector<int64_t>& data);
 /// order).
 void decodeInPlace(std::vector<int64_t>& data);
 
-} // namespace facebook::velox::exec::prefixsort::test
+} // namespace facebook::velox::exec::test

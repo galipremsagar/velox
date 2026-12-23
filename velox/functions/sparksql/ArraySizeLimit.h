@@ -13,9 +13,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #pragma once
 
-// TODO: Remove this header once callers outside Velox include FieldId.h, which
-// defines ParquetFieldId as the former name of FieldId.
-#include "velox/dwio/common/FieldId.h"
+#include <cstdint>
+#include <limits>
+
+namespace facebook::velox::functions::sparksql {
+
+/// Spark's array size limit, ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH. Spark
+/// functions such as concat, flatten and array_insert fail with
+/// COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION when the result array would have
+/// more elements.
+inline constexpr int32_t kMaxRoundedArrayLength =
+    std::numeric_limits<int32_t>::max() - 15;
+
+} // namespace facebook::velox::functions::sparksql

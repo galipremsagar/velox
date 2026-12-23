@@ -17,7 +17,9 @@
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
 #include "velox/common/Casts.h"
+#include "velox/common/base/Counters.h"
 #include "velox/common/base/Nulls.h"
+#include "velox/common/base/tests/StatsReporterUtils.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/dwio/common/DirectBufferedInput.h"
 #include "velox/dwio/common/Statistics.h"
@@ -37,6 +39,7 @@
 #include "velox/dwio/nimble/index/tests/ClusterIndexTestBase.h"
 #include "velox/dwio/nimble/writer/ChunkedStreamWriter.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -189,6 +192,51 @@ TEST_F(ChunkedDecoderTest, ensureInput) {
   checkNext("gh");
   ASSERT_TRUE(helper.inputData().empty());
   ASSERT_FALSE(helper.ensureInput(1));
+}
+
+// Input split across runs of the stream is copied to be joined, and the copied
+// bytes are counted. Input that arrives in one run is not copied.
+TEST_F(ChunkedDecoderTest, ensureInputCountsCopies) {
+  const std::string data = "abcdefgh";
+  {
+    dwio::common::DecodingStats stats;
+    ChunkedDecoder decoder(
+        std::make_unique<dwio::common::SeekableArrayInputStream>(
+            data.data(), data.size(), /*block_size=*/3),
+        /*streamIndex=*/nullptr,
+        /*decodeValuesWithNulls=*/false,
+        &encodingFactory(),
+        &pool(),
+        &stats);
+    ChunkedDecoderTestHelper helper(&decoder);
+
+    // "abc" moves into the decoder's buffer, then "def" is appended to it.
+    ASSERT_TRUE(helper.ensureInput(5));
+    EXPECT_EQ(helper.inputData().substr(0, 5), "abcde");
+    EXPECT_EQ(stats.inputCopyBytes.sum(), 6);
+    EXPECT_EQ(stats.inputCopyBytes.count(), 2);
+
+    std::unordered_map<std::string, RuntimeMetric> metrics;
+    stats.toRuntimeMetrics("column", metrics);
+    const auto& metric = metrics.at("column.inputCopyBytes");
+    EXPECT_EQ(metric.sum, 6);
+    EXPECT_EQ(metric.unit, RuntimeCounter::Unit::kBytes);
+  }
+  {
+    dwio::common::DecodingStats stats;
+    ChunkedDecoder decoder(
+        std::make_unique<dwio::common::SeekableArrayInputStream>(
+            data.data(), data.size(), /*block_size=*/data.size()),
+        /*streamIndex=*/nullptr,
+        /*decodeValuesWithNulls=*/false,
+        &encodingFactory(),
+        &pool(),
+        &stats);
+    ChunkedDecoderTestHelper helper(&decoder);
+
+    ASSERT_TRUE(helper.ensureInput(5));
+    EXPECT_EQ(stats.inputCopyBytes.count(), 0);
+  }
 }
 
 // Verify that ensureInput correctly appends data when inputData_ is mid-buffer
@@ -2307,6 +2355,36 @@ TEST_F(ChunkedDecoderDictTest, stringBuffersAfterChunkLoad) {
   std::set<std::string> entries(alphabet.begin(), alphabet.end());
   EXPECT_TRUE(entries.count("hello"));
   EXPECT_TRUE(entries.count("world"));
+}
+
+folly::Singleton<BaseStatsReporter> testReporter([]() {
+  return new velox::test::TestReporter();
+});
+
+// Copies are exported even when the reader collects no per-column stats.
+TEST_F(ChunkedDecoderTest, ensureInputRecordsCopyMetric) {
+  auto reporter = std::dynamic_pointer_cast<velox::test::TestReporter>(
+      folly::Singleton<BaseStatsReporter>::try_get());
+  ASSERT_NE(reporter, nullptr);
+  reporter->clear();
+  BaseStatsReporter::registered = true;
+  SCOPE_EXIT {
+    BaseStatsReporter::registered = false;
+  };
+
+  const std::string data = "abcdefgh";
+  ChunkedDecoder decoder(
+      std::make_unique<dwio::common::SeekableArrayInputStream>(
+          data.data(), data.size(), /*block_size=*/3),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory(),
+      &pool(),
+      /*decodingStats=*/nullptr);
+  ChunkedDecoderTestHelper helper(&decoder);
+
+  ASSERT_TRUE(helper.ensureInput(5));
+  EXPECT_EQ(reporter->counterMap[std::string(kMetricNimbleInputCopyBytes)], 6);
 }
 
 } // namespace

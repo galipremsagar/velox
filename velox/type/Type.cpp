@@ -21,9 +21,9 @@
 #include "velox/common/EnumDefine.h"
 #include "velox/type/TypeSerde.h"
 
-#include <boost/algorithm/string.hpp>
 #include <fmt/format.h>
 #include <folly/Demangle.h>
+#include <folly/String.h>
 #include <folly/hash/Hash.h>
 #include <re2/re2.h>
 
@@ -1330,12 +1330,14 @@ std::unordered_map<std::type_index, std::string>& getOpaqueAliasByTypeIndex() {
 bool registerCustomType(
     const std::string& name,
     std::unique_ptr<const CustomTypeFactory> factory) {
-  auto uppercaseName = boost::algorithm::to_upper_copy(name);
+  auto uppercaseName = name;
+  folly::toUpperAscii(uppercaseName);
   return typeFactories().emplace(uppercaseName, std::move(factory)).second;
 }
 
 bool customTypeExists(const std::string& name) {
-  auto uppercaseName = boost::algorithm::to_upper_copy(name);
+  auto uppercaseName = name;
+  folly::toUpperAscii(uppercaseName);
   return typeFactories().count(uppercaseName) > 0;
 }
 
@@ -1348,7 +1350,8 @@ std::unordered_set<std::string> getCustomTypeNames() {
 }
 
 bool unregisterCustomType(const std::string& name) {
-  auto uppercaseName = boost::algorithm::to_upper_copy(name);
+  auto uppercaseName = name;
+  folly::toUpperAscii(uppercaseName);
   bool removed = typeFactories().erase(uppercaseName) == 1;
   if (removed) {
     CastRulesRegistry::instance().unregisterCastRules(uppercaseName);
@@ -1358,7 +1361,8 @@ bool unregisterCustomType(const std::string& name) {
 
 const CustomTypeFactory* FOLLY_NULLABLE
 getTypeFactory(const std::string& name) {
-  auto uppercaseName = boost::algorithm::to_upper_copy(name);
+  auto uppercaseName = name;
+  folly::toUpperAscii(uppercaseName);
   auto it = typeFactories().find(uppercaseName);
 
   if (it != typeFactories().end()) {

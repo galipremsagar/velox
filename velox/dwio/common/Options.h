@@ -213,7 +213,6 @@ class SerDeOptions {
         lastColumnTakesRest(false),
         escapeChar(escape),
         isEscaped(isEscapedFlag) {}
-  ~SerDeOptions() = default;
 };
 
 struct TableParameter {
@@ -610,6 +609,17 @@ class RowReaderOptions {
     nimbleScanFastPath_ = value;
   }
 
+  /// Returns whether Nimble index lookups without filters decode their rows
+  /// through encoding views, straight into the output, instead of through
+  /// column readers.
+  bool nimbleIndexLookupEncodingView() const {
+    return nimbleIndexLookupEncodingView_;
+  }
+
+  void setNimbleIndexLookupEncodingView(bool value) {
+    nimbleIndexLookupEncodingView_ = value;
+  }
+
   /// Returns whether the FSST decode cache is enabled.
   bool nimbleFsstDecodeRepeatedPayloads() const {
     return nimbleFsstDecodeRepeatedPayloads_;
@@ -721,6 +731,8 @@ class RowReaderOptions {
   bool nimbleDictionaryAwareReads_{false};
   // Routes Nimble encodings through the scan fast path.
   bool nimbleScanFastPath_{false};
+  // Decodes Nimble index lookups without filters through encoding views.
+  bool nimbleIndexLookupEncodingView_{false};
   // Reuses decoded FSST strings within each encoding read call.
   bool nimbleFsstDecodeRepeatedPayloads_{false};
   // Defers I/O for projected columns without pushdown or remaining filters.
@@ -821,6 +833,18 @@ class ReaderOptions : public io::ReaderOptions {
     return *this;
   }
 
+  /// Sets whether, in ColumnMappingMode::kFieldId and kParquetFieldId, every
+  /// file column that the reader matches by field ID must have one, and each
+  /// ROW of fileSchema() must have a field ID per field in fieldIds(). The
+  /// columns are the top-level columns and the fields of each ROW that the
+  /// reader matches, but not array elements or map keys and values. A reader
+  /// fails on a file that breaks this instead of matching its columns by
+  /// position or name. Off by default.
+  ReaderOptions& setRequireFieldIds(bool requireFieldIds) {
+    requireFieldIds_ = requireFieldIds;
+    return *this;
+  }
+
   ReaderOptions& setSessionTimezone(const tz::TimeZone* sessionTimezone) {
     sessionTimezone_ = sessionTimezone;
     return *this;
@@ -870,6 +894,12 @@ class ReaderOptions : public io::ReaderOptions {
   /// columnMappingMode() == kFieldId.
   const std::string& fieldIdAttributeKey() const {
     return fieldIdAttributeKey_;
+  }
+
+  /// Gets whether matching columns by field ID requires field IDs. See
+  /// setRequireFieldIds().
+  bool requireFieldIds() const {
+    return requireFieldIds_;
   }
 
   SerDeOptions& serDeOptions() {
@@ -1024,10 +1054,10 @@ class ReaderOptions : public io::ReaderOptions {
     loadClusterIndex_ = value;
   }
 
-  /// Cluster index implementation to load. Empty selects the format's default.
-  /// A file written with a different implementation has no index under this
-  /// name, so it opens without one rather than silently reading the wrong
-  /// index. Only effective when loadClusterIndex() is also true.
+  /// Name of the cluster index to load. Empty loads the file's cluster index,
+  /// whatever its name, and a set name loads only the index of that name.
+  /// Loading an index that this process has no factory for throws. Only
+  /// effective when loadClusterIndex() is also true.
   const std::string& clusterIndexName() const {
     return clusterIndexName_;
   }
@@ -1120,6 +1150,7 @@ class ReaderOptions : public io::ReaderOptions {
   RowTypePtr fileSchema_;
   std::vector<FieldId> fieldIds_;
   std::string fieldIdAttributeKey_;
+  bool requireFieldIds_{false};
   SerDeOptions serDeOptions_;
   std::unordered_map<std::string, std::string> properties_{};
   std::shared_ptr<FormatSpecificOptions> formatSpecificOptions_;

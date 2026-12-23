@@ -104,6 +104,7 @@ bool StripedSplitReader::nextStripe() {
   }
   ++stripeIdx_;
   nextRow_ = 0;
+  rangeEnd_ = 0;
   ensureTree();
   binding_ = bindStripe(stripeIdx_, stripeRows_);
   if (stripeIdx_ + 1 < numStripes()) {
@@ -128,17 +129,23 @@ void StripedSplitReader::checkOperands() const {
 }
 
 int32_t StripedSplitReader::canAdvance(WaveStream& /*stream*/) {
-  while (!binding_ || nextRow_ >= stripeRows_) {
+  for (;;) {
+    if (binding_ && nextRow_ < stripeRows_ && nextRow_ >= rangeEnd_) {
+      std::tie(nextRow_, rangeEnd_) =
+          rowRange(stripeIdx_, nextRow_, stripeRows_);
+    }
+    if (binding_ && nextRow_ < stripeRows_) {
+      return std::min<int32_t>(
+          FLAGS_wave_max_reader_batch_rows, rangeEnd_ - nextRow_);
+    }
     if (!nextStripe()) {
       return 0;
     }
   }
-  return std::min<int32_t>(
-      FLAGS_wave_max_reader_batch_rows, stripeRows_ - nextRow_);
 }
 
 void StripedSplitReader::schedule(WaveStream& waveStream, int32_t maxRows) {
-  const auto numRows = std::min<int32_t>(maxRows, stripeRows_ - nextRow_);
+  const auto numRows = std::min<int32_t>(maxRows, rangeEnd_ - nextRow_);
   auto rowSet = folly::Range<const int32_t*>(iota(numRows, rows_), numRows);
   std::unique_ptr<ReadStream> exe(
       reinterpret_cast<ReadStream*>(

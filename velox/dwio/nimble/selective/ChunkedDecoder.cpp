@@ -16,6 +16,8 @@
 
 #include "velox/dwio/nimble/selective/ChunkedDecoder.h"
 
+#include "velox/common/base/Counters.h"
+#include "velox/common/base/StatsReporter.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/common/BufferUtil.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
@@ -63,6 +65,11 @@ void ChunkedDecoder::rebindStream(
 }
 
 void ChunkedDecoder::unbindStream() {
+  // FlatMapKeyNodePool::put() and then rebindStream() both unbind the in-map
+  // decoder of a kept key, so most calls find it already unbound.
+  if (input_ == nullptr) {
+    return;
+  }
   dropChunk();
   input_.reset();
   streamIndex_.reset();
@@ -160,8 +167,13 @@ bool ChunkedDecoder::ensureInput(int size) {
       prepareInputBuffer(inputSize_ + len);
       // Append after the previous content.
       memcpy(const_cast<char*>(inputData_) + inputSize_, buf, len);
+      countInputCopy(len);
     }
     inputSize_ += len;
+  }
+  if (unreportedInputCopyBytes_ > 0) {
+    RECORD_METRIC_VALUE(kMetricNimbleInputCopyBytes, unreportedInputCopyBytes_);
+    unreportedInputCopyBytes_ = 0;
   }
   return true;
 }
@@ -173,6 +185,13 @@ bool ChunkedDecoder::ensureInputIncremental_hack(int size, const char*& pos) {
     pos = inputData_ + currentOffset;
   }
   return ensured;
+}
+
+void ChunkedDecoder::countInputCopy(int64_t bytes) {
+  unreportedInputCopyBytes_ += bytes;
+  if (decodingStats_ != nullptr) {
+    decodingStats_->inputCopyBytes.increment(bytes);
+  }
 }
 
 // After this function is called, we ensure these:
@@ -196,6 +215,7 @@ void ChunkedDecoder::prepareInputBuffer(int32_t size) {
     char* newInputData = inputBuffer_->asMutable<char>();
     if (inputSize_ > 0) {
       memmove(newInputData, inputData_, inputSize_);
+      countInputCopy(inputSize_);
     }
     inputData_ = newInputData;
   } else {
@@ -203,6 +223,7 @@ void ChunkedDecoder::prepareInputBuffer(int32_t size) {
     char* newInputData = newInputBuffer->asMutable<char>();
     if (inputSize_ > 0) {
       memcpy(newInputData, inputData_, inputSize_);
+      countInputCopy(inputSize_);
     }
     inputBuffer_ = std::move(newInputBuffer);
     inputData_ = newInputData;

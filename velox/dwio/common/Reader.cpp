@@ -350,6 +350,10 @@ TypePtr updateColumnNamesImpl(
           << fileFieldName << "': [" << fileType->toString() << "]";
   return fileType;
 }
+
+// Prefix of the name that Reader::renameColumnsByFieldId() gives a file field
+// that matches no table field.
+constexpr std::string_view kUnmatchedFieldPrefix{"$unmatched_"};
 } // namespace
 
 TypePtr Reader::updateColumnNames(
@@ -365,7 +369,8 @@ TypePtr Reader::renameColumnsByFieldId(
         getFileFieldId,
     const TypePtr& tableType,
     const std::vector<FieldId>& tableFieldIds,
-    std::string_view unmatchedPrefix) {
+    bool requireFieldIds,
+    std::string_view fileName) {
   const auto& type = fileType.type();
   // The branches below read 'tableType' as the kind of 'type'. A node of
   // another kind, such as an INTEGER column the table widened to BIGINT, keeps
@@ -377,6 +382,14 @@ TypePtr Reader::renameColumnsByFieldId(
 
   if (type->isRow()) {
     const auto& tableRow = tableType->asRow();
+    if (requireFieldIds) {
+      VELOX_USER_CHECK_EQ(
+          tableFieldIds.size(),
+          tableRow.size(),
+          "Field-ID column mapping must have a field ID per field of each "
+          "table ROW: {}",
+          fileName);
+    }
     const auto numTableFields =
         std::min<size_t>(tableRow.size(), tableFieldIds.size());
     folly::F14FastMap<int32_t, column_index_t> tableFieldByFieldId;
@@ -392,14 +405,21 @@ TypePtr Reader::renameColumnsByFieldId(
     for (uint32_t i = 0; i < fileType.size(); ++i) {
       const auto& field = *fileType.childAt(i);
       std::optional<column_index_t> tableField;
-      if (const auto fieldId = getFileFieldId(field.id())) {
+      const auto fieldId = getFileFieldId(field.id());
+      if (fieldId.has_value()) {
         if (const auto it = tableFieldByFieldId.find(*fieldId);
             it != tableFieldByFieldId.end()) {
           tableField = it->second;
         }
+      } else if (requireFieldIds) {
+        VELOX_USER_FAIL(
+            "File column must have a field ID in field-ID column mapping "
+            "mode: {} in {}",
+            type->asRow().nameOf(i),
+            fileName);
       }
       if (!tableField.has_value()) {
-        names.push_back(fmt::format("{}{}", unmatchedPrefix, field.id()));
+        names.push_back(fmt::format("{}{}", kUnmatchedFieldPrefix, field.id()));
         types.push_back(field.type());
         continue;
       }
@@ -409,7 +429,8 @@ TypePtr Reader::renameColumnsByFieldId(
           getFileFieldId,
           tableRow.childAt(*tableField),
           tableFieldIds[*tableField].children,
-          unmatchedPrefix));
+          requireFieldIds,
+          fileName));
     }
     return ROW(std::move(names), std::move(types));
   }
@@ -423,7 +444,8 @@ TypePtr Reader::renameColumnsByFieldId(
         getFileFieldId,
         tableType->asArray().elementType(),
         tableFieldIds[0].children,
-        unmatchedPrefix));
+        requireFieldIds,
+        fileName));
   }
 
   if (type->isMap()) {
@@ -435,13 +457,15 @@ TypePtr Reader::renameColumnsByFieldId(
         getFileFieldId,
         tableType->asMap().keyType(),
         tableFieldIds[0].children,
-        unmatchedPrefix);
+        requireFieldIds,
+        fileName);
     auto valueType = renameColumnsByFieldId(
         *fileType.childAt(1),
         getFileFieldId,
         tableType->asMap().valueType(),
         tableFieldIds[1].children,
-        unmatchedPrefix);
+        requireFieldIds,
+        fileName);
     return MAP(std::move(keyType), std::move(valueType));
   }
 

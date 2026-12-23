@@ -66,9 +66,11 @@ target_link_libraries(
   nimble_tablet_reader_cache
   nimble_compression
   nimble_batch_reader
+  nimble_index_projector
   nimble_writer
   nimble_velox_common
   nimble_velox_hybrid_flat_map
+  velox_functions_string
 )
 
 if(NIMBLE_BUILD_TESTING)

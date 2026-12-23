@@ -1,0 +1,101 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "s",
+    "type" : "struct<x:int,y:int,z2:string>",
+    "fieldId" : {
+      "id" : 1,
+      "children" : [ {
+        "id" : 2
+      }, {
+        "id" : 6
+      }, {
+        "id" : 3
+      } ]
+    }
+  }, {
+    "name" : "t",
+    "type" : "struct<k2:int>",
+    "fieldId" : {
+      "id" : 4,
+      "children" : [ {
+        "id" : 7
+      } ]
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:int,z:string>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "t",
+      "type" : "struct<k:int>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : 5
+        } ]
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:int,y:int,z2:string>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 6
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "t",
+      "type" : "struct<k2:int>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : 7
+        } ]
+      }
+    } ]
+  } ]
+}

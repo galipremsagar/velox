@@ -361,6 +361,18 @@ std::optional<std::string> stringFilterData(const common::Filter& filter) {
 }
 
 namespace {
+template <typename Bound>
+void setWideBound(Bound& bound, int128_t value) {
+  bound.high = static_cast<int64_t>(value >> 64);
+  bound.low = static_cast<uint64_t>(value);
+}
+
+template <typename Bound>
+void setWideBound(Bound& bound, const Timestamp& value) {
+  bound.high = value.getSeconds();
+  bound.low = value.getNanos();
+}
+
 void setFilter(GpuDecode* step, ColumnReader* reader, Stream* stream) {
   auto* veloxFilter = reader->scanSpec().filter();
   if (!veloxFilter) {
@@ -438,6 +450,21 @@ void setFilter(GpuDecode* step, ColumnReader* reader, Stream* stream) {
         step->filter._.hashSet.size = static_cast<int32_t>(layout.numWords);
         step->filter._.hashSet.table = nullptr;
       }
+      break;
+    }
+    case common::FilterKind::kHugeintRange: {
+      const auto* range = static_cast<const common::HugeintRange*>(veloxFilter);
+      step->filterKind = WaveFilterKind::kHugeintRange;
+      setWideBound(step->filter._.wideRange[0], range->lower());
+      setWideBound(step->filter._.wideRange[1], range->upper());
+      break;
+    }
+    case common::FilterKind::kTimestampRange: {
+      const auto* range =
+          static_cast<const common::TimestampRange*>(veloxFilter);
+      step->filterKind = WaveFilterKind::kTimestampRange;
+      setWideBound(step->filter._.wideRange[0], range->lower());
+      setWideBound(step->filter._.wideRange[1], range->upper());
       break;
     }
     case common::FilterKind::kBytesRange:

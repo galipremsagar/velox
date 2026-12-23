@@ -1,0 +1,75 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "label",
+    "type" : "string",
+    "fieldId" : {
+      "id" : 1
+    }
+  }, {
+    "name" : "amount",
+    "type" : "bigint",
+    "fieldId" : {
+      "id" : 2
+    }
+  } ],
+  "primaryKeys" : [ "id" ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "1",
+    "fields.amount.aggregate-function" : "sum",
+    "merge-engine" : "aggregation",
+    "write-only" : "true",
+    "manifest.format" : "parquet",
+    "file.format" : "nimble"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "name",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "total",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 2
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "label",
+      "type" : "string",
+      "fieldId" : {
+        "id" : 1
+      }
+    }, {
+      "name" : "amount",
+      "type" : "bigint",
+      "fieldId" : {
+        "id" : 2
+      }
+    } ]
+  } ]
+}

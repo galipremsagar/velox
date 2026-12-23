@@ -136,6 +136,11 @@ VELOX_GPU_COMPATIBLE constexpr inline T roundUp(T value, U factor) {
 }
 
 template <typename T, typename U>
+VELOX_GPU_COMPATIBLE constexpr inline T roundDown(T value, U factor) {
+  return value / factor * factor;
+}
+
+template <typename T, typename U>
 constexpr inline T divRoundUp(T value, U factor) {
   return (value + (factor - 1)) / factor;
 }

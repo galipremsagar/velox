@@ -457,4 +457,12 @@ class ReadStream : public Executable {
   char* auxEnd_{nullptr};
 };
 
+/// Throws if a scalar column of 'fileType' is read as 'requestedType'. The
+/// readers decode the values of the file type. Strings and binaries have the
+/// same values.
+void checkScalarType(
+    const Type& requestedType,
+    const Type& fileType,
+    const common::ScanSpec& scanSpec);
+
 } // namespace facebook::velox::wave

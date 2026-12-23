@@ -15,21 +15,24 @@
 velox_add_library(
   velox_exec_sort
   ExternalSorter.cpp
+  KeyNormalizer.cpp
+  NormalizedKeyBuffer.cpp
   NormalizedKeyLayout.cpp
   PrefixSort.cpp
   RowSorter.cpp
   Sorter.cpp
   HEADERS
+  EntryQuickSort.h
   ExternalSorter.h
+  KeyNormalizer.h
+  NormalizedKeyBuffer.h
   NormalizedKeyLayout.h
   PrefixSort.h
-  PrefixSortAlgorithm.h
-  PrefixSortEncoder.h
   RowSorter.h
   Sorter.h
 )
 
-velox_link_libraries(velox_exec_sort velox_exec velox_vector)
+velox_link_libraries(velox_exec_sort velox_exec velox_key_encoder velox_vector)
 
 if(${VELOX_BUILD_TESTING})
   add_subdirectory(tests)

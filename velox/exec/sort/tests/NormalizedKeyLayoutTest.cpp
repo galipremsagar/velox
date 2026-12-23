@@ -19,6 +19,8 @@
 #include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/base/tests/GTestUtils.h"
+
 namespace facebook::velox::exec::test {
 namespace {
 
@@ -171,6 +173,288 @@ TEST_F(NormalizedKeyLayoutTest, makeSortLayoutForString) {
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes.size(), 2);
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[0], 9);
   ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[1], 9);
+}
+
+TEST_F(NormalizedKeyLayoutTest, packedLayout) {
+  static constexpr CompareFlags kEqualsOnly{
+      true, true, true, CompareFlags::NullHandlingMode::kNullAsValue};
+  static constexpr CompareFlags kNullIndeterminate{
+      true, true, false, CompareFlags::NullHandlingMode::kNullAsIndeterminate};
+
+  struct TestCase {
+    std::string name;
+    std::vector<TypePtr> types;
+    std::vector<bool> columnHasNulls;
+    std::vector<CompareFlags> compareFlags;
+    uint32_t maxNormalizedKeySize;
+    uint32_t maxStringPrefixLength;
+    std::vector<std::optional<uint32_t>> maxStringLengths;
+    uint32_t expectedNumNormalizedKeys;
+    uint32_t expectedNormalizedBufferSize;
+    bool expectedHasFooter;
+    bool expectedHasNonNormalizedKey;
+    uint32_t expectedFirstTieBreakKey;
+  };
+
+  const std::vector<TestCase> cases = {
+      // 1B null + 40B string + 1B '\0' + 1B footer = 43B -> 48B aligned.
+      {"singleVarcharRightSized",
+       {VARCHAR()},
+       {true},
+       {kAsc},
+       64,
+       16,
+       {40},
+       1,
+       48,
+       true,
+       true,
+       0},
+      // (1 + 40 + 1) * 2 + 1 footer = 85B -> 88B aligned.
+      {"twoVarcharsRightSized",
+       {VARCHAR(), VARCHAR()},
+       {true, true},
+       {kAsc, kAsc},
+       96,
+       16,
+       {40, 40},
+       2,
+       88,
+       true,
+       true,
+       0},
+      // 56B key cap produces 64B entry (55B payload + 1B footer + 8B row*).
+      {"composite56ByteCap",
+       {BIGINT(), VARCHAR(), VARCHAR(), BIGINT()},
+       {false, true, false, true},
+       {kAsc, kAsc, kAsc, kDesc},
+       56,
+       16,
+       {std::nullopt, 40, 40, std::nullopt},
+       4,
+       56,
+       true,
+       true,
+       0},
+      // Non-multiple-of-8 budget (60B) rounds down to 56B (64B entry).
+      {"nonAligned60ByteBudget",
+       {VARCHAR(), VARCHAR()},
+       {false, false},
+       {kAsc, kAsc},
+       60,
+       16,
+       {40, 40},
+       2,
+       56,
+       true,
+       true,
+       0},
+      // Unknown maxStringLength falls back to maxStringPrefixLength:
+      // 1B null + 36B estimate + 1B '\0' + 1B footer = 39B -> 40B aligned.
+      {"unknownMaxStringLength",
+       {VARCHAR()},
+       {true},
+       {kAsc},
+       64,
+       36,
+       {std::nullopt},
+       1,
+       40,
+       true,
+       true,
+       0},
+      // Nullable fixed-width overflow admits both keys with a footer.
+      {"nullableFixedWidthOverflow",
+       {BIGINT(), BIGINT()},
+       {true, false},
+       {kAsc, kAsc},
+       16,
+       16,
+       {std::nullopt, std::nullopt},
+       2,
+       16,
+       true,
+       true,
+       0},
+      // Non-null fixed-width keys that fit skip the footer and stop before the
+      // third BIGINT.
+      {"fixedWidthStaticTieBreak",
+       {BIGINT(), BIGINT(), BIGINT()},
+       {false, false, true},
+       {kAsc, kAsc, kAsc},
+       16,
+       16,
+       {std::nullopt, std::nullopt, std::nullopt},
+       2,
+       16,
+       false,
+       true,
+       2},
+      // All fixed-width keys fitting completely (including BOOLEAN, TINYINT).
+      {"allFixedWidthComplete",
+       {BOOLEAN(), TINYINT(), BIGINT()},
+       {false, true, false},
+       {kAsc, kDesc, kAsc},
+       16,
+       16,
+       {std::nullopt, std::nullopt, std::nullopt},
+       3,
+       16,
+       false,
+       false,
+       3},
+      // Non-encodable complex key in the middle stops admission cleanly.
+      {"nonEncodableMiddleKey",
+       {BIGINT(), ARRAY(BIGINT()), BIGINT()},
+       {true, false, true},
+       {kAsc, kAsc, kAsc},
+       64,
+       16,
+       {std::nullopt, std::nullopt, std::nullopt},
+       1,
+       16,
+       false,
+       true,
+       1},
+      // Flag rejection: equalsOnly and kNullAsIndeterminate stop admission.
+      {"rejectedEqualsOnlyFlag",
+       {BIGINT(), BIGINT()},
+       {false, false},
+       {kAsc, kEqualsOnly},
+       64,
+       16,
+       {std::nullopt, std::nullopt},
+       1,
+       8,
+       false,
+       true,
+       1},
+      {"rejectedNullHandlingFlag",
+       {BIGINT()},
+       {true},
+       {kNullIndeterminate},
+       64,
+       16,
+       {std::nullopt},
+       0,
+       0,
+       false,
+       true,
+       0},
+      // Non-encodable leading key or tiny budget disables normalized keys.
+      {"leadingComplexKey",
+       {ARRAY(BIGINT())},
+       {false},
+       {kAsc},
+       64,
+       16,
+       {std::nullopt},
+       0,
+       0,
+       false,
+       true,
+       0},
+      {"tinyBudget",
+       {BIGINT()},
+       {false},
+       {kAsc},
+       4,
+       16,
+       {std::nullopt},
+       0,
+       0,
+       false,
+       true,
+       0},
+  };
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    const auto layout = NormalizedKeyLayout::generate(
+        testCase.types,
+        testCase.columnHasNulls,
+        testCase.compareFlags,
+        testCase.maxNormalizedKeySize,
+        testCase.maxStringPrefixLength,
+        testCase.maxStringLengths,
+        /*packed=*/true);
+    EXPECT_TRUE(layout.packed);
+    EXPECT_TRUE(layout.keyOffsets.empty());
+    EXPECT_TRUE(layout.encodeSizes.empty());
+    EXPECT_EQ(layout.numPaddingBytes, 0);
+    EXPECT_EQ(layout.numNormalizedKeys, testCase.expectedNumNormalizedKeys);
+    EXPECT_EQ(layout.hasNormalizedKeys, testCase.expectedNumNormalizedKeys > 0);
+    EXPECT_EQ(
+        layout.normalizedBufferSize, testCase.expectedNormalizedBufferSize);
+    EXPECT_EQ(
+        layout.entrySize,
+        testCase.expectedNormalizedBufferSize + sizeof(char*));
+    EXPECT_EQ(layout.hasCompleteKeysFooter, testCase.expectedHasFooter);
+    EXPECT_EQ(layout.hasNonNormalizedKey, testCase.expectedHasNonNormalizedKey);
+    EXPECT_EQ(layout.firstTieBreakKey, testCase.expectedFirstTieBreakKey);
+    EXPECT_EQ(
+        layout.packedPayloadSize(),
+        testCase.expectedNormalizedBufferSize -
+            (testCase.expectedHasFooter ? 1u : 0u));
+    const std::vector<bool> expectedHasNullByte(
+        testCase.columnHasNulls.begin(),
+        testCase.columnHasNulls.begin() +
+            static_cast<std::ptrdiff_t>(testCase.expectedNumNormalizedKeys));
+    EXPECT_EQ(layout.normalizedKeyHasNullByte, expectedHasNullByte);
+  }
+
+  // Verify completeKeysAt reads the low byte of the last swapped word, and
+  // DCHECKs when hasCompleteKeysFooter is false.
+  {
+    const auto layout56 = NormalizedKeyLayout::generate(
+        {VARCHAR()}, {false}, {kAsc}, 56, 16, {80}, /*packed=*/true);
+    alignas(8) uint64_t entry[8]{};
+    reinterpret_cast<uint8_t*>(entry)[55] = 1;
+    entry[6] = __builtin_bswap64(entry[6]);
+    EXPECT_EQ(layout56.completeKeysAt(reinterpret_cast<const char*>(entry)), 1);
+#ifndef NDEBUG
+    const auto noFooterLayout = NormalizedKeyLayout::generate(
+        {BIGINT()}, {false}, {kAsc}, 16, 16, {std::nullopt}, /*packed=*/true);
+    VELOX_ASSERT_THROW(
+        noFooterLayout.completeKeysAt(reinterpret_cast<const char*>(entry)),
+        "Packed layout has no complete-keys footer");
+#endif
+  }
+
+  // Trailing keys after a string that can never fit on any row are excluded,
+  // and >255 encodable keys cap at 255 (uint8_t limit).
+  {
+    std::vector<TypePtr> types = {VARCHAR()};
+    std::vector<bool> hasNulls = {false};
+    std::vector<CompareFlags> flags = {kAsc};
+    std::vector<std::optional<uint32_t>> maxLens = {20};
+    for (int i{0}; i < 10; ++i) {
+      types.push_back(BIGINT());
+      hasNulls.push_back(false);
+      flags.push_back(kAsc);
+      maxLens.emplace_back(std::nullopt);
+    }
+    const auto layout = NormalizedKeyLayout::generate(
+        types, hasNulls, flags, 16, 16, maxLens, /*packed=*/true);
+    EXPECT_EQ(layout.numNormalizedKeys, 2);
+    EXPECT_TRUE(layout.hasCompleteKeysFooter);
+    EXPECT_EQ(
+        layout.normalizedKeyHasNullByte, (std::vector<bool>{false, false}));
+
+    constexpr uint32_t kNumKeys{300};
+    const auto wideLayout = NormalizedKeyLayout::generate(
+        std::vector<TypePtr>(kNumKeys, BOOLEAN()),
+        std::vector<bool>(kNumKeys, false),
+        std::vector<CompareFlags>(kNumKeys, kAsc),
+        512,
+        16,
+        std::vector<std::optional<uint32_t>>(kNumKeys, std::nullopt),
+        /*packed=*/true);
+    EXPECT_EQ(wideLayout.numNormalizedKeys, 255);
+    EXPECT_FALSE(wideLayout.hasCompleteKeysFooter);
+    EXPECT_TRUE(wideLayout.hasNonNormalizedKey);
+    EXPECT_EQ(wideLayout.firstTieBreakKey, 255);
+  }
 }
 
 } // namespace

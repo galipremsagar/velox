@@ -31,7 +31,7 @@
 #include "velox/common/base/SuccinctPrinter.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/time/Timer.h"
-#include "velox/exec/sort/PrefixSort.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/sort/Sorter.h"
 
 DEFINE_bool(
@@ -272,7 +272,7 @@ SortPath checkSorted(
   };
   return {
       .numPresortedRows = statSum(Sorter::kNumPresortedRows),
-      .numNormalizedKeys = statSum(PrefixSort::kNumPrefixSortKeys),
+      .numNormalizedKeys = statSum(RowSorter::kNumPrefixSortKeys),
   };
 }
 

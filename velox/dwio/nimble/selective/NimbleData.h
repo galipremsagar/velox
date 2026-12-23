@@ -45,7 +45,8 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   /// Read internal node nulls. For leaf nodes, we only copy `incomingNulls' if
   /// it exists. A nulls-only read of a scalar column reads its nulls from the
-  /// value stream instead.
+  /// value stream instead. With an in-map stream, the rows without the key come
+  /// out null.
   void readNulls(
       velox::vector_size_t numValues,
       const uint64_t* incomingNulls,
@@ -53,7 +54,8 @@ class NimbleData : public velox::dwio::common::FormatData {
       bool nullsOnly) override;
 
   /// With nulls-only reads enabled, a nulls-only skip skips the value stream,
-  /// which holds the nulls, and returns 0.
+  /// which holds the nulls, and returns 0. With an in-map stream, it skips the
+  /// in-map stream too, and only the values of the rows with the key.
   uint64_t skipNulls(uint64_t numValues, bool nullsOnly) override;
 
   /// Decodes the nulls of the next 'numValues' rows, as readNulls() does, into
@@ -124,8 +126,12 @@ class NimbleData : public velox::dwio::common::FormatData {
   ///
   /// - scanFastPath is on.
   /// - The encodings are non-legacy.
-  /// - The column has no in-map stream, which also holds nulls.
   void setNullsOnlyDecoder(ChunkedDecoder* decoder);
+
+  /// Sets the in-map decoder of the current stripe. The caller binds it to the
+  /// stripe's in-map stream first. Null if the stripe has no in-map stream,
+  /// which means every row has the key. inMapBuffer() then returns null.
+  void setInMapDecoder(ChunkedDecoder* inMapDecoder);
 
   /// Returns true if nulls-only reads are enabled and 'scanSpec' needs only the
   /// column's nulls:
@@ -157,7 +163,7 @@ class NimbleData : public velox::dwio::common::FormatData {
   }
 
   /// Makes a decoder for the lengths stream of an ArrayWithOffsets,
-  /// SlidingWindowArray or SlidingWindowMap column. Their nulls stream is their
+  /// SlidingWindowArray or MapWithOffsets column. Their nulls stream is their
   /// offsets stream, so getPreloadedValues() returns offsets, and the lengths
   /// come from this separate non-nullable stream. An Array or Map column needs
   /// none: its nulls stream is its lengths stream, so getPreloadedValues()
@@ -204,7 +210,6 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   StripeStreams* const streams_;
   velox::memory::MemoryPool* const pool_;
-  ChunkedDecoder* const inMapDecoder_;
   const EncodingFactory* const encodingFactory_;
   const bool lazyColumnIo_{false};
   const bool preserveDictionaryEncoding_{false};
@@ -214,10 +219,17 @@ class NimbleData : public velox::dwio::common::FormatData {
   const bool dictionaryAwareReads_{false};
   const bool scanFastPath_{false};
 
+  // In-map decoder of the current stripe. Null if the stripe has no in-map
+  // stream, which means every row has the key.
+  ChunkedDecoder* inMapDecoder_{nullptr};
+
   // Decoder of a scalar column's value stream (which holds its nulls), owned by
-  // the column reader. Null when nulls-only reads are disabled.
+  // the column reader. Null without scanFastPath.
   ChunkedDecoder* nullsOnlyDecoder_{nullptr};
   std::unique_ptr<ChunkedDecoder> nullsDecoder_;
+
+  // In-map bits of the last readNulls() call. Null if the current stripe has no
+  // in-map stream.
   velox::BufferPtr inMap_;
   // Nulls that readSkippedNulls() decodes, kept to reuse the buffer.
   velox::BufferPtr skippedNulls_;
@@ -315,6 +327,10 @@ class NimbleParams : public velox::dwio::common::FormatParams {
 
   void setInMapDecoder(ChunkedDecoder* decoder) {
     inMapDecoder_ = decoder;
+  }
+
+  ChunkedDecoder* inMapDecoder() const {
+    return inMapDecoder_;
   }
 
   FlatMapKeyNodePool* flatMapKeyNodePool() const {

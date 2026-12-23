@@ -25,3 +25,37 @@ target_link_libraries(
   fmt::fmt
   gflags::gflags
 )
+
+add_executable(velox_paimon_scan_benchmark PaimonScanBenchmark.cpp)
+
+target_link_libraries(
+  velox_paimon_scan_benchmark
+  velox_paimon_connector
+  velox_paimon_special_fields
+  velox_hive_iceberg_splitreader
+  velox_dwio_dwrf_reader
+  velox_dwio_dwrf_writer
+  velox_exec
+  velox_expression
+  velox_memory
+  velox_test_util
+  velox_vector
+  velox_vector_test_lib
+  Folly::folly
+  Folly::follybenchmark
+  fmt::fmt
+  gflags::gflags
+)
+
+if(VELOX_ENABLE_NIMBLE)
+  target_include_directories(
+    velox_paimon_scan_benchmark
+    BEFORE
+    PRIVATE "${PROJECT_SOURCE_DIR}/velox/external/fsst"
+  )
+  target_compile_definitions(
+    velox_paimon_scan_benchmark
+    PRIVATE VELOX_ENABLE_NIMBLE DISABLE_META_INTERNAL_COMPRESSOR=1
+  )
+  target_link_libraries(velox_paimon_scan_benchmark nimble_writer nimble_velox_selective)
+endif()

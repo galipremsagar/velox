@@ -53,7 +53,6 @@ const std::vector<config::ConfigProperty>& HiveConfig::registeredProperties() {
     VELOX_FILE_CONFIG_REGISTER(kParquetMaxTargetFileSizeSession);
     VELOX_FILE_CONFIG_REGISTER(kOrcMaxTargetFileSizeSession);
     VELOX_FILE_CONFIG_REGISTER(kNimbleMaxTargetFileSizeSession);
-    VELOX_FILE_CONFIG_REGISTER(kMaxPartitionsPerWritersSession);
     VELOX_FILE_CONFIG_REGISTER(kAllowNullPartitionKeysSession);
     VELOX_FILE_CONFIG_REGISTER(kPartitionPathAsLowerCaseSession);
     VELOX_FILE_CONFIG_REGISTER(kSortWriterMaxOutputRowsSession);

@@ -244,6 +244,12 @@ TEST_F(BitwiseTest, bitCount) {
 
 TEST_F(BitwiseTest, bitGet) {
   EXPECT_EQ(bitGet<int8_t>(std::nullopt, 1), std::nullopt);
+  EXPECT_EQ(
+      evaluateOnce<int8_t>(
+          "getbit(c0, c1)",
+          std::optional<int64_t>(5),
+          std::optional<int32_t>(0)),
+      1);
   EXPECT_EQ(bitGet<int8_t>(kMin8, 0), 0);
   EXPECT_EQ(bitGet<int8_t>(kMin8, 7), 1);
   EXPECT_EQ(bitGet<int8_t>(kMax8, 0), 1);

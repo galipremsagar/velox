@@ -24,6 +24,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Type.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -86,7 +87,8 @@ class ExternalSorterTest : public OperatorTestBase,
       velox::common::PrefixSortConfig{
           std::numeric_limits<uint32_t>::max(),
           GetParam() ? 8 : std::numeric_limits<uint32_t>::max(),
-          12};
+          12,
+          false};
   const std::optional<common::PrefixSortConfig> spillPrefixSortConfig_ =
       enableSpillPrefixSort_
       ? std::optional<common::PrefixSortConfig>(prefixSortConfig_)
@@ -190,16 +192,16 @@ TEST_P(ExternalSorterTest, singleKey) {
     const auto stats = statWriter_.runtimeStats();
     if (GetParam()) {
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).sum,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).sum,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).max,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).max,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).min,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).min,
           sortColumnIndices_.size());
     } else {
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     }
     statWriter_.clear();
   }
@@ -253,16 +255,16 @@ TEST_P(ExternalSorterTest, multipleKeys) {
   const auto stats = statWriter_.runtimeStats();
   if (GetParam()) {
     ASSERT_EQ(
-        stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).sum,
+        stats.at(std::string(RowSorter::kNumPrefixSortKeys)).sum,
         sortColumnIndices_.size());
     ASSERT_EQ(
-        stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).max,
+        stats.at(std::string(RowSorter::kNumPrefixSortKeys)).max,
         sortColumnIndices_.size());
     ASSERT_EQ(
-        stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).min,
+        stats.at(std::string(RowSorter::kNumPrefixSortKeys)).min,
         sortColumnIndices_.size());
   } else {
-    ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+    ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
   }
 }
 
@@ -391,7 +393,7 @@ TEST_P(ExternalSorterTest, presortedInput) {
       ASSERT_EQ(
           stats.at(std::string(ExternalSorter::kNumPresortedRows)).sum,
           kNumRows);
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     } else {
       ASSERT_TRUE(std::is_sorted(keys.begin(), keys.end()));
       std::sort(positions.begin(), positions.end());
@@ -763,16 +765,16 @@ TEST_P(ExternalSorterTest, spill) {
     const auto stats = statWriter_.runtimeStats();
     if (GetParam()) {
       ASSERT_GE(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).sum,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).sum,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).max,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).max,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).min,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).min,
           sortColumnIndices_.size());
     } else {
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     }
     statWriter_.clear();
   }
@@ -870,17 +872,17 @@ TEST_P(ExternalSorterTest, spillPrefixSortScratchCap) {
     if (scratchCapBytes == 0) {
       // Zero disables the byte cap, spilling all 10,240 rows in a single run.
       ASSERT_EQ(spillStats.spillRuns, 1);
-      ASSERT_GT(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_GT(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     } else if (scratchCapBytes == 64) {
       // Cap is smaller than 'minNumRows', so Spiller avoids splitting into tiny
       // runs and falls back cleanly to timsort in a single run.
       ASSERT_EQ(spillStats.spillRuns, 1);
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     } else {
       // Cap fits >= 'minNumRows' and splits into multiple bounded PrefixSort
       // runs without falling back to timsort.
       ASSERT_GT(spillStats.spillRuns, 1);
-      ASSERT_GT(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_GT(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     }
 
     RowVectorPtr output = sorter->getOutput(kNumInputs * 1'024);

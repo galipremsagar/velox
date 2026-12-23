@@ -106,6 +106,10 @@ inputs differ depends on the C library and the JDK version. Differences were see
     (``spark.ansi_enabled``).
     The error matches Spark 4.3 and later; Spark 3.5 to 4.2 saturate in both modes.
 
+.. spark:function:: ceiling(x) -> [same as x] (ANSI compliant)
+
+    This is an alias for :spark:func:`ceil`.
+
 .. spark:function:: checked_add(x, y) -> [same as x]
    :noindex:
 
@@ -368,6 +372,22 @@ inputs differ depends on the C library and the JDK version. Differences were see
 .. spark:function:: log10(x) -> double
 
     Returns the logarithm of ``x`` with base 10. Return null for zero and non-positive input.
+
+.. spark:function:: mod(n, m) -> [same as n] (ANSI compliant)
+
+    This is an alias for :spark:func:`remainder`.
+
+.. spark:function:: negative(x) -> [same as x] (ANSI compliant)
+
+    This is an alias for :spark:func:`unaryminus`.
+
+.. spark:function:: pow(x, p) -> double
+
+    This is an alias for :spark:func:`power`.
+
+.. spark:function:: signum(x) -> double
+
+    This is an alias for :spark:func:`sign`.
 
 .. spark:function:: sqrt(x) -> double
 

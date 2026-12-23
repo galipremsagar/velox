@@ -46,6 +46,10 @@ These functions support TIMESTAMP and DATE input types.
     deducted from ``start_date``.
     Supported types for ``num_days`` are: TINYINT, SMALLINT, INTEGER.
 
+.. spark:function:: date_diff(endDate, startDate) -> integer
+
+    This is an alias for :spark:func:`datediff`.
+
 .. spark:function:: date_format(timestamp, dateFormat) -> string
 
     Converts ``timestamp`` to a string in the format specified by ``dateFormat``.
@@ -114,6 +118,10 @@ These functions support TIMESTAMP and DATE input types.
         SELECT date_trunc('MICROSECOND', '2015-03-05T09:32:05.123456'); -- 2015-03-05 09:32:05.123456
         SELECT date_trunc('', '2015-03-05T09:32:05.123456'); -- NULL
         SELECT date_trunc('Y', '2015-03-05T09:32:05.123456'); -- NULL
+
+.. spark:function:: dateadd(start_date, num_days) -> date
+
+    This is an alias for :spark:func:`date_add`.
 
 .. spark:function:: datediff(endDate, startDate) -> integer
 
@@ -463,9 +471,12 @@ These functions support TIMESTAMP and DATE input types.
 .. spark:function:: timestamp_millis(x) -> timestamp
 
     Returns timestamp from the number of milliseconds since UTC epoch.
-    Supported types are: TINYINT, SMALLINT, INTEGER and BIGINT.::
+    Supported types are: TINYINT, SMALLINT, INTEGER and BIGINT.
+    Throws an error with the error code ``SPARK:DATETIME_OVERFLOW`` regardless
+    of ANSI mode if the number of microseconds does not fit in BIGINT. ::
 
         SELECT timestamp_millis(1230219000123); -- '2008-12-25 15:30:00.123'
+        SELECT timestamp_millis(9223372036854776); -- SPARK:DATETIME_OVERFLOW
 
 .. spark:function:: timestamp_seconds(x) -> timestamp
 
@@ -475,9 +486,12 @@ These functions support TIMESTAMP and DATE input types.
     converts the number of seconds to a timestamp. For floating-point types
     (FLOAT, DOUBLE), the function scales the input to microseconds, truncates
     towards zero, and saturates the result to the minimum and maximum values allowed
-    in Spark. Returns NULL when ``x`` is NaN or Infinity. ::
+    in Spark. Returns NULL when ``x`` is NaN or Infinity. For integral types,
+    throws an error with the error code ``SPARK:DATETIME_OVERFLOW`` regardless
+    of ANSI mode if the number of microseconds does not fit in BIGINT. ::
 
         SELECT timestamp_seconds(1230219000); -- '2008-12-25 15:30:00'
+        SELECT timestamp_seconds(9223372036855); -- SPARK:DATETIME_OVERFLOW
         SELECT timestamp_seconds(1230219000.123); -- '2008-12-25 15:30:00.123'
         SELECT timestamp_seconds(double(1.1234567)); -- '1970-01-01 00:00:01.123456'
         SELECT timestamp_seconds(double('inf')); -- NULL

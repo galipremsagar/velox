@@ -558,6 +558,17 @@ void ReaderBase::initializeSchema() {
   uint32_t maxSchemaElementIdx = fileMetaData_->schema()->size() - 1;
   std::vector<std::string> columnNames;
   const auto& fieldIds = options_.fieldIds();
+  if (options_.requireFieldIds() &&
+      options_.columnMappingMode() ==
+          dwio::common::ColumnMappingMode::kParquetFieldId &&
+      options_.fileSchema() != nullptr) {
+    VELOX_USER_CHECK_EQ(
+        fieldIds.size(),
+        options_.fileSchema()->size(),
+        "Field-ID column mapping must have a field ID per field of each "
+        "table ROW: {}",
+        input_->getName());
+  }
   dwio::common::FieldId rootFieldIds{-1, fieldIds};
   // Setting the parent schema index of the root("hive_schema") to be 0, which
   // is the root itself. This is ok because it's never required to check the
@@ -672,6 +683,14 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
     std::unordered_map<int32_t, uint32_t> requestedIndexByFieldId;
     if (mappingMode == dwio::common::ColumnMappingMode::kParquetFieldId &&
         requestedFieldIds != nullptr && requestedRowType != nullptr) {
+      if (options_.requireFieldIds()) {
+        VELOX_USER_CHECK_EQ(
+            requestedFieldIds->children.size(),
+            requestedRowType->size(),
+            "Field-ID column mapping must have a field ID per field of each "
+            "table ROW: {}",
+            input_->getName());
+      }
       const auto numFields = std::min(
           requestedRowType->size(),
           static_cast<uint32_t>(requestedFieldIds->children.size()));
@@ -723,6 +742,14 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
             mappingMode == dwio::common::ColumnMappingMode::kParquetFieldId) {
           if (requestedFieldIds != nullptr) {
             const auto fieldId = fieldIdOrMissing(schema[schemaIdx]);
+            if (options_.requireFieldIds()) {
+              VELOX_USER_CHECK(
+                  schema[schemaIdx].field_id().has_value(),
+                  "File column must have a field ID in field-ID column "
+                  "mapping mode: {} in {}",
+                  *schema[schemaIdx].name(),
+                  input_->getName());
+            }
             const auto requestedIndex = requestedIndexByFieldId.find(fieldId);
             if (requestedIndex != requestedIndexByFieldId.end()) {
               columnNames.push_back(

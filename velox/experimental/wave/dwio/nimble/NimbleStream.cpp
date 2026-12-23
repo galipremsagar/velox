@@ -38,6 +38,47 @@ using nimble::DataType;
 using nimble::EncodingPrefix;
 using nimble::EncodingType;
 
+// The Wave codes are the Nimble ones, so the parser stores Nimble codes in
+// the nodes.
+#define VELOX_WAVE_SAME_ENCODING(wave, nimble)    \
+  static_assert(                                  \
+      static_cast<uint8_t>(WaveEncoding::wave) == \
+      static_cast<uint8_t>(EncodingType::nimble))
+VELOX_WAVE_SAME_ENCODING(kTrivial, Trivial);
+VELOX_WAVE_SAME_ENCODING(kRle, RLE);
+VELOX_WAVE_SAME_ENCODING(kDictionary, Dictionary);
+VELOX_WAVE_SAME_ENCODING(kFixedBitWidth, FixedBitWidth);
+VELOX_WAVE_SAME_ENCODING(kNullable, Nullable);
+VELOX_WAVE_SAME_ENCODING(kSparseBool, SparseBool);
+VELOX_WAVE_SAME_ENCODING(kVarint, Varint);
+VELOX_WAVE_SAME_ENCODING(kDelta, Delta);
+VELOX_WAVE_SAME_ENCODING(kConstant, Constant);
+VELOX_WAVE_SAME_ENCODING(kMainlyConstant, MainlyConstant);
+VELOX_WAVE_SAME_ENCODING(kSimdForBitpack, SimdForBitpack);
+VELOX_WAVE_SAME_ENCODING(kBlockBitPacking, BlockBitPacking);
+VELOX_WAVE_SAME_ENCODING(kDeltaBlock, DeltaBlock);
+VELOX_WAVE_SAME_ENCODING(kBlockBitPackingV2, BlockBitPackingV2);
+#undef VELOX_WAVE_SAME_ENCODING
+
+#define VELOX_WAVE_SAME_TYPE(wave, nimble)        \
+  static_assert(                                  \
+      static_cast<uint8_t>(WaveDataType::wave) == \
+      static_cast<uint8_t>(DataType::nimble))
+VELOX_WAVE_SAME_TYPE(kUndefined, Undefined);
+VELOX_WAVE_SAME_TYPE(kInt8, Int8);
+VELOX_WAVE_SAME_TYPE(kUint8, Uint8);
+VELOX_WAVE_SAME_TYPE(kInt16, Int16);
+VELOX_WAVE_SAME_TYPE(kUint16, Uint16);
+VELOX_WAVE_SAME_TYPE(kInt32, Int32);
+VELOX_WAVE_SAME_TYPE(kUint32, Uint32);
+VELOX_WAVE_SAME_TYPE(kInt64, Int64);
+VELOX_WAVE_SAME_TYPE(kUint64, Uint64);
+VELOX_WAVE_SAME_TYPE(kFloat, Float);
+VELOX_WAVE_SAME_TYPE(kDouble, Double);
+VELOX_WAVE_SAME_TYPE(kBool, Bool);
+VELOX_WAVE_SAME_TYPE(kString, String);
+#undef VELOX_WAVE_SAME_TYPE
+
 template <typename T>
 T readAt(std::string_view data, int64_t offset) {
   VELOX_CHECK_LE(offset + sizeof(T), data.size(), "Truncated Nimble encoding");
@@ -126,40 +167,6 @@ bool isSignedInteger(DataType dataType) {
       dataType == DataType::Int32 || dataType == DataType::Int64;
 }
 
-// Returns the type that alphabet values of 'dataType' are read as and the
-// type they are tested as, e.g. "int8_t, int64_t". Floats and doubles are
-// tested as their bits.
-const char* alphabetTypes(uint8_t dataType) {
-  switch (
-      static_cast<DataType>(dataType)) { // NOLINT(clang-diagnostic-switch-enum)
-    case DataType::Int8:
-      return "int8_t, int64_t";
-    case DataType::Uint8:
-      return "uint8_t, int64_t";
-    case DataType::Int16:
-      return "int16_t, int64_t";
-    case DataType::Uint16:
-      return "uint16_t, int64_t";
-    case DataType::Int32:
-      return "int32_t, int64_t";
-    case DataType::Uint32:
-      return "uint32_t, int64_t";
-    case DataType::Float:
-      return "int32_t, int32_t";
-    case DataType::Double:
-    case DataType::Int64:
-      return "int64_t, int64_t";
-    case DataType::String:
-      return "StringView, StringView";
-    default:
-      return "uint64_t, int64_t";
-  }
-}
-
-bool isEncoding(const EncodingNode& node, EncodingType encoding) {
-  return node.encoding == static_cast<uint8_t>(encoding);
-}
-
 bool isBlockBitPacking(EncodingType encoding) {
   return encoding == EncodingType::BlockBitPacking ||
       encoding == EncodingType::BlockBitPackingV2;
@@ -170,7 +177,7 @@ class TreeParser {
   TreeParser(
       std::string_view stream,
       memory::MemoryPool* pool,
-      NimbleStream& result,
+      EncodedStream& result,
       bool varintRowCount = false)
       : stream_(stream),
         pool_(pool),
@@ -650,7 +657,7 @@ class TreeParser {
  private:
   const std::string_view stream_;
   memory::MemoryPool* const pool_;
-  NimbleStream& result_;
+  EncodedStream& result_;
   // True for serializer streams, whose encoding prefixes have a varint row
   // count. Tablet streams have a u32.
   const bool varintRowCount_;
@@ -694,11 +701,11 @@ void setValueType(
 } // namespace
 
 // static
-NimbleStream NimbleStream::parse(
+EncodedStream NimbleStream::parse(
     std::string_view data,
     memory::MemoryPool* pool,
     bool isNulls) {
-  NimbleStream result;
+  EncodedStream result;
   parse(data, pool, isNulls, result);
   return result;
 }
@@ -708,7 +715,7 @@ void NimbleStream::parse(
     std::string_view data,
     memory::MemoryPool* pool,
     bool isNulls,
-    NimbleStream& result) {
+    EncodedStream& result) {
   result.chunks.clear();
   result.nodes.clear();
   result.accessors.clear();
@@ -766,122 +773,6 @@ void NimbleStream::parse(
     result.numRows += result.nodes[root].numRows;
     offset += header.length;
   }
-}
-
-// Returns the prepare function of 'nodeIdx' and its template arguments after
-// the block size, e.g. "prepareRunEnds, NFbw<uint32_t>". See
-// DecodeSignature::call().
-std::string NimbleStream::prepareFunction(int32_t nodeIdx) const {
-  if (nodeIdx == GpuDecode::Encoded::kLengths) {
-    return fmt::format("prepareLengths, {}", accessorList());
-  }
-  if (nodeIdx == GpuDecode::Encoded::kArrayOffsets) {
-    return fmt::format("prepareArrayOffsets, {}", accessorList());
-  }
-  if (nodeIdx == GpuDecode::Encoded::kStructNulls) {
-    return "prepareStructNulls";
-  }
-  VELOX_CHECK_LT(nodeIdx, nodes.size());
-  const auto& node = nodes[nodeIdx];
-  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
-  switch (static_cast<EncodingType>(node.encoding)) {
-    case EncodingType::Trivial:
-      return fmt::format(
-          "prepareStringOffsets, {}", nodeAccessors[node.children[0]]);
-    case EncodingType::Nullable:
-      return fmt::format(
-          "prepareRankBitmap, true, {}", nodeAccessors[node.children[1]]);
-    case EncodingType::MainlyConstant:
-      return fmt::format(
-          "prepareRankBitmap, false, {}", nodeAccessors[node.children[0]]);
-    case EncodingType::RLE:
-      if (node.flags & EncodingNodeFlags::kRunFilter) {
-        return fmt::format(
-            "prepareRunFilter, {}, {}, {}",
-            alphabetTypes(nodes[node.children[1]].dataType),
-            nodeAccessors[node.children[0]],
-            nodeAccessors[node.children[1]]);
-      }
-      return fmt::format("prepareRunEnds, {}", nodeAccessors[node.children[0]]);
-    case EncodingType::Varint:
-      return "prepareVarintOffsets";
-    case EncodingType::Delta:
-      return fmt::format(
-          "prepareDelta, {}, {}, {}",
-          nodeAccessors[node.children[0]],
-          nodeAccessors[node.children[1]],
-          nodeAccessors[node.extra]);
-    case EncodingType::DeltaBlock:
-      return "prepareDeltaBlock";
-    case EncodingType::Dictionary: {
-      const auto alphabet = node.children[0];
-      return fmt::format(
-          "prepareAlphabet, {}, {}",
-          alphabetTypes(nodes[alphabet].dataType),
-          nodeAccessors[alphabet]);
-    }
-    default:
-      VELOX_UNREACHABLE(
-          "Nimble encoding has no prepare op: {}",
-          static_cast<int32_t>(node.encoding));
-  }
-}
-
-// static
-int32_t NimbleStream::rankBitmapSize(int32_t numRows) {
-  constexpr int32_t kWindow = 256;
-  const int32_t numWindows = bits::divRoundUp(numRows, kWindow);
-  return static_cast<int32_t>(
-      bits::roundUp(numWindows * sizeof(int32_t), sizeof(int64_t)) +
-      numWindows * kWindow / 8);
-}
-
-int32_t NimbleStream::auxBytes(const EncodingNode& node) const {
-  if (isEncoding(node, EncodingType::RLE)) {
-    const int32_t numRuns = nodes[node.children[0]].numRows;
-    const auto ends =
-        static_cast<int32_t>(bits::roundUp(numRuns * sizeof(int32_t), 8));
-    if (node.flags & EncodingNodeFlags::kRunFilter) {
-      // A bit per run that passes the filter, written 32 bits per warp.
-      return ends + bits::roundUp(numRuns, 256) / 8;
-    }
-    return ends;
-  }
-  if (isEncoding(node, EncodingType::Delta)) {
-    // The values, a number per restatement and a bitmap of restatements.
-    return static_cast<int32_t>(
-        (node.numRows + nodes[node.children[1]].numRows +
-         bits::nwords(node.numRows)) *
-        sizeof(uint64_t));
-  }
-  if (isEncoding(node, EncodingType::DeltaBlock)) {
-    // The values and a number per block.
-    return static_cast<int32_t>((node.numRows + node.extra) * sizeof(uint64_t));
-  }
-  if (isEncoding(node, EncodingType::Dictionary)) {
-    // A bit per alphabet entry, written 32 bits per warp.
-    return bits::roundUp(nodes[node.children[0]].numRows, 256) / 8;
-  }
-  if (isEncoding(node, EncodingType::Trivial)) {
-    // Strings: the offset of each string and the end of the last.
-    return static_cast<int32_t>((node.numRows + 1) * sizeof(int32_t));
-  }
-  if (isEncoding(node, EncodingType::Varint)) {
-    // The offset of each value.
-    return static_cast<int32_t>(node.numRows * sizeof(int32_t));
-  }
-  return rankBitmapSize(node.numRows);
-}
-
-std::string NimbleStream::accessorList() const {
-  std::string result;
-  for (const auto& accessor : accessors) {
-    if (!result.empty()) {
-      result += ", ";
-    }
-    result += accessor;
-  }
-  return result;
 }
 
 } // namespace facebook::velox::wave

@@ -16,7 +16,9 @@
 
 #include "velox/exec/sort/tests/utils/EncoderTestUtils.h"
 
-namespace facebook::velox::exec::prefixsort::test {
+#include "velox/exec/sort/KeyNormalizer.h"
+
+namespace facebook::velox::exec::test {
 
 namespace {
 
@@ -30,10 +32,12 @@ void decodeNoNulls(char* encoded, int64_t& value) {
 } // namespace
 
 void encodeInPlace(std::vector<int64_t>& data) {
-  const static auto encoder = PrefixSortEncoder(true, true);
   for (auto i = 0; i < data.size(); i++) {
-    encoder.encodeNoNulls(
-        data[i], (char*)data.data() + i * sizeof(int64_t), sizeof(int64_t) + 1);
+    KeyNormalizer::encodeNoNulls(
+        data[i],
+        (char*)data.data() + i * sizeof(int64_t),
+        sizeof(int64_t) + 1,
+        /*ascending=*/true);
   }
 }
 
@@ -43,4 +47,4 @@ void decodeInPlace(std::vector<int64_t>& data) {
   }
 }
 
-} // namespace facebook::velox::exec::prefixsort::test
+} // namespace facebook::velox::exec::test

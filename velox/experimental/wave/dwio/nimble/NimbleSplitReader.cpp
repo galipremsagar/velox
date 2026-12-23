@@ -37,7 +37,7 @@ NimbleSplitReader::NimbleSplitReader(
     const std::shared_ptr<connector::ConnectorSplit>& split,
     const SplitReaderParams& params,
     const DefinesMap* defines)
-    : NimbleStripeSplitReader(params, defines) {
+    : StagedStripeSplitReader(params, defines) {
   auto hiveSplit =
       std::dynamic_pointer_cast<connector::hive::HiveConnectorSplit>(split);
   VELOX_CHECK_NOT_NULL(hiveSplit);
@@ -120,7 +120,7 @@ void copyStreamRange(
     }
     VELOX_CHECK_EQ(copied, copies[i].size);
     const auto slotSize = bits::roundUp(
-        copies[i].size + NimbleStripe::kStreamPadding, sizeof(int64_t));
+        copies[i].size + HostStripe::kStreamPadding, sizeof(int64_t));
     memset(destination + copied, 0, slotSize - copied);
   }
 }
@@ -155,23 +155,6 @@ void copyStreams(std::vector<StreamCopy>& copies, char* pinned) {
 
 } // namespace
 
-NimbleStripeSplitReader::NimbleStripeSplitReader(
-    const SplitReaderParams& params,
-    const DefinesMap* defines)
-    : StripedSplitReader(params, defines),
-      pool_(params.connectorQueryCtx->memoryPool()) {}
-
-NimbleStripeSplitReader::~NimbleStripeSplitReader() {
-  waitForPrefetch();
-}
-
-void NimbleStripeSplitReader::waitForPrefetch() {
-  // The read uses the memory pool of the query.
-  if (prefetch_.valid()) {
-    std::move(prefetch_).wait();
-  }
-}
-
 NimbleSplitReader::~NimbleSplitReader() {
   // The read uses the file of 'this'.
   waitForPrefetch();
@@ -204,20 +187,20 @@ namespace {
 // Zeros the padding after each stream in 'pinned'.
 void zeroPadding(const std::vector<StreamCopy>& copies, char* pinned) {
   for (const auto& copy : copies) {
-    const auto slotSize = bits::roundUp(
-        copy.size + NimbleStripe::kStreamPadding, sizeof(int64_t));
+    const auto slotSize =
+        bits::roundUp(copy.size + HostStripe::kStreamPadding, sizeof(int64_t));
     memset(pinned + copy.offset + copy.size, 0, slotSize - copy.size);
   }
 }
 
-// Makes the NimbleStripe of 'copies' in 'pinned'. All its streams go to the
+// Makes the HostStripe of 'copies' in 'pinned'. All its streams go to the
 // device in one transfer.
-std::unique_ptr<NimbleStripe> makeStripe(
+std::unique_ptr<HostStripe> makeStripe(
     int32_t numRows,
     WaveBufferPtr pinned,
     int64_t pinnedSize,
     const std::vector<StreamCopy>& copies) {
-  auto result = std::make_unique<NimbleStripe>();
+  auto result = std::make_unique<HostStripe>();
   result->numRows = numRows;
   if (pinnedSize == 0) {
     return result;
@@ -229,7 +212,7 @@ std::unique_ptr<NimbleStripe> makeStripe(
   auto stripeBuffers = std::make_shared<StagedBuffers>();
   stripeBuffers->add(stripeStaging);
   for (const auto& copy : copies) {
-    result->streams[copy.streamId] = NimbleStreamBytes{
+    result->streams[copy.streamId] = StreamBytes{
         .data = std::string_view(data + copy.offset, copy.size),
         .pinned = true,
         .stripeBuffers = stripeBuffers,
@@ -240,7 +223,7 @@ std::unique_ptr<NimbleStripe> makeStripe(
 }
 } // namespace
 
-folly::Future<std::unique_ptr<NimbleStripe>> NimbleSplitReader::readStripe(
+folly::Future<std::unique_ptr<HostStripe>> NimbleSplitReader::readStripe(
     int32_t index) {
   const auto stripe = stripes_[index];
   const auto& tablet = readerBase_->tablet();
@@ -278,7 +261,7 @@ folly::Future<std::unique_ptr<NimbleStripe>> NimbleSplitReader::readStripe(
          static_cast<int32_t>(locations[i].size),
          fileOffset});
     pinnedSize += static_cast<int64_t>(bits::roundUp(
-        locations[i].size + NimbleStripe::kStreamPadding, sizeof(int64_t)));
+        locations[i].size + HostStripe::kStreamPadding, sizeof(int64_t)));
   }
   const auto numRows = static_cast<int32_t>(tablet.stripeRowCount(stripe));
   auto load = [input = std::move(input),
@@ -311,56 +294,6 @@ folly::Future<std::unique_ptr<NimbleStripe>> NimbleSplitReader::readStripe(
   return folly::via(params_.executor, std::move(load));
 }
 
-void NimbleStripeSplitReader::prepareSplit(
-    std::shared_ptr<common::MetadataFilter> /*metadataFilter*/,
-    dwio::common::RuntimeStats& /*runtimeStats*/) {
-  if (numStripes() > 0) {
-    prefetchStripe(0);
-  }
-}
-
-void NimbleStripeSplitReader::prefetchStripe(int32_t index) {
-  VELOX_CHECK(!prefetch_.valid());
-  prefetchIndex_ = index;
-  prefetch_ = readStripe(index).thenValue([](auto stripe) {
-    return Prefetch{std::shared_ptr<NimbleStripe>(std::move(stripe)), nullptr};
-  });
-  if (hasDriver()) {
-    bindAhead();
-  }
-}
-
-void NimbleStripeSplitReader::driverSet() {
-  // A preloaded split reads its first stripe before it knows its driver.
-  if (prefetch_.valid()) {
-    bindAhead();
-  }
-}
-
-void NimbleStripeSplitReader::bindAhead() {
-  ensureTree();
-  auto bind = [this, binding = newBinding()](Prefetch prefetch) mutable {
-    if (!prefetch.binding) {
-      bindTo(*binding, prefetch.stripe);
-      prefetch.binding = std::move(binding);
-    }
-    return prefetch;
-  };
-  if (params_.executor) {
-    prefetch_ =
-        std::move(prefetch_).via(params_.executor).thenValue(std::move(bind));
-  } else {
-    prefetch_ = std::move(prefetch_).thenValue(std::move(bind));
-  }
-}
-
-void NimbleStripeSplitReader::bindTo(
-    StripeBinding& binding,
-    const std::shared_ptr<NimbleStripe>& stripe) {
-  NimbleFormatParams formatParams(*pool_, readerStats_, *stripe);
-  binding.bind(formatParams, stripe);
-}
-
 std::string NimbleSplitReader::treeKey() {
   // The tree depends on the streams the scan reads and on the file schema.
   const auto& ids = streamIds();
@@ -389,43 +322,9 @@ std::shared_ptr<const ReaderTree> NimbleSplitReader::makeTree() {
       params_.scanSpec);
 }
 
-std::shared_ptr<StripeBinding> NimbleStripeSplitReader::bindStripe(
-    int32_t index,
-    int32_t& numRows) {
-  Prefetch prefetch;
-  if (prefetch_.valid() && prefetchIndex_ == index) {
-    prefetch = std::move(prefetch_).get();
-  } else {
-    prefetch.stripe = readStripe(index).get();
-  }
-  VELOX_CHECK_NOT_NULL(prefetch.stripe);
-  numRows = prefetch.stripe->numRows;
-  if (!prefetch.binding) {
-    prefetch.binding = newBinding();
-    VELOX_CHECK_NOT_NULL(prefetch.binding);
-    bindTo(*prefetch.binding, prefetch.stripe);
-  }
-  return std::move(prefetch.binding);
-}
-
-namespace {
-
-class NimbleReadStream : public ReadStream {
- public:
-  using ReadStream::ReadStream;
-
-  bool countBytesToDevice() const override {
-    return false;
-  }
-};
-
-} // namespace
-
-std::unique_ptr<ReadStream> NimbleStripeSplitReader::makeReadStream(
-    std::shared_ptr<StripeBinding> binding,
-    WaveStream& waveStream) {
-  return std::make_unique<NimbleReadStream>(
-      std::move(binding), waveStream, params_.ioStatistics.get(), fileInfo_);
+std::unique_ptr<FormatParams> NimbleSplitReader::makeStripeParams(
+    HostStripe& stripe) {
+  return std::make_unique<NimbleFormatParams>(*pool_, readerStats_, stripe);
 }
 
 namespace {

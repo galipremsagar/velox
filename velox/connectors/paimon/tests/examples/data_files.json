@@ -1,0 +1,42 @@
+{
+  "unpartitioned" : {
+    "bucketPath" : "bucket-0",
+    "fileNames" : [ "data-<uuid>-0.parquet", "data-<uuid>-1.parquet" ],
+    "valueStatsCols" : [ ],
+    "minValues" : "000000000000000000000000",
+    "maxValues" : "000000000000000000000000",
+    "nullCounts" : [ ]
+  },
+  "names" : {
+    "bucketPath" : "bucket-1",
+    "fileNames" : [ "part-<uuid>-0.gz.parquet", "part-<uuid>-1.gz.parquet" ],
+    "valueStatsCols" : [ ],
+    "minValues" : "000000000000000000000000",
+    "maxValues" : "000000000000000000000000",
+    "nullCounts" : [ ]
+  },
+  "nimble" : {
+    "bucketPath" : "bucket-0",
+    "fileNames" : [ "data-<uuid>-0.zst.nimble", "data-<uuid>-1.zst.nimble" ],
+    "valueStatsCols" : [ ],
+    "minValues" : "000000000000000000000000",
+    "maxValues" : "000000000000000000000000",
+    "nullCounts" : [ ]
+  },
+  "partitioned" : {
+    "bucketPath" : "data/dt=2024-01-01/hr=10/bucket-3",
+    "fileNames" : [ "data-<uuid>-0.parquet", "data-<uuid>-1.parquet" ],
+    "valueStatsCols" : null,
+    "minValues" : "0000000800ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000048000000000000000000000000000000580000000000000000000000000000000000000000000000000000000000000000000000",
+    "maxValues" : "0000000800ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000048000000000000000000000000000000580000000000000000000000000000000000000000000000000000000000000000000000",
+    "nullCounts" : [ null, null, null, null, null, null, null, null ]
+  },
+  "null_partition" : {
+    "bucketPath" : "dt=__DEFAULT_PARTITION__/hr=7/bucket-0",
+    "fileNames" : [ "data-<uuid>-0.parquet", "data-<uuid>-1.parquet" ],
+    "valueStatsCols" : [ ],
+    "minValues" : "000000000000000000000000",
+    "maxValues" : "000000000000000000000000",
+    "nullCounts" : [ ]
+  }
+}

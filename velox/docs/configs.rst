@@ -88,10 +88,8 @@ Generic Configuration
      - false
      - Selects whether to ignore a TIMESTAMP WITH TIME ZONE value's stored time zone label. If true, values render the
        UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
-       renders using its stored time zone label. Covers field extraction (except ``timezone_hour`` and
-       ``timezone_minute``, which report
-       the offset stored in the value), formatting, date arithmetic, and ``CAST`` to ``VARCHAR``, ``DATE``, ``TIME``
-       and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
+       renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and ``CAST`` to
+       ``VARCHAR``, ``DATE``, ``TIME`` and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
        SECOND`` operates on milliseconds and never consults a time zone. For ``CAST`` to ``TIMESTAMP``,
        ``adjust_timestamp_to_session_timezone=true`` returns the UTC instant. When that property is false, this
        property selects the session or stored time zone.
@@ -228,6 +226,23 @@ Generic Configuration
      - Bypass the build-side Bloom filter if its acceptance percentage meets
        or exceeds this value. When set to 0, the Bloom filter is bypassed
        without sampling.
+   * - hash_probe_dictionary_build_max_rows
+     - integer
+     - 0
+     - Maximum number of build-side rows for which hash probe outputs the
+       build-side columns as dictionaries over vectors extracted once per hash
+       table, instead of copying the values into every output row.  This pays
+       off for a few large build-side rows matching many probe rows.  The build
+       rows must also average at least
+       ``hash_probe_dictionary_build_min_row_bytes``.  Does not apply when
+       spilling is enabled.  When set to 0, the build-side columns are always
+       copied.
+   * - hash_probe_dictionary_build_min_row_bytes
+     - integer
+     - 0
+     - Minimum average size in bytes of the build-side rows for hash probe to
+       output the build-side columns as dictionaries.  See
+       ``hash_probe_dictionary_build_max_rows``.
    * - debug.validate_output_from_operators
      - bool
      - false
@@ -268,6 +283,10 @@ Generic Configuration
      - integer
      - 16
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
+   * - prefixsort_packed_prefix_enabled
+     - boolean
+     - false
+     - Rollout switch enabling variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
    * - shuffle_compression_codec
      - string
      - none
@@ -910,7 +929,8 @@ Common Options
      - bool
      - false
      - True if reading the source file column names as lower case, and planner should guarantee
-       the input column name and filter is also lower case to achive case-insensitive read. Session: ``file_column_names_read_as_lower_case``.
+       the input column name and filter is also lower case to achive case-insensitive read. DWRF, ORC and Parquet readers
+       apply it, while Nimble readers keep file column names as written. Session: ``file_column_names_read_as_lower_case``.
    * - ``partition_path_as_lower_case``
      - bool
      - true
@@ -1289,6 +1309,16 @@ Nimble Options (prefix ``hive.nimble.``)
        of the file to load the footer and nearby metadata in a single IO operation.
        Set to 0 for adaptive mode. Configure as ``nimble.footer-speculative-io-size``; do not prepend ``hive.``.
        Session: ``nimble_footer_speculative_io_size``.
+   * - ``index-lookup-encoding-view``
+     - bool
+     - false
+     - Decode the rows of index lookups without filters through the Nimble index projector and its
+       encoding views, straight into the output, instead of through column readers. Speeds up
+       lookups of FlatMap columns, most of all those that read a FlatMap as a struct of many keys.
+       The projector reads stripes from the file directly, not through the data cache. Lookups that
+       read a type other than the file's keep the column readers. A lookup fails on a stripe with an
+       encoding that has no view. Configure as ``nimble.index-lookup-encoding-view``; do not prepend
+       ``hive.``. Session: ``nimble_index_lookup_encoding_view``.
    * - ``lazy-column-io``
      - boolean
      - false

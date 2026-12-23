@@ -16,109 +16,122 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/SimdUtil.h"
 
-namespace facebook::velox::exec::prefixsort {
+namespace facebook::velox::exec {
 
 namespace detail {
 /// Provides LegacyRandomAccessIterator but not ValueSwappable semantic
-/// iterator for PrefixSort`s sort algorithm, see:
+/// iterator over fixed-size entries for EntryQuickSort, see:
 /// https://en.cppreference.com/w/cpp/algorithm/sort
 /// https://en.cppreference.com/w/cpp/named_req/RandomAccessIterator
 /// https://en.cppreference.com/w/cpp/named_req/ValueSwappable
 /// The difference is operator*(), the LegacyInputIterator return "reference,
 /// convertible to value_type", see:
 /// https://en.cppreference.com/w/cpp/named_req/InputIterator
-/// In contrast, PrefixSortIterator returns char* point to the prefix data
-/// (not a "value_type" but a memory buffer store normalized keys) for memcmp
-/// and memcpy operators, means not ValueSwappable.
+/// In contrast, EntryIterator returns a char* to the entry (not a "value_type"
+/// but bytes, such as normalized keys) for memcmp and memcpy operators, means
+/// not ValueSwappable.
 /// This is also the reason we can not use std::sort directly, and implement
-/// quickSort in PrefixSortRunner.
-class PrefixSortIterator {
+/// quickSort in EntryQuickSort.
+template <uint32_t kEntrySize = 0>
+class EntryIterator {
  public:
-  PrefixSortIterator(char* prefix, const uint64_t entrySize)
-      : entrySize_(entrySize), prefix_(prefix) {}
-
-  PrefixSortIterator(const PrefixSortIterator& other)
-      : entrySize_(other.entrySize_), prefix_(other.prefix_) {}
+  EntryIterator(char* entry, const uint64_t entrySize)
+      : entrySize_(entrySize), entry_(entry) {}
 
   // Inline functions should be placed in header file to avoid link error.
   FOLLY_ALWAYS_INLINE char* operator*() const {
-    return prefix_;
+    return entry_;
   }
 
-  FOLLY_ALWAYS_INLINE PrefixSortIterator& operator++() {
-    prefix_ += entrySize_;
+  FOLLY_ALWAYS_INLINE EntryIterator& operator++() {
+    entry_ += entrySize();
     return *this;
   }
 
-  FOLLY_ALWAYS_INLINE PrefixSortIterator& operator--() {
-    prefix_ -= entrySize_;
+  FOLLY_ALWAYS_INLINE EntryIterator& operator--() {
+    entry_ -= entrySize();
     return *this;
   }
 
-  FOLLY_ALWAYS_INLINE PrefixSortIterator operator++(int) {
+  FOLLY_ALWAYS_INLINE EntryIterator operator++(int) {
     const auto tmp = *this;
-    prefix_ += entrySize_;
+    entry_ += entrySize();
     return tmp;
   }
 
-  FOLLY_ALWAYS_INLINE PrefixSortIterator operator--(int) {
+  FOLLY_ALWAYS_INLINE EntryIterator operator--(int) {
     const auto tmp = *this;
-    prefix_ -= entrySize_;
+    entry_ -= entrySize();
     return tmp;
   }
 
-  FOLLY_ALWAYS_INLINE PrefixSortIterator operator+(const uint64_t i) const {
+  FOLLY_ALWAYS_INLINE EntryIterator operator+(const uint64_t i) const {
     auto result = *this;
-    result.prefix_ += i * entrySize_;
+    result.entry_ += i * entrySize();
     return result;
   }
 
-  FOLLY_ALWAYS_INLINE PrefixSortIterator operator-(const uint64_t i) const {
-    PrefixSortIterator result = *this;
-    result.prefix_ -= i * entrySize_;
+  FOLLY_ALWAYS_INLINE EntryIterator operator-(const uint64_t i) const {
+    EntryIterator result = *this;
+    result.entry_ -= i * entrySize();
     return result;
   }
 
-  FOLLY_ALWAYS_INLINE PrefixSortIterator& operator=(
-      const PrefixSortIterator& other) {
-    prefix_ = other.prefix_;
-    return *this;
+  FOLLY_ALWAYS_INLINE uint64_t operator-(const EntryIterator& other) const {
+    return (entry_ - other.entry_) / entrySize();
   }
 
-  FOLLY_ALWAYS_INLINE uint64_t
-  operator-(const PrefixSortIterator& other) const {
-    return (prefix_ - other.prefix_) / other.entrySize_;
+  FOLLY_ALWAYS_INLINE bool operator==(const EntryIterator& other) const {
+    return entry_ == other.entry_;
   }
 
-  FOLLY_ALWAYS_INLINE bool operator==(const PrefixSortIterator& other) const {
-    return prefix_ == other.prefix_;
-  }
-
-  FOLLY_ALWAYS_INLINE auto operator<=>(const PrefixSortIterator& other) const {
-    return prefix_ <=> other.prefix_;
+  FOLLY_ALWAYS_INLINE auto operator<=>(const EntryIterator& other) const {
+    return entry_ <=> other.entry_;
   }
 
  private:
-  const uint64_t entrySize_;
-  char* prefix_;
+  // Returns 'kEntrySize', or 'entrySize_' if 'kEntrySize' is 0.
+  FOLLY_ALWAYS_INLINE uint64_t entrySize() const {
+    if constexpr (kEntrySize != 0) {
+      return kEntrySize;
+    } else {
+      return entrySize_;
+    }
+  }
+
+  uint64_t entrySize_;
+  char* entry_;
 };
 } // namespace detail
 
-/// Provides methods (mostly required by the sort
-/// algorithm) for PrefixSort. Maintains the buffer for swap operations and
-/// some necessary context information such as entrySize.
-class PrefixSortRunner {
+/// Sorts an array of fixed-size entries with quicksort, given a function that
+/// compares two entries.
+///
+/// 'kEntrySize' is the entry size known at compile time, or 0 for the
+/// 'entrySize' given at run time. A compile-time size lets the compiler unroll
+/// the moves of entries; the swaps then go through the stack instead of
+/// 'swapBuffer'.
+template <uint32_t kEntrySize = 0>
+class BasicEntryQuickSort {
+  using Iterator = detail::EntryIterator<kEntrySize>;
+
  public:
-  /// @param swapBuffer The buffer must be at least entrySize bytes long.
-  PrefixSortRunner(uint64_t entrySize, char* swapBuffer)
+  /// @param swapBuffer At least 'entrySize' bytes, used only with the run-time
+  /// size. With a compile-time size it may be null.
+  BasicEntryQuickSort(uint64_t entrySize, char* swapBuffer)
       : entrySize_(entrySize), swapBuffer_(swapBuffer) {
-    VELOX_CHECK_NOT_NULL(swapBuffer_);
+    if constexpr (kEntrySize == 0) {
+      VELOX_CHECK_NOT_NULL(swapBuffer_);
+    } else {
+      VELOX_CHECK_EQ(entrySize_, kEntrySize);
+    }
   }
 
   // Within quickSort, when the input data length < kSmallSort, use insert-sort
@@ -137,10 +150,7 @@ class PrefixSortRunner {
 
   template <typename TCompare>
   void quickSort(char* start, char* end, TCompare compare) const {
-    quickSort(
-        detail::PrefixSortIterator(start, entrySize_),
-        detail::PrefixSortIterator(end, entrySize_),
-        compare);
+    quickSort(Iterator(start, entrySize_), Iterator(end, entrySize_), compare);
   }
 
   /// For testing only.
@@ -152,24 +162,30 @@ class PrefixSortRunner {
       const uint64_t entrySize,
       TCompare cmp) {
     return *median3(
-        detail::PrefixSortIterator(a, entrySize),
-        detail::PrefixSortIterator(b, entrySize),
-        detail::PrefixSortIterator(c, entrySize),
+        Iterator(a, entrySize),
+        Iterator(b, entrySize),
+        Iterator(c, entrySize),
         cmp);
   }
 
  private:
-  FOLLY_ALWAYS_INLINE void swap(
-      const detail::PrefixSortIterator& lhs,
-      const detail::PrefixSortIterator& rhs) const {
-    simd::memcpy(swapBuffer_, *lhs, entrySize_);
-    simd::memcpy(*lhs, *rhs, entrySize_);
-    simd::memcpy(*rhs, swapBuffer_, entrySize_);
+  FOLLY_ALWAYS_INLINE void swap(const Iterator& lhs, const Iterator& rhs)
+      const {
+    if constexpr (kEntrySize != 0) {
+      char temp[kEntrySize];
+      std::memcpy(temp, *lhs, kEntrySize);
+      std::memcpy(*lhs, *rhs, kEntrySize);
+      std::memcpy(*rhs, temp, kEntrySize);
+    } else {
+      simd::memcpy(swapBuffer_, *lhs, entrySize_);
+      simd::memcpy(*lhs, *rhs, entrySize_);
+      simd::memcpy(*rhs, swapBuffer_, entrySize_);
+    }
   }
 
   FOLLY_ALWAYS_INLINE void rangeSwap(
-      const detail::PrefixSortIterator& start1,
-      const detail::PrefixSortIterator& start2,
+      const Iterator& start1,
+      const Iterator& start2,
       uint64_t length) const {
     for (uint64_t i = 0; i < length; i++) {
       swap(start1 + i, start2 + i);
@@ -195,10 +211,10 @@ class PrefixSortRunner {
   // case b<=c<=a return c
   // case b<=a<=c return a
   template <typename TCompare>
-  FOLLY_ALWAYS_INLINE static detail::PrefixSortIterator median3(
-      const detail::PrefixSortIterator& a,
-      const detail::PrefixSortIterator& b,
-      const detail::PrefixSortIterator& c,
+  FOLLY_ALWAYS_INLINE static Iterator median3(
+      const Iterator& a,
+      const Iterator& b,
+      const Iterator& c,
       TCompare cmp) {
     return cmp(*a, *b) < 0 ? (cmp(*b, *c) < 0       ? b
                                   : cmp(*a, *c) < 0 ? c
@@ -210,8 +226,8 @@ class PrefixSortRunner {
 
   template <typename TCompare>
   FOLLY_ALWAYS_INLINE void insertSort(
-      const detail::PrefixSortIterator& start,
-      const detail::PrefixSortIterator& end,
+      const Iterator& start,
+      const Iterator& end,
       TCompare compare) const {
     for (auto i = start; i < end; ++i) {
       for (auto j = i; j > start && (compare(*(j - 1), *j) > 0); --j) {
@@ -220,7 +236,7 @@ class PrefixSortRunner {
     }
   }
 
-  // Sort prefix data in range [start, end) using quick-sort.
+  // Sort entries in range [start, end) using quick-sort.
   // Algorithm implementation reference:
   // 1. J.L.Bentley and M.McIlroy’s paper:
   // “Engineering a Sort Function”
@@ -232,10 +248,8 @@ class PrefixSortRunner {
   // file.
   // TCompare is a compare function : int compare(char*, char*).
   template <typename TCompare>
-  void quickSort(
-      const detail::PrefixSortIterator& start,
-      const detail::PrefixSortIterator& end,
-      TCompare compare) const {
+  void quickSort(const Iterator& start, const Iterator& end, TCompare compare)
+      const {
     VELOX_CHECK(end >= start, "Invalid sort range.");
     const uint64_t len = end - start;
 
@@ -331,7 +345,9 @@ class PrefixSortRunner {
     }
   }
 
-  const uint64_t entrySize_;
+  uint64_t entrySize_;
   char* const swapBuffer_;
 };
-} // namespace facebook::velox::exec::prefixsort
+
+using EntryQuickSort = BasicEntryQuickSort<0>;
+} // namespace facebook::velox::exec

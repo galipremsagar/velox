@@ -114,7 +114,8 @@ class SortingWriterTest : public testing::Test,
     const velox::common::PrefixSortConfig prefixSortConfig{
         std::numeric_limits<uint32_t>::max(),
         std::numeric_limits<uint32_t>::max(),
-        12};
+        12,
+        false};
 
     return std::make_unique<ExternalSorter>(
         inputType,
@@ -157,7 +158,8 @@ class SortingWriterTest : public testing::Test,
     const velox::common::PrefixSortConfig prefixSortConfig{
         std::numeric_limits<uint32_t>::max(),
         std::numeric_limits<uint32_t>::max(),
-        12};
+        12,
+        false};
     return std::make_unique<ExternalSorter>(
         keyedType(),
         sortColumnIndices,

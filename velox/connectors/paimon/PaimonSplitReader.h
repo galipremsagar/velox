@@ -23,13 +23,73 @@
 
 namespace facebook::velox::connector::paimon {
 
+/// Reads a Paimon data file. Binds the columns of the file to the columns of
+/// the table by their field IDs, and reads as null the rows that Paimon Java
+/// reads as null in it: rows that lack every field the scan reads from them.
+/// Every Paimon data file opens through prepareSplit(): PaimonSplitReader
+/// reads the files of a split one by one, and each merge stream reads one.
+class PaimonFileReader : public connector::FileSplitReader {
+ public:
+  /// @param fieldIds Field IDs of the data columns of 'tableHandle', one per
+  ///        column.
+  PaimonFileReader(
+      const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
+      const connector::FileTableHandlePtr& tableHandle,
+      std::vector<PaimonFieldId> fieldIds,
+      const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
+          partitionKeys,
+      const ConnectorQueryCtx* connectorQueryCtx,
+      const std::shared_ptr<const connector::FileConfig>& fileConfig,
+      const RowTypePtr& readerOutputType,
+      const std::shared_ptr<io::IoStatistics>& dataIoStats,
+      const std::shared_ptr<io::IoStatistics>& metadataIoStats,
+      const std::shared_ptr<IoStats>& ioStats,
+      FileHandleFactory* fileHandleFactory,
+      folly::Executor* executor,
+      const std::shared_ptr<common::ScanSpec>& scanSpec);
+
+  ~PaimonFileReader() override;
+
+  /// Opens the file of the split as FileSplitReader::prepareSplit() does, and
+  /// reads as null the rows that Paimon Java reads as null in it.
+  void prepareSplit(
+      std::shared_ptr<common::MetadataFilter> metadataFilter,
+      dwio::common::RuntimeStats& runtimeStats,
+      const folly::F14FastMap<std::string, std::string>& fileReadOps = {})
+      override;
+
+ protected:
+  // Paimon TIMESTAMP values have no time zone, in partition values as in data
+  // files, so partition values are never shifted by the session time zone.
+  bool readTimestampPartitionValueAsLocalTime() const override {
+    return false;
+  }
+
+  // Binds the columns of the file to the columns of the table by their field
+  // IDs.
+  void configureBaseReaderOptions() override;
+
+  // Clears the constants of the row fields that the previous file read as null.
+  // FileSplitReader sets and resets only the constants of top-level columns,
+  // and the ScanSpec outlives the file: PaimonSplitReader reads every file of
+  // a split with it, and the data source passes it on to the next split. A
+  // stale constant would read as null a row that a later file has.
+  void clearNullRowFields();
+
+ private:
+  const std::vector<PaimonFieldId> fieldIds_;
+
+  // Specs of the row fields that the current file reads as null.
+  std::vector<common::ScanSpec*> nullRowFieldSpecs_;
+};
+
 /// Sequential multi-file reader for rawConvertible Paimon splits. Opens one
-/// file at a time and reuses FileSplitReader for per-file preparation and batch
-/// reads, advancing past exhausted, empty or skipped files. The same ScanSpec
-/// is reused across files. A file's deletion vector is loaded when the file is
-/// opened and applied in next() via Mutation.deletedRows, the same contract as
-/// IcebergSplitReader.
-class PaimonSplitReader : public connector::FileSplitReader {
+/// file at a time with PaimonFileReader::prepareSplit() and reads it with
+/// FileSplitReader, advancing past exhausted, empty or skipped files. The same
+/// ScanSpec is reused across files. A file's deletion vector is loaded when the
+/// file is opened and applied in next() via Mutation.deletedRows, the same
+/// contract as IcebergSplitReader.
+class PaimonSplitReader : public PaimonFileReader {
  public:
   /// @param paimonSplit Complete logical split of data files.
   /// @param partitionKeys Borrowed partition-column handles for the scan,
@@ -78,12 +138,6 @@ class PaimonSplitReader : public connector::FileSplitReader {
       const PaimonDataFile& dataFile);
 
  protected:
-  // Paimon TIMESTAMP values have no time zone, in partition values as in data
-  // files, so partition values are never shifted by the session time zone.
-  bool readTimestampPartitionValueAsLocalTime() const override {
-    return false;
-  }
-
   size_t currentDataFileIndex() const {
     return currentFileIndex_;
   }
@@ -104,6 +158,10 @@ class PaimonSplitReader : public connector::FileSplitReader {
       const PaimonTableHandle& tableHandle,
       const RowTypePtr& valueColumns,
       uint64_t batchSize);
+
+  // Table whose columns the reader binds to the columns of each data file by
+  // field ID.
+  const std::shared_ptr<const PaimonTableHandle> paimonTableHandle_;
 
  private:
   // Reuses the current reader or lazily prepares the next non-empty file.
