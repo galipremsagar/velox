@@ -1,0 +1,157 @@
+/*
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "velox/connectors/hive/FileDataSink.h"
+#include "velox/connectors/paimon/PaimonConfig.h"
+#include "velox/connectors/paimon/PaimonInsertTableHandle.h"
+#include "velox/connectors/paimon/PaimonPartitionComputer.h"
+#include "velox/type/Timestamp.h"
+
+namespace facebook::velox::connector::paimon {
+
+/// Writes rows to the data files of an append-only Paimon table as Paimon
+/// Java's writers do, and returns a commit message for each bucket of a
+/// partition that it wrote files to. The engine commits the messages in a
+/// snapshot of the table.
+///
+/// A data file goes straight to the directory of its bucket with the name that
+/// Paimon Java gives it, for example
+/// '<table>/dt=2024-01-01/bucket-0/data-<uuid>-0.parquet'. Readers see the
+/// file only once the engine commits its message, so the write needs no task
+/// commit. A file rolls over to the next at the 'target-file-size' table
+/// option. Each file holds all columns of the table, partition columns
+/// included, with their Paimon field IDs, and its metadata holds no column
+/// statistics.
+///
+/// close() returns each commit message as the version of Paimon Java's
+/// CommitMessageSerializer, a big-endian int, followed by the message that it
+/// serialized.
+class PaimonDataSink : public hive::FileDataSink {
+ public:
+  /// @param inputType The columns of the rows to write, which must be the
+  /// columns of the table: PaimonInsertTableHandle::rowType().
+  /// @param insertTableHandle The table to write to.
+  /// @param connectorQueryCtx Query context with session properties and memory
+  /// pools.
+  /// @param commitStrategy Must be CommitStrategy::kNoCommit.
+  /// @param paimonConfig Paimon connector configuration.
+  PaimonDataSink(
+      RowTypePtr inputType,
+      std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle,
+      const ConnectorQueryCtx* connectorQueryCtx,
+      CommitStrategy commitStrategy,
+      std::shared_ptr<const PaimonConfig> paimonConfig);
+
+  /// Pads the values of the CHAR columns of the table with spaces as Paimon
+  /// Java stores them (padPaimonChars()), then writes the rows. Partitions,
+  /// buckets, data files and their statistics all see the padded values.
+  void appendData(RowVectorPtr input) override;
+
+ protected:
+  // Returns a commit message for each writer that wrote files.
+  std::vector<std::string> commitMessage() const override;
+
+  void computePartitionAndBucketIds(const RowVectorPtr& input) override;
+
+  // Restores the bucket of a new writer from the PaimonWriteRestore before the
+  // writer writes its first file, as Paimon Java's writers do.
+  uint32_t ensureWriter(const hive::WriterId& id) override;
+
+  std::unique_ptr<dwio::common::Writer> createWriterForIndex(
+      size_t writerIndex) override;
+
+  std::shared_ptr<dwio::common::WriterOptions> createWriterOptions()
+      const override;
+
+  std::shared_ptr<dwio::common::WriterOptions> createWriterOptions(
+      size_t writerIndex) const override;
+
+  // Returns the path of the partition relative to the table, for example
+  // 'dt=2024-01-01/hr=10/'.
+  std::string getPartitionName(uint32_t partitionId) const override;
+
+  // Returns the directory of the bucket. A writer names its data files from
+  // its UUID.
+  hive::WriterParameters getWriterParameters(
+      const std::optional<std::string>& partition,
+      std::optional<uint32_t> bucketId) const override;
+
+  // Returns true: Paimon Java's writers roll the files of fixed buckets over
+  // too.
+  bool canRotate() const override;
+
+ private:
+  // What a writer of a bucket of a partition puts in the names and the
+  // metadata of its data files.
+  struct BucketWriter {
+    // Values of the partition columns as a BinaryRow, of no fields for an
+    // unpartitioned table.
+    std::string partition;
+
+    int32_t bucket{0};
+
+    // UUID in the names of the data files, one per writer as Paimon Java's
+    // DataFilePathFactory has.
+    std::string uuid;
+
+    // Sequence number of the first row the writer writes, after those of the
+    // existing files of the bucket.
+    int64_t firstSequenceNumber{0};
+  };
+
+  // Fails as Paimon Java does if the existing files of the bucket of writer
+  // 'id' were written with 'restoredBuckets' buckets, which are not the
+  // buckets of the table.
+  void checkRestoredBuckets(const hive::WriterId& id, int32_t restoredBuckets)
+      const;
+
+  const std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle_;
+  const std::shared_ptr<const PaimonConfig> paimonConfig_;
+
+  // Computes the paths and BinaryRows of partitions. Null for an unpartitioned
+  // table.
+  const std::unique_ptr<PaimonPartitionComputer> partitionComputer_;
+
+  // Paimon field IDs of the columns, as a tree that mirrors the file schema.
+  // The Parquet writer takes them in this form and stores them in the schema of
+  // the file.
+  const std::vector<dwio::common::FieldId> fieldIdTree_;
+
+  // The same field IDs as 'fieldIdTree_', one for each node of the file schema
+  // in pre-order. The Nimble writer takes them in this form and stores them as
+  // node attributes.
+  const std::vector<int32_t> preorderFieldIds_;
+
+  // Unit of the TIMESTAMP columns of Parquet files, which store them as INT64,
+  // or nullopt to store them as INT96.
+  const std::optional<TimestampPrecision> parquetTimestampUnit_;
+
+  // Channel and length 'n' of each CHAR(n) column of the table.
+  const std::vector<std::pair<column_index_t, int32_t>> charColumns_;
+
+  // Writers in the order of 'writers_'. ensureWriter() adds a writer here
+  // before the base class creates its file writer.
+  std::vector<BucketWriter> bucketWriters_;
+};
+
+} // namespace facebook::velox::connector::paimon

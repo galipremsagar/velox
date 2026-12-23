@@ -361,6 +361,25 @@ Valid examples
   SELECT cast(cast(0.0000000123 as decimal(38, 10)) as string); -- '1.23E-8' (ANSI OFF) / '0.0000000123' (ANSI ON)
   SELECT try_cast(cast(0.0000000123 as decimal(38, 10)) as string); -- '0.0000000123'
 
+.. _spark-calendar-interval-cast:
+
+From INTERVAL
+^^^^^^^^^^^^^
+
+Casting Spark's :doc:`CalendarInterval </develop/types>` type to ``VARCHAR``
+formats months as years and remaining months, preserves days, and splits
+microseconds into hours, minutes and seconds. Zero-valued fields are omitted;
+an all-zero interval is ``0 seconds``. Fractional seconds have up to six
+digits, with trailing zeros removed. Negative components retain their signs.
+
+For example, an interval with 14 months, 5 days and 3,723,000,001 microseconds
+casts to ``1 years 2 months 5 days 1 hours 2 minutes 3.000001 seconds``.
+A null interval casts to null.
+
+The cast is available after explicit ``registerCalendarIntervalType()``
+registration. Casts from ``VARCHAR`` to ``INTERVAL`` and from ``INTERVAL`` to
+other types are not supported.
+
 From TIMESTAMP
 ^^^^^^^^^^^^^^
 
@@ -418,7 +437,8 @@ All Spark supported patterns are allowed:
   * ``[+-]yyyy*-[m]m-[d]d *``
   * ``[+-]yyyy*-[m]m-[d]dT*``
 
-The asterisk ``*`` in ``yyyy*`` stands for any numbers.
+The asterisk ``*`` in ``yyyy*`` stands for up to three more digits, so the year
+has 4 to 7 digits, including leading zeros.
 For the last two patterns, the trailing ``*`` can represent none or any sequence of characters, e.g:
 
   * "1970-01-01 123"
@@ -447,6 +467,7 @@ Invalid examples
   SELECT cast('2012-Oct-23' as date); -- NULL // Invalid argument
   SELECT cast('2012/10/23' as date); -- NULL // Invalid argument
   SELECT cast('2012.10.23' as date); -- NULL // Invalid argument
+  SELECT cast('00002020-01-01' as date); -- NULL // Invalid argument
 
 From TIMESTAMP_UTC
 ^^^^^^^^^^^^^^^^^^
@@ -722,8 +743,11 @@ From floating-point types
 
 Casting from floating-point input to timestamp type is allowed.
 The input value is treated as the number of seconds since the epoch
-(``1970-01-01 00:00:00 UTC``) and converted to microseconds by truncating
-the fractional part.
+(``1970-01-01 00:00:00 UTC``). It is converted to microseconds by
+multiplying it by 1,000,000 in double precision and truncating the
+fractional part of the product. A product of exactly 2^63 is not
+treated as an overflow and gives the maximum timestamp, even when ANSI
+mode is enabled.
 
 When ANSI mode is disabled:
 
@@ -744,6 +768,8 @@ Valid examples
   SELECT cast(0.0 as timestamp); -- 1970-01-01 00:00:00
   SELECT cast(1727181032.0 as timestamp); -- 2024-09-24 12:30:32
   SELECT cast(-1727181032.0 as timestamp); -- 1915-04-09 11:29:28
+  SELECT cast(cast(2.675 as double) as timestamp); -- 1970-01-01 00:00:02.675
+  SELECT cast(cast(9223372036854.775390625 as double) as timestamp); -- 294247-01-10 04:00:54.775807
 
 Overflow examples
 
@@ -771,6 +797,11 @@ separators, fractional seconds, and leading or trailing spaces. Both ``' '``
 and ``'T'`` date-time separators must be followed immediately by a digit.
 Outer whitespace is trimmed before the parser runs, so a bare trailing
 separator such as ``"2015-03-18 "`` is handled as a date-only value.
+The year has 4 to 6 digits, including leading zeros. The timestamp is converted
+to UTC with the time zone in the string, or with the session time zone if the
+string has none, and must lie within the range of 64-bit microseconds since the
+epoch, from ``-290308-12-21 19:59:05.224192`` to
+``294247-01-10 04:00:54.775807`` UTC.
 
 Casting from invalid strings returns NULL when ANSI mode is disabled and throws
 an error when ANSI mode is enabled.
@@ -794,6 +825,8 @@ Invalid examples
   SELECT cast('2015-03-18T' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('2015-03-18T 12:00:00' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
   SELECT cast('2015-03-18 Z' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast('4674534' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast('294248' as timestamp); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
 From boolean
 ^^^^^^^^^^^^
@@ -848,11 +881,19 @@ Valid examples
 From VARCHAR
 ^^^^^^^^^^^^
 
+*(ANSI compliant)*
+
 Casting a string to timestamp_utc parses the input as a local timestamp,
 not subject to session timezone adjustment.
 Any timezone suffix in the string is accepted but ignored — only the
 parsed timestamp is stored.
 Leading and trailing whitespace is stripped before parsing.
+The year has 4 to 6 digits, including leading zeros, and the timestamp must lie
+within the range of 64-bit microseconds since the epoch, from
+``-290308-12-21 19:59:05.224192`` to ``294247-01-10 04:00:54.775807``.
+
+Casting from invalid strings returns NULL when ANSI mode is disabled and throws
+an error when ANSI mode is enabled.
 
 Valid examples
 
@@ -864,6 +905,13 @@ Valid examples
   SELECT cast('2015-03-18 12:03:17.123' as timestamp_ntz); -- 2015-03-18 12:03:17.123
   SELECT cast('1970-01-01 00:00:00-08:00' as timestamp_ntz); -- 1970-01-01 00:00:00
   SELECT cast('2015-03-18T12:03:17Z' as timestamp_ntz); -- 2015-03-18 12:03:17
+
+Invalid examples
+
+::
+
+  SELECT cast('4674534' as timestamp_ntz); -- NULL (ANSI OFF) / ERROR (ANSI ON)
+  SELECT cast('294247-01-10 04:00:54.775808' as timestamp_ntz); -- NULL (ANSI OFF) / ERROR (ANSI ON)
 
 From DATE
 ^^^^^^^^^

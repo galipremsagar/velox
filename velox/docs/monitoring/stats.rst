@@ -550,6 +550,14 @@ These stats are reported only by connector data or index sources.
        stripe instead of building new ones (Nimble). The index reader keeps the
        readers of each FlatMap key it read, and rebinds them to the next stripe
        that has the key. Reported only when greater than zero.
+   * - numChunkStatsBoundReads
+     -
+     - The number of chunks whose stored bounds chunk stats pruning read
+       (Nimble). Pruning reads the bounds of every chunk of a filtered column,
+       except in a stripe where the writer recorded that the column's chunk
+       bounds are sorted and the filter is a single range: there it
+       binary-searches them, reading at most about 2 * log2(chunks) chunks'
+       bounds. Reported only when greater than zero.
    * - indexStripeLoadWallNanos
      - nanos
      - Wall time spent loading stripes (or equivalent format-specific load
@@ -579,6 +587,16 @@ reported per column using ``column_<nodeId>`` and the column type. For example,
 ``parquet.pageLoadTimeNanos`` aggregates all Parquet columns, while
 ``parquet.column_2.BIGINT.pageLoadTimeNanos`` identifies one column.
 
+The Paimon connector reports the same stats. A Paimon split can hold several
+files, and its reader stats, such as ``skippedStrides`` and ``numStripes``, sum
+those of its files. A primary-key split is merged on read when it is not
+``rawConvertible``, or when one of its files, written by an older Paimon
+version, has no ``deleteRowCount``. Under the deduplicate and first-row merge
+engines, a merged split reads each file twice: once to merge the keys and once
+to return the merged rows. Both reads add to the IO stats, and only the second
+adds to the reader stats. Under the partial-update and aggregation merge
+engines, a merged split reads each file once and reports only IO stats.
+
 .. list-table::
    :widths: 50 25 50
    :header-rows: 1
@@ -607,7 +625,9 @@ reported per column using ``column_<nodeId>`` and the column type. For example,
        over-reading.
    * - numStripes
      -
-     - The number of stripes read from the file.
+     - The number of stripes in the range of the file that the split reads,
+       including the stripes skipped based on statistics. Reported for DWRF and
+       ORC files.
    * - numPrefetch
      -
      - The number of prefetch operations issued.
@@ -669,3 +689,10 @@ reported per column using ``column_<nodeId>`` and the column type. For example,
      - nanos
      - The CPU time spent decoding column data. Reported across all columns,
        and by column.
+   * - | nimble.inputCopyBytes
+       | nimble.column_<nodeId>.<type>.inputCopyBytes
+     - bytes
+     - The bytes the Nimble decoder copied to join column data that its input
+       stream returned in separate pieces, such as a chunk spanning two IOBuf
+       segments of a zero-copy read. Reported across all columns and by
+       column.

@@ -3155,30 +3155,35 @@ std::unique_ptr<Filter> tryMergeFloatingPointRanges(
       });
 }
 
+// Returns a MultiRange of the byte ranges and sets of byte values in
+// 'disjuncts', ranges first, or nullptr if a disjunct is of another kind.
 std::unique_ptr<Filter> tryMergeBytesRanges(
     std::vector<std::unique_ptr<Filter>>& disjuncts) {
   if (!std::all_of(disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
-        return isBytesRange(filter);
+        return isBytesRange(filter) || isBytesValues(filter);
       })) {
     return nullptr;
   }
 
   const bool nullAllowed = isNullAllowed(disjuncts);
-  std::sort(
-      disjuncts.begin(), disjuncts.end(), [](const auto& lhs, const auto& rhs) {
-        const auto* lhsRange = lhs->template as<BytesRange>();
-        const auto* rhsRange = rhs->template as<BytesRange>();
-        if (lhsRange->isLowerUnbounded() && rhsRange->isLowerUnbounded()) {
-          return false;
-        }
-        if (lhsRange->isLowerUnbounded()) {
-          return true;
-        }
-        if (rhsRange->isLowerUnbounded()) {
-          return false;
-        }
-        return lhsRange->lower() < rhsRange->lower();
+  const auto values = std::stable_partition(
+      disjuncts.begin(), disjuncts.end(), [](const auto& filter) {
+        return isBytesRange(filter);
       });
+  std::sort(disjuncts.begin(), values, [](const auto& lhs, const auto& rhs) {
+    const auto* lhsRange = lhs->template as<BytesRange>();
+    const auto* rhsRange = rhs->template as<BytesRange>();
+    if (lhsRange->isLowerUnbounded() && rhsRange->isLowerUnbounded()) {
+      return false;
+    }
+    if (lhsRange->isLowerUnbounded()) {
+      return true;
+    }
+    if (rhsRange->isLowerUnbounded()) {
+      return false;
+    }
+    return lhsRange->lower() < rhsRange->lower();
+  });
   return std::make_unique<MultiRange>(std::move(disjuncts), nullAllowed);
 }
 
@@ -3617,6 +3622,15 @@ std::unique_ptr<BytesRange>
 Filter::betweenExclusive(std::string min, std::string max, bool nullAllowed) {
   return std::make_unique<BytesRange>(
       std::move(min), false, true, std::move(max), false, true, nullAllowed);
+}
+
+// static
+std::unique_ptr<BytesRange> Filter::betweenUpperExclusive(
+    std::string min,
+    std::string max,
+    bool nullAllowed) {
+  return std::make_unique<BytesRange>(
+      std::move(min), false, false, std::move(max), false, true, nullAllowed);
 }
 
 // static

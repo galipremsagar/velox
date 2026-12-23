@@ -635,6 +635,31 @@ class RowContainer {
     return std::isnan(valueAt<T>(row, rowColumn.offset()));
   }
 
+  /// Returns a contiguous view of the non-null string stored at 'rowColumn' in
+  /// 'row'. Returns the full stored StringView directly when the string is
+  /// inline or in a single chunk; otherwise copies up to 'maxBytes' (if set,
+  /// must be > 0; otherwise the full string) bytes into the reusable 'storage'
+  /// buffer (allocating or growing it from this container's memory pool as
+  /// needed) and returns a view into 'storage'. Sets 'truncated' to true when
+  /// the returned view is shorter than the stored string.
+  FOLLY_ALWAYS_INLINE StringView extractStringView(
+      const char* row,
+      const RowColumn& rowColumn,
+      BufferPtr& storage,
+      bool& truncated,
+      std::optional<uint32_t> maxBytes = std::nullopt) const {
+    if (FOLLY_UNLIKELY(maxBytes.has_value() && *maxBytes == 0)) {
+      VELOX_FAIL("maxBytes must be positive");
+    }
+    truncated = false;
+    const auto value = valueAt<StringView>(row, rowColumn.offset());
+    if (value.isInline() ||
+        HashStringAllocator::headerOf(value.data())->size() >= value.size()) {
+      return value;
+    }
+    return extractMultiChunkStringView(value, storage, truncated, maxBytes);
+  }
+
   /// Returns the per row size of a fixed size column.
   int32_t fixedSizeAt(column_index_t columnIndex) const;
 
@@ -1316,6 +1341,14 @@ class RowContainer {
   uint64_t allocatedRowSize() const {
     return layout_.fixedRowSize + normalizedKeySize_;
   }
+
+  // Copies up to 'maxBytes' (or all bytes if unset) of a multi-chunk
+  // HashStringAllocator string 'value' into 'storage' and sets 'truncated'.
+  StringView extractMultiChunkStringView(
+      StringView value,
+      BufferPtr& storage,
+      bool& truncated,
+      std::optional<uint32_t> maxBytes) const;
 
   // Frees the memory the accumulators of 'rows' hold outside the rows.
   void freeAggregates(std::span<char*> rows);

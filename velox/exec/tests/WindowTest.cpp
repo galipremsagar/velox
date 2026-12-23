@@ -22,6 +22,7 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/tests/SimpleAggregateFunctionsRegistration.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -1228,7 +1229,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameNanBounds) {
   SelectivityVector validFrames(numRows, true);
   partition->computeKRangeFrameBounds(
       true,
-      true,
       1,
       startRow,
       numRows,
@@ -1278,14 +1278,7 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFramePeerBounds) {
   std::vector<vector_size_t> frameBounds(numRows);
   SelectivityVector validFrames(numRows, true);
   partition->computeKRangeFrameBounds(
-      true,
-      false,
-      1,
-      0,
-      numRows,
-      peerStarts.data(),
-      frameBounds.data(),
-      validFrames);
+      true, 1, 0, numRows, peerStarts.data(), frameBounds.data(), validFrames);
 
   EXPECT_EQ(frameBounds[0], 0);
   EXPECT_EQ(frameBounds[1], 0);
@@ -1393,7 +1386,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameSearchBounds) {
     SelectivityVector validFrames(numRows, true);
     partition->computeKRangeFrameBounds(
         true,
-        true,
         1,
         startRow,
         numRows,
@@ -1404,7 +1396,6 @@ TEST_F(WindowTest, rowsStreamingWindowBuildKRangeFrameSearchBounds) {
 
     validFrames.resizeFill(numRows, true);
     partition->computeKRangeFrameBounds(
-        false,
         false,
         2,
         startRow,
@@ -1885,6 +1876,42 @@ TEST_F(WindowTest, frameBoundOnOtherSide) {
       {std::nullopt, 1, 3, 5, 7});
 }
 
+// Bound columns whose values go backward, on keys with several peers. The
+// frame of a row is the rows whose keys are in [off0, off1].
+TEST_F(WindowTest, kRangeFrameBoundsOutOfKeyOrder) {
+  auto input = makeRowVector(
+      {"c", "s", "off0", "off1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 7, 8}),
+          makeFlatVector<int64_t>({1, 1, 1, 2, 2, 3, 3, 3}),
+          makeFlatVector<int64_t>({0, 2, 1, 3, -1, 2, 1, 3}),
+          makeFlatVector<int64_t>({3, 1, 2, 1, 4, 3, 2, 9}),
+      });
+  auto plan =
+      PlanBuilder()
+          .values({input})
+          .window(
+              {"sum(c) OVER (ORDER BY s RANGE BETWEEN off0 PRECEDING AND off1 FOLLOWING)"})
+          .project({"w0"})
+          .planNode();
+
+  auto expected = makeRowVector({makeNullableFlatVector<int64_t>({
+      36, // Keys in [0, 3]: all rows.
+      std::nullopt, // Keys in [2, 1]: none.
+      15, // Keys in [1, 2]: rows 0 to 4.
+      std::nullopt, // Keys in [3, 1]: none.
+      36, // Keys in [-1, 4]: all rows.
+      30, // Keys in [2, 3]: rows 3 to 7.
+      15, // Keys in [1, 2]: rows 0 to 4.
+      21, // Keys in [3, 9]: rows 5 to 7.
+  })});
+  // Output batches of 3 rows compute the bounds in 3 calls.
+  AssertQueryBuilder(plan)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, 3)
+      .config(core::QueryConfig::kMaxOutputBatchRows, 3)
+      .assertResults(expected);
+}
+
 DEBUG_ONLY_TEST_F(WindowTest, reserveMemorySort) {
   struct {
     bool usePrefixSort;
@@ -1947,7 +1974,7 @@ DEBUG_ONLY_TEST_F(WindowTest, reserveMemorySort) {
     const auto plan = usePrefixSort ? prefixSortPlan : nonPrefixSortPlan;
     velox::common::PrefixSortConfig prefixSortConfig =
         velox::common::PrefixSortConfig{
-            std::numeric_limits<int32_t>::max(), 130, 12};
+            std::numeric_limits<int32_t>::max(), 130, 12, false};
     folly::Synchronized<OperatorStats> opStats;
     auto sortWindowBuild = std::make_unique<window::SortWindowBuild>(
         plan,
@@ -2124,6 +2151,140 @@ DEBUG_ONLY_TEST_F(WindowTest, releaseWindowBuildInTime) {
               "SELECT *, row_number() over (partition by p0 order by s) "
               "FROM tmp "
               "ORDER BY d");
+}
+
+TEST_F(WindowTest, sortWindowBuildHonorsCancellation) {
+  constexpr vector_size_t kNumRows = 100'000;
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, [](auto row) { return row % 17; }),
+      makeFlatVector<int64_t>(
+          kNumRows, [](auto row) { return kNumRows - row; }),
+  });
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .window({"row_number() over (partition by c0 order by c1)"})
+                  .planFragment();
+  auto windowNode =
+      std::dynamic_pointer_cast<const core::WindowNode>(plan.planNode);
+  ASSERT_NE(windowNode, nullptr);
+
+  const auto testCancellation = [&](int numSubPartitions, bool duringOutput) {
+    SCOPED_TRACE(
+        fmt::format(
+            "numSubPartitions: {}, duringOutput: {}",
+            numSubPartitions,
+            duringOutput));
+    auto queryCtx = core::QueryCtx::create(
+        executor_.get(),
+        core::QueryConfig({
+            {core::QueryConfig::kWindowNumSubPartitions,
+             std::to_string(numSubPartitions)},
+            {core::QueryConfig::kPrefixSortMinRows, "1"},
+            {core::QueryConfig::kPrefixSortNormalizedKeyMaxBytes, "128"},
+        }));
+    auto task = Task::create(
+        fmt::format(
+            "window-sort-cancellation-{}-{}", numSubPartitions, duringOutput),
+        plan,
+        /*destination=*/0,
+        std::move(queryCtx),
+        Task::ExecutionMode::kParallel);
+    // Keep the task unstarted so the test can drive the operator directly.
+    auto driverCtx = std::make_unique<DriverCtx>(
+        task,
+        /*driverId=*/0,
+        /*pipelineId=*/0,
+        kUngroupedGroupId,
+        /*partitionId=*/0);
+    auto* ctx = driverCtx.get();
+    auto driver = Driver::testingCreate(std::move(driverCtx));
+    Window window(/*operatorId=*/0, ctx, windowNode);
+    window.initialize();
+    window.addInput(data);
+
+    if (duringOutput) {
+      window.noMoreInput();
+      ASSERT_NE(window.getOutput(), nullptr);
+    }
+
+    task->requestAbort();
+    EXPECT_THAT(
+        task->errorMessage(), testing::HasSubstr("Aborted for external error"));
+    // Call the operator directly so the driver's termination check cannot
+    // make the test pass after a sort that ignored cancellation.
+    if (duringOutput) {
+      VELOX_ASSERT_THROW(
+          [&]() {
+            while (window.getOutput() != nullptr) {
+            }
+          }(),
+          "Task cancelled");
+    } else {
+      VELOX_ASSERT_THROW(window.noMoreInput(), "Task cancelled");
+    }
+    window.close();
+  };
+
+  testCancellation(1, false);
+  testCancellation(2, false);
+  testCancellation(2, true);
+}
+
+TEST_F(WindowTest, packedPrefixSortConfigPlumbing) {
+  // Sorting a Window partition by BOOLEAN normalizes keys only when
+  // kPrefixSortPackedPrefixEnabled reaches Window and its Spiller.
+  const auto data = makeRowVector({
+      makeFlatVector<bool>(200, [](auto row) { return row % 3 == 0; }),
+      makeFlatVector<int64_t>(200, [](auto row) { return 200 - row; }),
+  });
+  createDuckDbTable({data});
+
+  core::PlanNodeId windowId;
+  const auto plan =
+      PlanBuilder()
+          .values({data})
+          .window({"row_number() over (partition by c0 order by c1)"})
+          .capturePlanNodeId(windowId)
+          .planNode();
+  const std::string sql =
+      "SELECT c0, c1, row_number() over (partition by c0 order by c1) FROM tmp";
+
+  for (const bool packed : {false, true}) {
+    for (const bool spill : {false, true}) {
+      SCOPED_TRACE(fmt::format("packed={} spill={}", packed, spill));
+      auto spillDirectory = TempDirectoryPath::create();
+      std::unordered_map<std::string, std::string> configs{
+          {core::QueryConfig::kPrefixSortMinRows, "1"},
+          {core::QueryConfig::kPrefixSortPackedPrefixEnabled,
+           packed ? "true" : "false"},
+      };
+      std::optional<TestScopedSpillInjection> spillInjection;
+      if (spill) {
+        spillInjection.emplace(100);
+        configs[core::QueryConfig::kSpillEnabled] = "true";
+        configs[core::QueryConfig::kWindowSpillEnabled] = "true";
+        configs[core::QueryConfig::kSpillPrefixSortEnabled] = "true";
+      }
+      AssertQueryBuilder builder(plan, duckDbQueryRunner_);
+      builder.configs(configs);
+      if (spill) {
+        builder.spillDirectory(spillDirectory->getPath());
+      }
+      auto task = builder.assertResults(sql);
+      const auto stats = PlanNodeStats::extract(task->taskStats(), windowId);
+      const auto it =
+          stats.customStats.find(std::string(RowSorter::kNumPrefixSortKeys));
+      if (packed) {
+        ASSERT_NE(it, stats.customStats.end());
+        EXPECT_GE(it->second.sum, 2);
+      } else {
+        EXPECT_EQ(it, stats.customStats.end());
+      }
+      if (spill) {
+        OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+      }
+    }
+  }
 }
 
 } // namespace

@@ -96,13 +96,13 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
       !paimonSplit->rawConvertible()) {
     VELOX_NYI(
         "Paimon data-evolution column merging is not implemented yet: {}",
-        paimonTableHandle_->tableName());
+        paimonTableHandle_->name());
   }
   if (needsMerge(*paimonSplit)) {
     VELOX_USER_CHECK(
         !paimonTableHandle_->nonPartitionPrimaryKeys().empty(),
         "Paimon table handle must have primary keys for merge-on-read: {}",
-        paimonTableHandle_->tableName());
+        paimonTableHandle_->name());
     if (paimonTableHandle_->mergeOptions().sequenceSnapshotOrdering) {
       VELOX_NYI(
           "Paimon merge-on-read does not support the table option: "

@@ -442,6 +442,7 @@ struct GetTimestampFunction {
       const arg_type<Varchar>* /*input*/,
       const arg_type<Varchar>* format) {
     legacyFormatter_ = SparkQueryConfig{config}.legacyDateFormatter();
+    ansiEnabled_ = SparkQueryConfig{config}.ansiEnabled();
     auto sessionTimezoneName = config.sessionTimezone();
     if (!sessionTimezoneName.empty()) {
       sessionTimeZone_ = tz::locateZone(sessionTimezoneName);
@@ -475,8 +476,11 @@ struct GetTimestampFunction {
       }
     }
     auto dateTimeResult = formatter_->parse(std::string_view(input));
-    // Null as result for parsing error.
     if (dateTimeResult.hasError()) {
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -497,6 +501,7 @@ struct GetTimestampFunction {
   const tz::TimeZone* sessionTimeZone_{tz::locateZone(0)}; // default to GMT.
   bool legacyFormatter_{false};
   bool invalidFormat_{false};
+  bool ansiEnabled_{false};
 };
 
 template <typename T>
@@ -583,6 +588,8 @@ struct DateTruncFunction {
       const arg_type<Varchar>* /*format*/,
       const arg_type<Timestamp>* /*timestamp*/) {
     timeZone_ = getTimeZoneFromConfig(config);
+    isVariableTimeZone_ = timeZone_ != nullptr && timeZone_->id() != 0 &&
+        !timeZone_->offset().has_value();
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -598,7 +605,26 @@ struct DateTruncFunction {
     if (!unitOption.has_value()) {
       return false;
     }
-    result = truncateTimestamp(timestamp, unitOption.value(), timeZone_);
+    const auto unit = unitOption.value();
+    // For variable time zones, historical offsets may not be whole minutes
+    // (e.g. Asia/Shanghai before 1901), and offset transitions (e.g. DST or
+    // LMT) may lie between the instant and its floored local minute. Spark
+    // truncates in session time zone with fallback to ZonedDateTime.truncatedTo
+    // when candidate offset differs. UTC and fixed-offset zones (which are
+    // whole minutes in Velox) can safely truncate UTC directly.
+    if (unit == DateTimeUnit::kMinute && isVariableTimeZone_) {
+      const int64_t localSeconds = getSeconds(timestamp, timeZone_);
+      const int64_t truncatedLocal =
+          truncateEpochTime({localSeconds, 0}, unit).seconds;
+      const int64_t secondsDelta = localSeconds - truncatedLocal;
+      result = Timestamp(timestamp.getSeconds() - secondsDelta, 0);
+      if (getSeconds(result, timeZone_) != truncatedLocal) {
+        result = Timestamp(truncatedLocal, 0);
+        toGMTWithGapCorrection(result, *timeZone_);
+      }
+    } else {
+      result = truncateTimestamp(timestamp, unit, timeZone_);
+    }
     // Spark timestamps are int64 microseconds since the epoch, so truncating
     // the minimum timestamp to a coarser unit cannot be represented.
     if (result < Timestamp::minMicros() || result > Timestamp::maxMicros()) {
@@ -609,6 +635,8 @@ struct DateTruncFunction {
 
  private:
   const tz::TimeZone* timeZone_ = nullptr;
+  // True when session time zone is neither UTC nor fixed-offset.
+  bool isVariableTimeZone_{false};
 };
 
 /// Truncates a date to a specified time unit. Return NULL if the format is

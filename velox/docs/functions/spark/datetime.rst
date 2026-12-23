@@ -46,6 +46,10 @@ These functions support TIMESTAMP and DATE input types.
     deducted from ``start_date``.
     Supported types for ``num_days`` are: TINYINT, SMALLINT, INTEGER.
 
+.. spark:function:: date_diff(endDate, startDate) -> integer
+
+    This is an alias for :spark:func:`datediff`.
+
 .. spark:function:: date_format(timestamp, dateFormat) -> string
 
     Converts ``timestamp`` to a string in the format specified by ``dateFormat``.
@@ -115,6 +119,10 @@ These functions support TIMESTAMP and DATE input types.
         SELECT date_trunc('', '2015-03-05T09:32:05.123456'); -- NULL
         SELECT date_trunc('Y', '2015-03-05T09:32:05.123456'); -- NULL
 
+.. spark:function:: dateadd(start_date, num_days) -> date
+
+    This is an alias for :spark:func:`date_add`.
+
 .. spark:function:: datediff(endDate, startDate) -> integer
 
     Returns the number of days from startDate to endDate. Only DATE type is allowed
@@ -181,15 +189,20 @@ These functions support TIMESTAMP and DATE input types.
 
         SELECT from_utc_timestamp('2015-07-24 07:00:00', 'America/Los_Angeles'); -- '2015-07-24 00:00:00'
 
-.. spark:function:: get_timestamp(string, dateFormat) -> timestamp
+.. spark:function:: get_timestamp(string, dateFormat) -> timestamp (ANSI compliant)
 
     Returns timestamp by parsing ``string`` according to the specified ``dateFormat``.
     The format follows Spark's
     `Datetime patterns
-    <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_. ::
+    <https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html>`_.
+    An invalid ``dateFormat`` returns NULL with the legacy formatter and throws
+    an error with the default formatter, regardless of ANSI mode.
+    If ``string`` does not match a valid ``dateFormat``, the function throws
+    ``SPARK:CANNOT_PARSE_TIMESTAMP`` when ``spark.ansi_enabled`` is true and
+    returns NULL otherwise. ::
 
-        SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd);  -- timestamp `1970-01-01`
-        SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (parsing error)
+        SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd');  -- timestamp `1970-01-01`
+        SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (ANSI OFF) / ERROR (ANSI ON)
         SELECT get_timestamp('1970-01-01', null);  -- NULL
 
 .. spark:function:: hour(timestamp) -> integer

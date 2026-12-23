@@ -1,0 +1,194 @@
+{
+  "schemaId" : 1,
+  "columns" : [ {
+    "name" : "id",
+    "type" : "int",
+    "fieldId" : {
+      "id" : 0
+    }
+  }, {
+    "name" : "s",
+    "type" : "struct<x:bigint,y:int,z2:string>",
+    "fieldId" : {
+      "id" : 1,
+      "children" : [ {
+        "id" : 2
+      }, {
+        "id" : 12
+      }, {
+        "id" : 3
+      } ]
+    }
+  }, {
+    "name" : "a",
+    "type" : "array<struct<q:int,p:int>>",
+    "fieldId" : {
+      "id" : 4,
+      "children" : [ {
+        "id" : -1,
+        "children" : [ {
+          "id" : 13
+        }, {
+          "id" : 5
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "m",
+    "type" : "map<string,struct<w:int,u:int,v:int>>",
+    "fieldId" : {
+      "id" : 7,
+      "children" : [ {
+        "id" : -1
+      }, {
+        "id" : -1,
+        "children" : [ {
+          "id" : 14
+        }, {
+          "id" : 8
+        }, {
+          "id" : 9
+        } ]
+      } ]
+    }
+  }, {
+    "name" : "t",
+    "type" : "struct<k2:int>",
+    "fieldId" : {
+      "id" : 10,
+      "children" : [ {
+        "id" : 15
+      } ]
+    }
+  } ],
+  "primaryKeys" : [ ],
+  "partitionKeys" : [ ],
+  "options" : {
+    "bucket" : "-1",
+    "manifest.format" : "parquet",
+    "file.format" : "orc"
+  },
+  "schemas" : [ {
+    "id" : 0,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:int,z:string>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<struct<p:int,q:int>>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : -1,
+          "children" : [ {
+            "id" : 5
+          }, {
+            "id" : 6
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "m",
+      "type" : "map<string,struct<U:int,v:int>>",
+      "fieldId" : {
+        "id" : 7,
+        "children" : [ {
+          "id" : -1
+        }, {
+          "id" : -1,
+          "children" : [ {
+            "id" : 8
+          }, {
+            "id" : 9
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "t",
+      "type" : "struct<k:int>",
+      "fieldId" : {
+        "id" : 10,
+        "children" : [ {
+          "id" : 11
+        } ]
+      }
+    } ]
+  }, {
+    "id" : 1,
+    "columns" : [ {
+      "name" : "id",
+      "type" : "int",
+      "fieldId" : {
+        "id" : 0
+      }
+    }, {
+      "name" : "s",
+      "type" : "struct<x:bigint,y:int,z2:string>",
+      "fieldId" : {
+        "id" : 1,
+        "children" : [ {
+          "id" : 2
+        }, {
+          "id" : 12
+        }, {
+          "id" : 3
+        } ]
+      }
+    }, {
+      "name" : "a",
+      "type" : "array<struct<q:int,p:int>>",
+      "fieldId" : {
+        "id" : 4,
+        "children" : [ {
+          "id" : -1,
+          "children" : [ {
+            "id" : 13
+          }, {
+            "id" : 5
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "m",
+      "type" : "map<string,struct<w:int,u:int,v:int>>",
+      "fieldId" : {
+        "id" : 7,
+        "children" : [ {
+          "id" : -1
+        }, {
+          "id" : -1,
+          "children" : [ {
+            "id" : 14
+          }, {
+            "id" : 8
+          }, {
+            "id" : 9
+          } ]
+        } ]
+      }
+    }, {
+      "name" : "t",
+      "type" : "struct<k2:int>",
+      "fieldId" : {
+        "id" : 10,
+        "children" : [ {
+          "id" : 15
+        } ]
+      }
+    } ]
+  } ]
+}

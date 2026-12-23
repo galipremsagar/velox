@@ -382,6 +382,7 @@ RowVectorPtr JoinFuzzer::execute(
             << plan.plan->toString(true, true);
 
   test::AssertQueryBuilder builder(plan.plan);
+  builder.configs(test::randomPrefixSortConfigs(rng_, /*logConfigs=*/true));
   for (const auto& [planNodeId, nodeSplits] : plan.splits) {
     builder.splits(planNodeId, nodeSplits);
   }
@@ -524,8 +525,8 @@ RowVectorPtr JoinFuzzer::testCrossProduct(
     const JoinMaker::InputType inputType,
     const std::shared_ptr<JoinSource>& probeSource,
     const std::shared_ptr<JoinSource>& buildSource) {
-  auto plan =
-      joinMaker.makeNestedLoopJoin(inputType, JoinMaker::JoinOrder::NATURAL);
+  auto plan = joinMaker.makeNestedLoopJoin(
+      inputType, JoinMaker::JoinOrder::NATURAL, /*joinCondition=*/"");
   const auto expected = execute(plan, /*injectSpill=*/false);
 
   // If OOM injection is not enabled verify the results against Reference
@@ -546,12 +547,12 @@ RowVectorPtr JoinFuzzer::testCrossProduct(
   std::vector<JoinMaker::PlanWithSplits> altPlans;
   if (joinMaker.supportsTableScan()) {
     altPlans.push_back(joinMaker.makeNestedLoopJoinWithTableScan(
-        JoinMaker::JoinOrder::NATURAL));
+        JoinMaker::JoinOrder::NATURAL, /*joinCondition=*/""));
   }
 
   if (joinMaker.supportsFlippingNestedLoopJoin()) {
-    altPlans.push_back(
-        joinMaker.makeNestedLoopJoin(inputType, JoinMaker::JoinOrder::FLIPPED));
+    altPlans.push_back(joinMaker.makeNestedLoopJoin(
+        inputType, JoinMaker::JoinOrder::FLIPPED, /*joinCondition=*/""));
   }
 
   for (const auto& altPlan : altPlans) {
@@ -609,11 +610,12 @@ void addPlansForInputType(
   }
 
   if (joinMaker.supportsNestedLoopJoin()) {
-    plans.push_back(
-        joinMaker.makeNestedLoopJoin(inputType, JoinMaker::JoinOrder::NATURAL));
+    const auto joinCondition = joinMaker.makeNestedLoopJoinCondition();
+    plans.push_back(joinMaker.makeNestedLoopJoin(
+        inputType, JoinMaker::JoinOrder::NATURAL, joinCondition));
     if (joinMaker.supportsFlippingNestedLoopJoin()) {
       plans.push_back(joinMaker.makeNestedLoopJoin(
-          inputType, JoinMaker::JoinOrder::FLIPPED));
+          inputType, JoinMaker::JoinOrder::FLIPPED, joinCondition));
     }
   }
 }
@@ -708,8 +710,7 @@ void JoinFuzzer::verify(core::JoinType joinType) {
           {probeSource, buildSource},
           test::concat(probeSource->outputType(), buildSource->outputType())
               ->names(),
-          "" // It's a cross join, so no filter.
-      );
+          /*filter=*/"");
 
       auto result = testCrossProduct(
           crossJoinMaker,
@@ -836,11 +837,12 @@ void JoinFuzzer::verify(core::JoinType joinType) {
     }
 
     if (joinMaker.supportsNestedLoopJoin()) {
+      const auto joinCondition = joinMaker.makeNestedLoopJoinCondition();
       altPlans.push_back(joinMaker.makeNestedLoopJoinWithTableScan(
-          JoinMaker::JoinOrder::NATURAL));
+          JoinMaker::JoinOrder::NATURAL, joinCondition));
       if (joinMaker.supportsFlippingNestedLoopJoin()) {
         altPlans.push_back(joinMaker.makeNestedLoopJoinWithTableScan(
-            JoinMaker::JoinOrder::FLIPPED));
+            JoinMaker::JoinOrder::FLIPPED, joinCondition));
       }
     }
   }

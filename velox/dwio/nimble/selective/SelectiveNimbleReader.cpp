@@ -145,11 +145,10 @@ makeIntegerColumnStatistics(
 
 // Adapts V2's typed bounds to the statistics objects used by Velox filters.
 std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
-    const index::StreamIndex& streamIndex,
-    uint32_t chunkIndex,
+    const std::optional<std::pair<ChunkStatValue, ChunkStatValue>>& bounds,
+    std::optional<uint32_t> nullCount,
     uint32_t numChunkRows,
     TypeKind typeKind) {
-  const auto nullCount = streamIndex.chunkNullCount(chunkIndex);
   if (nullCount.has_value()) {
     NIMBLE_CHECK_FILE_LE(
         *nullCount, numChunkRows, "Chunk null count exceeds its row count.");
@@ -159,7 +158,6 @@ std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
       : std::nullopt;
   const std::optional<bool> hasNull =
       nullCount.has_value() ? std::make_optional(*nullCount > 0) : std::nullopt;
-  const auto bounds = streamIndex.chunkBounds(chunkIndex);
 
   switch (typeKind) {
     case TypeKind::TINYINT:
@@ -278,8 +276,189 @@ std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
   NIMBLE_UNREACHABLE("Unhandled TypeKind in toColumnStatistics.");
 }
 
-// Collects ranges that a filter proves cannot contain matching rows.
-void filterStreamByChunkStats(
+// Returns true for types whose chunk bounds toColumnStatistics() populates and
+// testFilter() evaluates as a [min, max] range. Short decimals share
+// TypeKind::BIGINT, but testFilter() skips decimal pruning.
+bool hasRangeBounds(const velox::Type& type) {
+  const auto kind = type.kind();
+  return !type.isDecimal() &&
+      (kind == TypeKind::TINYINT || kind == TypeKind::SMALLINT ||
+       kind == TypeKind::INTEGER || kind == TypeKind::BIGINT ||
+       kind == TypeKind::REAL || kind == TypeKind::DOUBLE ||
+       kind == TypeKind::VARCHAR);
+}
+
+using ChunkBounds = std::pair<ChunkStatValue, ChunkStatValue>;
+
+// Locates a chunk that has values and stored bounds.
+struct BoundedChunk {
+  uint32_t chunkIndex;
+  RowRange rows;
+};
+
+// Tests a filter on runs of a stream's chunks with bounds, which the writer
+// recorded as sorted, rising or falling. A run's values then lie between the
+// smaller of its end chunks' mins and the larger of their maxes, so a test
+// reads the bounds of the run's first and last chunks only.
+class SortedChunkFilter {
+ public:
+  // Reads the bounds of the first and last of 'chunks', which every search
+  // test uses. 'chunks' must not be empty. Counts the chunks whose bounds it
+  // reads in 'numChunkBoundReads'.
+  SortedChunkFilter(
+      const index::StreamIndex& streamIndex,
+      const common::Filter& filter,
+      const TypePtr& columnType,
+      const std::vector<BoundedChunk>& chunks,
+      uint64_t& numChunkBoundReads)
+      : streamIndex_{streamIndex},
+        filter_{filter},
+        columnType_{columnType},
+        chunks_{chunks},
+        numChunkBoundReads_{numChunkBoundReads},
+        firstBounds_{readChunkBounds(0)},
+        lastBounds_{
+            chunks.size() == 1
+                ? firstBounds_
+                : readChunkBounds(static_cast<uint32_t>(chunks.size() - 1))} {}
+
+  // Returns the number of chunks with bounds.
+  uint32_t numChunks() const {
+    return static_cast<uint32_t>(chunks_.size());
+  }
+
+  // Returns whether a value of chunks 'first' through 'last' could pass
+  // 'filter_'. Indexes are into the chunks with bounds.
+  bool couldPass(uint32_t first, uint32_t last) {
+    std::optional<ChunkBounds> readFirst;
+    std::optional<ChunkBounds> readLast;
+    const auto& firstBounds = boundsOf(first, readFirst);
+    const auto& lastBounds =
+        last == first ? firstBounds : boundsOf(last, readLast);
+    const auto numRows =
+        chunks_[last].rows.endRow - chunks_[first].rows.startRow;
+    const auto stats = toColumnStatistics(
+        ChunkBounds{
+            std::min(firstBounds.first, lastBounds.first),
+            std::max(firstBounds.second, lastBounds.second)},
+        /*nullCount=*/std::nullopt,
+        numRows,
+        columnType_->kind());
+    return stats == nullptr ||
+        common::testFilter(&filter_, stats.get(), numRows, columnType_);
+  }
+
+ private:
+  // Reads the stored bounds of chunk 'chunk'.
+  ChunkBounds readChunkBounds(uint32_t chunk) {
+    ++numChunkBoundReads_;
+    return streamIndex_.chunkBounds(chunks_[chunk].chunkIndex).value();
+  }
+
+  // Returns the bounds of chunk 'chunk': the kept ones of the first or last
+  // chunk, or ones read into 'storage'.
+  const ChunkBounds& boundsOf(
+      uint32_t chunk,
+      std::optional<ChunkBounds>& storage) {
+    if (chunk == 0) {
+      return firstBounds_;
+    }
+    if (chunk + 1 == chunks_.size()) {
+      return lastBounds_;
+    }
+    storage = readChunkBounds(chunk);
+    return *storage;
+  }
+
+  const index::StreamIndex& streamIndex_;
+  const common::Filter& filter_;
+  const TypePtr& columnType_;
+
+  // Chunks with bounds, in stream order.
+  const std::vector<BoundedChunk>& chunks_;
+  uint64_t& numChunkBoundReads_;
+
+  // Bounds of the first and last of 'chunks_'.
+  const ChunkBounds firstBounds_;
+  const ChunkBounds lastBounds_;
+};
+
+// Prunes the chunks of a stream with binary searches, when the writer recorded
+// that the stream's bounds in this stripe are sorted and 'filter' passes a
+// single range of values. Finds the run of chunks that could pass
+// (findPassingChunkRun()) and skips every bounded chunk outside it. For
+// example, with chunk bounds [1, 3], [4, 6], [7, 9], [10, 12] and "value >= 8",
+// the tests [1, 12], [1, 3], [1, 9] and [1, 6] find that chunk 2 is the first
+// that could pass, and [10, 12] that the run reaches the last chunk, so chunks
+// 0 and 1 are skipped.
+//
+// Searches only when there are at least kMinChunksForBinarySearch bounded
+// chunks, so binary search always takes fewer tests than testing each chunk.
+// Requires a filter that rejects nulls, so all-null chunks are ruled out.
+// Chunks with values but no stored bounds are always read. Returns the number
+// of chunks whose bounds were read, or std::nullopt when the caller must test
+// each chunk.
+std::optional<uint64_t> tryPruneSortedChunks(
+    const index::StreamIndex& streamIndex,
+    const common::Filter& filter,
+    const TypePtr& columnType,
+    std::vector<RowRange>& ranges) {
+  const auto chunkBoundaryOrder = streamIndex.chunkBoundaryOrder();
+  if (!chunkBoundaryOrder.has_value() ||
+      *chunkBoundaryOrder == index::ChunkBoundaryOrder::kUnordered ||
+      filter.testNull() || !hasRangeBounds(*columnType) ||
+      !isSingleRangeFilter(filter)) {
+    return std::nullopt;
+  }
+  const auto [startChunk, endChunk] = streamIndex.chunkRange();
+  if (endChunk - startChunk < kMinChunksForBinarySearch) {
+    return std::nullopt;
+  }
+  std::vector<BoundedChunk> chunks;
+  std::vector<RowRange> allNullRanges;
+  uint32_t startRow{0};
+  for (uint32_t chunkIndex = startChunk; chunkIndex < endChunk; ++chunkIndex) {
+    const uint32_t endRow = streamIndex.chunkEndRow(chunkIndex);
+    NIMBLE_CHECK_FILE_GT(
+        endRow, startRow, "Chunk rows must be strictly increasing.");
+    const RowRange rows{startRow, endRow};
+    startRow = endRow;
+    if (streamIndex.chunkNullCount(chunkIndex) == rows.numRows()) {
+      allNullRanges.push_back(rows);
+    } else if (streamIndex.hasChunkBounds(chunkIndex)) {
+      chunks.push_back({chunkIndex, rows});
+    }
+  }
+  if (chunks.size() < kMinChunksForBinarySearch) {
+    return std::nullopt;
+  }
+  ranges.insert(ranges.end(), allNullRanges.begin(), allNullRanges.end());
+
+  uint64_t numChunkBoundReads{0};
+  SortedChunkFilter chunkFilter{
+      streamIndex, filter, columnType, chunks, numChunkBoundReads};
+  const auto run = findPassingChunkRun(
+      chunkFilter.numChunks(), [&chunkFilter](uint32_t first, uint32_t last) {
+        return chunkFilter.couldPass(first, last);
+      });
+  if (!run.has_value()) {
+    for (const auto& chunk : chunks) {
+      ranges.push_back(chunk.rows);
+    }
+    return numChunkBoundReads;
+  }
+  for (uint32_t i = 0; i < run->first; ++i) {
+    ranges.push_back(chunks[i].rows);
+  }
+  for (uint32_t i = run->second + 1; i < chunks.size(); ++i) {
+    ranges.push_back(chunks[i].rows);
+  }
+  return numChunkBoundReads;
+}
+
+// Collects ranges that a filter proves cannot contain matching rows. Returns
+// the number of chunks whose bounds were read.
+uint64_t filterStreamByChunkStats(
     const index::StreamIndex& streamIndex,
     const common::Filter* filter,
     const TypePtr& columnType,
@@ -289,7 +468,7 @@ void filterStreamByChunkStats(
   if (numStreamRows < numStripeRows) {
     // Top-level nulls may compact child streams. Their row coordinates cannot
     // be mapped to stripe rows without decoding the root null stream.
-    return;
+    return 0;
   }
   NIMBLE_CHECK_FILE_EQ(
       numStreamRows, numStripeRows, "Chunk rows exceed the stripe row count.");
@@ -298,13 +477,21 @@ void filterStreamByChunkStats(
       endChunk - startChunk,
       numStripeRows,
       "Chunk count exceeds stripe row count.");
+  if (const auto numChunkBoundReads =
+          tryPruneSortedChunks(streamIndex, *filter, columnType, ranges);
+      numChunkBoundReads.has_value()) {
+    return *numChunkBoundReads;
+  }
   uint32_t startRow{0};
   for (uint32_t chunkIndex = startChunk; chunkIndex < endChunk; ++chunkIndex) {
     const uint32_t endRow = streamIndex.chunkEndRow(chunkIndex);
     NIMBLE_CHECK_FILE_GT(
         endRow, startRow, "Chunk rows must be strictly increasing.");
     auto stats = toColumnStatistics(
-        streamIndex, chunkIndex, endRow - startRow, columnType->kind());
+        streamIndex.chunkBounds(chunkIndex),
+        streamIndex.chunkNullCount(chunkIndex),
+        endRow - startRow,
+        columnType->kind());
     if (stats != nullptr &&
         !common::testFilter(
             filter, stats.get(), endRow - startRow, columnType)) {
@@ -312,6 +499,7 @@ void filterStreamByChunkStats(
     }
     startRow = endRow;
   }
+  return endChunk - startChunk;
 }
 
 // Merges overlapping ranges from independently filtered columns.
@@ -672,6 +860,8 @@ void SelectiveNimbleRowReader::computeSkipRowRanges() {
   const auto numStripeRows =
       readerBase_->tablet().stripeRowCount(currentStripe_);
 
+  uint64_t numChunkBoundReads{0};
+
   // Visits the scan spec's children because a file can have hundreds of columns
   // and a scan usually filters a few. Uses stableChildren() because the
   // constructor can run this on a read-ahead thread.
@@ -694,12 +884,17 @@ void SelectiveNimbleRowReader::computeSkipRowRanges() {
     if (streamIndex == nullptr) {
       continue;
     }
-    filterStreamByChunkStats(
+    numChunkBoundReads += filterStreamByChunkStats(
         *streamIndex,
         filter,
         rootType->childAt(*fileColumn)->type(),
         numStripeRows,
         skipRanges_);
+  }
+  if (numChunkBoundReads > 0) {
+    addThreadLocalRuntimeStat(
+        kNumChunkStatsBoundReads,
+        velox::RuntimeCounter(static_cast<int64_t>(numChunkBoundReads)));
   }
   mergeRowRanges(skipRanges_);
 }

@@ -293,6 +293,10 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     "nimble.chunk.stats.max_string_size",
     64);
 
+/* static */ Config::Entry<bool> Config::ENABLE_CHUNK_STATS_BOUNDARY_ORDER(
+    "nimble.chunk.stats.boundary_order.enabled",
+    false);
+
 /// Threshold to trigger chunking to relieve memory pressure.
 /* static */ Config::Entry<uint64_t>
     Config::CHUNKING_WRITER_MEMORY_HIGH_THRESHOLD(
