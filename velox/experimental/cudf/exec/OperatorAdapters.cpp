@@ -1423,7 +1423,7 @@ class PartitionedOutputAdapter : public OperatorAdapter {
       return false;
     }
     const auto bufferManager =
-        op->as<exec::PartitionedOutput>()->bufferManager();
+        op->as<exec::PartitionedOutput>()->bufferManager().lock();
     if (bufferManager == nullptr) {
       return false;
     }
@@ -1456,14 +1456,11 @@ class PartitionedOutputAdapter : public OperatorAdapter {
         std::dynamic_pointer_cast<const core::PartitionedOutputNode>(planNode);
     const auto* output = op->as<exec::PartitionedOutput>();
     VELOX_CHECK_NOT_NULL(output);
+    const auto bufferManager = output->bufferManager().lock();
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(
         std::make_unique<CudfPrestoOutput>(
-            operatorId,
-            ctx,
-            node,
-            output->eagerFlush(),
-            output->bufferManager()));
+            operatorId, ctx, node, output->eagerFlush(), bufferManager));
     return result;
   }
 

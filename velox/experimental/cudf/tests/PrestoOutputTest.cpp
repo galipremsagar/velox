@@ -32,7 +32,9 @@
 #include "velox/dwio/common/FileSink.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/DefaultOutputBufferManager.h"
+#include "velox/exec/Driver.h"
 #include "velox/exec/FilterProject.h"
+#include "velox/exec/PartitionedOutput.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/SerializedPage.h"
 #include "velox/exec/Task.h"
@@ -1748,6 +1750,38 @@ TEST_F(PrestoOutputTest, cpuInputKeepsCpuOutput) {
       allOperatorTypes(*run.task),
       (std::set<std::string>{"Values", "PartitionedOutput"}));
   assertEqualVectors(input, concat(run.pages()));
+}
+
+TEST_F(PrestoOutputTest, outputBufferManagerLifetime) {
+  auto plan = PlanBuilder()
+                  .values({makeFlatRows(10, 1, false)})
+                  .partitionedOutput({}, 1)
+                  .planNode();
+  auto task = makeTask(plan, {});
+  auto driver = Driver::testingCreate();
+  DriverCtx ctx(task, 0, 0, 0, 0);
+  ctx.driver = driver.get();
+  auto manager = std::make_shared<DefaultOutputBufferManager>(
+      DefaultOutputBufferManager::Options{});
+  PartitionedOutput output(
+      0,
+      &ctx,
+      std::dynamic_pointer_cast<const core::PartitionedOutputNode>(plan),
+      /*eagerFlush=*/false,
+      manager);
+  const auto* adapter =
+      cudf_velox::OperatorAdapterRegistry::getInstance().findAdapter(&output);
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->canRunOnGPU(&output, plan, &ctx));
+  auto replacements = adapter->createReplacements(&output, plan, &ctx, 0);
+  ASSERT_EQ(replacements.size(), 1);
+
+  // Neither the original operator nor its replacement owns the manager.
+  const auto weakManager = output.bufferManager();
+  EXPECT_EQ(weakManager.lock(), manager);
+  manager.reset();
+  EXPECT_TRUE(weakManager.expired());
+  EXPECT_FALSE(adapter->canRunOnGPU(&output, plan, &ctx));
 }
 
 TEST_F(PrestoOutputTest, gpuInputAdapterMustAllowCpuOperator) {

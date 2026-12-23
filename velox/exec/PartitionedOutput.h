@@ -219,10 +219,10 @@ class PartitionedOutput : public Operator {
     return eagerFlush_;
   }
 
-  /// The buffer manager the pages are enqueued into, or nullptr once it is
-  /// destructed.
-  std::shared_ptr<DefaultOutputBufferManager> bufferManager() const {
-    return bufferManager_.lock();
+  /// Callers must lock the weak pointer and hold the resulting shared
+  /// pointer while using the output buffer manager.
+  std::weak_ptr<DefaultOutputBufferManager> bufferManager() const {
+    return bufferManager_;
   }
 
   static void testingSetMinCompressionRatio(float ratio) {
