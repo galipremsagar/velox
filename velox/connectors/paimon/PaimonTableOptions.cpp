@@ -16,7 +16,6 @@
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 
 #include <algorithm>
-#include <cctype>
 #include <limits>
 #include <optional>
 
@@ -28,22 +27,6 @@
 
 namespace facebook::velox::connector::paimon {
 namespace {
-
-bool isDigit(char c) {
-  return std::isdigit(static_cast<unsigned char>(c)) != 0;
-}
-
-// Removes leading and trailing characters up to ' ', as Java's String.trim()
-// does.
-std::string_view trim(std::string_view value) {
-  while (!value.empty() && static_cast<unsigned char>(value.front()) <= ' ') {
-    value.remove_prefix(1);
-  }
-  while (!value.empty() && static_cast<unsigned char>(value.back()) <= ' ') {
-    value.remove_suffix(1);
-  }
-  return value;
-}
 
 // Returns the number of bytes of the lowercase memory size unit 'unit', as
 // Paimon Java's MemorySize.MemoryUnit has them, 1 for no unit, or nullopt for
@@ -100,6 +83,38 @@ int32_t PaimonTableOptions::parseInteger(
 }
 
 // static
+double PaimonTableOptions::parseDouble(
+    std::string_view key,
+    std::string_view value) {
+  auto number = trim(value);
+  const bool negative = number.starts_with('-');
+  if (negative || number.starts_with('+')) {
+    number.remove_prefix(1);
+  }
+  if (number == "NaN") {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  if (number == "Infinity") {
+    return negative ? -std::numeric_limits<double>::infinity()
+                    : std::numeric_limits<double>::infinity();
+  }
+  if (number.ends_with('f') || number.ends_with('F') || number.ends_with('d') ||
+      number.ends_with('D')) {
+    number.remove_suffix(1);
+  }
+  // folly::tryTo also takes names such as 'inf' and whitespace around the
+  // number, which Java's Double.parseDouble rejects.
+  const bool javaNumber = !number.empty() &&
+      (isDigit(number.front()) || number.front() == '.') &&
+      (isDigit(number.back()) || number.back() == '.');
+  VELOX_USER_CHECK(javaNumber, "Paimon table option must be a number: {}", key);
+  const auto magnitude = folly::tryTo<double>(number);
+  VELOX_USER_CHECK(
+      magnitude.hasValue(), "Paimon table option must be a number: {}", key);
+  return negative ? -magnitude.value() : magnitude.value();
+}
+
+// static
 int64_t PaimonTableOptions::parseMemorySize(
     std::string_view key,
     std::string_view value) {
@@ -129,17 +144,76 @@ int64_t PaimonTableOptions::parseMemorySize(
 
 // static
 std::vector<std::string> PaimonTableOptions::splitList(std::string_view value) {
-  if (value.find(',') == std::string_view::npos) {
-    return {std::string(value)};
+  const auto fields = split(value, ',');
+  return {fields.begin(), fields.end()};
+}
+
+// static
+std::vector<std::string_view> PaimonTableOptions::split(
+    std::string_view value,
+    char delimiter) {
+  if (value.find(delimiter) == std::string_view::npos) {
+    return {value};
   }
   std::vector<std::string_view> fields;
-  folly::split(',', value, fields);
+  folly::split(delimiter, value, fields);
   // Not folly::split's 'ignoreEmpty', which also drops empty fields in the
-  // middle. Java keeps those, so 'a,,b' fails as an unknown column.
+  // middle. Java keeps those, so a list option 'a,,b' fails as an unknown
+  // column.
   while (!fields.empty() && fields.back().empty()) {
     fields.pop_back();
   }
-  return {fields.begin(), fields.end()};
+  return fields;
+}
+
+// static
+std::string_view PaimonTableOptions::trim(std::string_view value) {
+  const auto trimmed = folly::trim(value, [](char character) {
+    return static_cast<unsigned char>(character) <= ' ';
+  });
+  return {trimmed.data(), trimmed.size()};
+}
+
+// static
+bool PaimonTableOptions::isBlank(std::string_view value) {
+  return std::all_of(value.begin(), value.end(), [](char character) {
+    return character == ' ' || (character >= '\t' && character <= '\r') ||
+        (character >= '\x1c' && character <= '\x1f');
+  });
+}
+
+// static
+PaimonTableOptions::IndexColumn PaimonTableOptions::parseIndexColumn(
+    std::string_view name) {
+  const auto start = name.find('[');
+  if (start != std::string_view::npos && name.ends_with(']')) {
+    return {
+        .column = std::string(name.substr(0, start)),
+        .mapKey = std::string(name.substr(start + 1, name.size() - start - 2)),
+    };
+  }
+  return {.column = std::string(name), .mapKey = std::nullopt};
+}
+
+// static
+PaimonTableOptions::FileIndexKind PaimonTableOptions::fileIndexKind(
+    std::string_view type) {
+  if (type == "bloom-filter") {
+    return FileIndexKind::kBloomFilter;
+  }
+  if (type == "bitmap") {
+    return FileIndexKind::kBitmap;
+  }
+  if (type == "bsi") {
+    return FileIndexKind::kBsi;
+  }
+  if (type == "range-bitmap") {
+    return FileIndexKind::kRangeBitmap;
+  }
+  VELOX_USER_FAIL(
+      "Paimon file index type must be bloom-filter, bitmap, bsi or "
+      "range-bitmap: {}",
+      type);
 }
 
 // static

@@ -224,6 +224,14 @@ std::unique_ptr<SeekableInputStream> DirectBufferedInput::enqueue(
   return stream;
 }
 
+uint64_t DirectBufferedInput::nextFetchSize() const {
+  uint64_t size{0};
+  for (const auto& request : requests_) {
+    size += request.region.length;
+  }
+  return size;
+}
+
 bool DirectBufferedInput::isBuffered(uint64_t /*offset*/, uint64_t /*length*/)
     const {
   // When preloaded, the entire file content is already in memory, so any

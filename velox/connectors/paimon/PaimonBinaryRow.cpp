@@ -25,6 +25,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/type/DecimalUtil.h"
+#include "velox/type/Variant.h"
 #include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::connector::paimon {
@@ -360,6 +361,59 @@ void PaimonBinaryWriter::writeField(
     }
     case TypeKind::TIMESTAMP:
       writeTimestamp(pos, decoded.valueAt<Timestamp>(row), timestampPrecision);
+      return;
+    default:
+      VELOX_FAIL(
+          "Type of a Paimon BinaryRow field is not supported: {}",
+          type.toString());
+  }
+}
+
+void PaimonBinaryWriter::writeField(
+    int32_t pos,
+    const Variant& value,
+    const Type& type,
+    int32_t timestampPrecision) {
+  if (value.isNull()) {
+    setNullField(pos, type, timestampPrecision);
+    return;
+  }
+  if (type.isDecimal()) {
+    const int128_t unscaled = type.isShortDecimal() ? value.value<int64_t>()
+                                                    : value.value<int128_t>();
+    writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+    return;
+  }
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+      writeBoolean(pos, value.value<bool>());
+      return;
+    case TypeKind::TINYINT:
+      writeByte(pos, value.value<int8_t>());
+      return;
+    case TypeKind::SMALLINT:
+      writeShort(pos, value.value<int16_t>());
+      return;
+    case TypeKind::INTEGER:
+      writeInt(pos, value.value<int32_t>());
+      return;
+    case TypeKind::BIGINT:
+      writeLong(pos, value.value<int64_t>());
+      return;
+    case TypeKind::REAL:
+      writeFloat(pos, value.value<float>());
+      return;
+    case TypeKind::DOUBLE:
+      writeDouble(pos, value.value<double>());
+      return;
+    case TypeKind::VARCHAR:
+      writeBinary(pos, value.value<TypeKind::VARCHAR>());
+      return;
+    case TypeKind::VARBINARY:
+      writeBinary(pos, value.value<TypeKind::VARBINARY>());
+      return;
+    case TypeKind::TIMESTAMP:
+      writeTimestamp(pos, value.value<Timestamp>(), timestampPrecision);
       return;
     default:
       VELOX_FAIL(

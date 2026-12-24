@@ -21,22 +21,31 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <functional>
+#include <type_traits>
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <fmt/format.h>
 #include <folly/String.h>
+#include <folly/Unicode.h>
 #include <folly/lang/Bits.h>
 
 #include "velox/common/Casts.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Nulls.h"
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 #include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
+#include "velox/connectors/paimon/PaimonFileIndexWriter.h"
+#include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/FileSink.h"
+#include "velox/functions/lib/Utf8Utils.h"
+#include "velox/type/Variant.h"
+#include "velox/vector/DecodedVector.h"
 
 #ifdef VELOX_ENABLE_NIMBLE
 #include "velox/dwio/nimble/writer/WriterFactory.h"
@@ -219,38 +228,102 @@ std::string dataFileName(
       writeOptions.dataFileExtension);
 }
 
-// Returns the statistics of the values of a data file without column
-// statistics, as Paimon Java's SimpleStatsConverter makes them: of no columns
-// with the 'metadata.stats-dense-store' option, or else nulls for all columns.
-// A null decimal of precision over 18 and a null timestamp of precision over 3
-// still take their bytes of the BinaryRow, as in Paimon Java.
-PaimonCommitMessage::Stats makeNoColumnStats(
-    const PaimonInsertTableHandle& handle) {
-  if (handle.writeOptions().statsDenseStore) {
-    return PaimonCommitMessage::Stats::empty();
+// Returns whether 'left' sorts before 'right' as Java's Float.compare() and
+// Double.compare() order them, as the statistics of Paimon Java do: -0.0
+// before 0.0, and NaN after all other values.
+template <typename T>
+bool javaLess(T left, T right) {
+  return aggregate::compareValues(left, right) < 0;
+}
+
+// Returns the number of bytes of the UTF-8 character that starts with 'byte',
+// as Paimon Java's BinaryString counts them: 1 for a byte that starts none.
+int32_t utf8CharSize(uint8_t byte) {
+  if ((byte & 0xe0) == 0xc0 && (byte & 0x1e) != 0) {
+    return 2;
   }
-  const auto& rowType = *handle.rowType();
-  const auto numColumns = static_cast<int32_t>(rowType.size());
-  auto writer = PaimonBinaryWriter::row(numColumns);
-  for (int32_t i = 0; i < numColumns; ++i) {
-    const auto& type = rowType.childAt(i);
-    if (type->isDecimal() &&
-        getDecimalPrecisionScale(*type).first > kMaxCompactDecimalPrecision) {
-      writer.writeDecimal(
-          i, std::nullopt, getDecimalPrecisionScale(*type).first);
-      continue;
-    }
-    if (type->kind() == TypeKind::TIMESTAMP) {
-      const auto precision = timestampPrecision(handle, i);
-      if (precision > kMaxCompactTimestampPrecision) {
-        writer.writeTimestamp(i, std::nullopt, precision);
-        continue;
-      }
-    }
-    writer.setNullAt(i);
+  if ((byte & 0xf0) == 0xe0) {
+    return 3;
   }
-  const auto nulls = PaimonBinaryRow::serialize(numColumns, writer.complete());
-  return {nulls, nulls, std::vector<std::optional<int64_t>>(numColumns)};
+  if ((byte & 0xf8) == 0xf0) {
+    return 4;
+  }
+  return 1;
+}
+
+// Returns the first 'nchars' characters of 'value', as Paimon Java's
+// BinaryString.substring() counts them.
+std::string_view truncateString(std::string_view value, int32_t nchars) {
+  size_t size{0};
+  for (int32_t i = 0; i < nchars && size < value.size(); ++i) {
+    size += utf8CharSize(value[size]);
+  }
+  return value.substr(0, size);
+}
+
+// Returns an upper bound of 'value' of at most 'nchars' characters, as Paimon
+// Java's TruncateSimpleColStatsCollector makes it: 'value' if it is no
+// longer, or else its first 'nchars' characters with the last that has a next
+// code point replaced by that and the ones after dropped. Returns nullopt if
+// none has a next code point. Paimon Java decodes invalid UTF-8 with
+// replacement characters, and writes U+D800, the code point after U+D7FF, as
+// '?', both into a string that is no upper bound. This returns nullopt for
+// invalid UTF-8, and takes U+E000 after U+D7FF.
+std::optional<std::string> truncateMax(std::string_view value, int32_t nchars) {
+  const auto truncated = truncateString(value, nchars);
+  if (truncated.size() == value.size()) {
+    return std::string(value);
+  }
+  // Offset of each character of 'truncated' and its code point. Decodes all the
+  // characters first: one that is not valid UTF-8 has no next code point, and
+  // the maximum then has no upper bound.
+  std::vector<std::pair<size_t, char32_t>> characters;
+  for (size_t offset = 0; offset < truncated.size();) {
+    const auto size = utf8CharSize(truncated[offset]);
+    int32_t codePoint{0};
+    if (offset + size > truncated.size() ||
+        functions::tryGetUtf8CharLength(
+            truncated.data() + offset, size, codePoint) != size) {
+      return std::nullopt;
+    }
+    characters.emplace_back(offset, static_cast<char32_t>(codePoint));
+    offset += size;
+  }
+  // Replaces the last character that has a next code point with that, and
+  // drops the characters after it. U+10FFFF has none, and U+E000 follows
+  // U+D7FF, since the code points in between are surrogates.
+  for (auto it = characters.rbegin(); it != characters.rend(); ++it) {
+    const auto next = it->second == 0xd7ff ? 0xe000 : it->second + 1;
+    if (next <= 0x10'ffff) {
+      return std::string(truncated.substr(0, it->first)) +
+          folly::codePointToUtf8(next);
+    }
+  }
+  return std::nullopt;
+}
+
+// Returns whether the statistics of a column of 'type' have a minimum and
+// maximum. Paimon Java's statistics have none of VARBINARY, ARRAY, MAP and
+// ROW values, which do not compare, and its Parquet writer stores a TIMESTAMP
+// of a precision over 6, 'timestampPrecision' of a TIMESTAMP column, as INT96,
+// of which the footer has no statistics.
+bool hasMinMax(const Type& type, int32_t timestampPrecision, bool parquet) {
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+    case TypeKind::TINYINT:
+    case TypeKind::SMALLINT:
+    case TypeKind::INTEGER:
+    case TypeKind::BIGINT:
+    case TypeKind::HUGEINT:
+    case TypeKind::REAL:
+    case TypeKind::DOUBLE:
+    case TypeKind::VARCHAR:
+      return true;
+    case TypeKind::TIMESTAMP:
+      return !parquet || timestampPrecision <= 6;
+    default:
+      return false;
+  }
 }
 
 // Returns the local date-time now as milliseconds since the epoch, which is
@@ -314,7 +387,357 @@ void setParquetOptions(
 }
 #endif
 
+// Collects the statistics of the values of the rows of a data file, as Paimon
+// Java's writers collect them for the metadata of the file: of a Parquet file
+// as Paimon Java takes them from the footer that its Parquet writer makes, and
+// of a Nimble file as it collects them from the rows of a file of a format
+// without statistics in the footer, such as Avro. Both order values as Java's
+// compareTo() does.
+//
+// TODO: Enable the column statistics of the Nimble writer, and take the
+// statistics of a Nimble file from them rather than from its rows.
+class ValueStatsCollector {
+ public:
+  ValueStatsCollector(
+      const PaimonInsertTableHandle& handle,
+      dwio::common::FileFormat format);
+
+  // Adds the values of 'rows', which have the columns of the table.
+  void add(const RowVector& rows);
+
+  // Statistics of the values of a data file, as its metadata holds them.
+  struct Stats {
+    // Statistics of the values of the columns, as Paimon Java's
+    // SimpleStatsConverter stores them.
+    PaimonCommitMessage::Stats valueStats;
+    // Columns that 'valueStats' are of with the 'metadata.stats-dense-store'
+    // option, unless they are all the columns of the table.
+    std::optional<std::vector<std::string>> valueStatsColumns;
+  };
+
+  // Returns the statistics of the values added.
+  Stats finish() const;
+
+ private:
+  using ColumnStatsMode =
+      PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
+
+  // Statistics of the values of a column.
+  struct Column {
+    ColumnStatsMode mode{};
+
+    // Paimon precision of a TIMESTAMP column.
+    int32_t timestampPrecision{0};
+
+    // Whether the statistics have the number of nulls of the column.
+    bool countsNulls{false};
+
+    // Whether the statistics have the minimum and maximum of the column.
+    bool hasMinMax{false};
+
+    int64_t numNulls{0};
+
+    // Smallest and largest non-null values added, or nulls before any.
+    Variant min{};
+    Variant max{};
+  };
+
+  // Adds the values of the first 'numRows' rows of 'decoded_', of the C++ type
+  // T, to 'column', in the order of 'less'.
+  template <typename T, typename Less>
+  void addValues(vector_size_t numRows, const Less& less, Column& column);
+
+  // Returns the minimum and maximum of 'column' as its statistics hold them,
+  // or nulls if they hold none.
+  std::pair<Variant, Variant> bounds(const Column& column, const Type& type)
+      const;
+
+  const RowTypePtr rowType_;
+  const bool parquet_;
+  const bool statsDenseStore_;
+  std::vector<Column> columns_;
+  // Whether no column has statistics, which then need no values.
+  bool disabled_{true};
+  DecodedVector decoded_;
+};
+
+ValueStatsCollector::ValueStatsCollector(
+    const PaimonInsertTableHandle& handle,
+    dwio::common::FileFormat format)
+    : rowType_(handle.rowType()),
+      parquet_(format == dwio::common::FileFormat::PARQUET),
+      statsDenseStore_(handle.writeOptions().statsDenseStore) {
+  const auto& modes = handle.writeOptions().statsModes;
+  VELOX_CHECK_EQ(modes.size(), rowType_->size());
+  columns_.reserve(rowType_->size());
+  for (column_index_t i = 0; i < rowType_->size(); ++i) {
+    const auto& type = *rowType_->childAt(i);
+    auto& column = columns_.emplace_back(Column{.mode = modes[i]});
+    if (type.kind() == TypeKind::TIMESTAMP) {
+      column.timestampPrecision = timestampPrecision(handle, i);
+    }
+    // The 'none' mode collects nothing, and 'counts' only the number of nulls.
+    // The footer of a Parquet file has the statistics of the fields of an
+    // ARRAY, MAP or ROW column and none of the column, so Paimon Java takes
+    // none of it. hasMinMax() tells the types that have a minimum and maximum.
+    const bool nested = type.kind() == TypeKind::ARRAY ||
+        type.kind() == TypeKind::MAP || type.kind() == TypeKind::ROW;
+    column.countsNulls = column.mode.kind != ColumnStatsMode::Kind::kNone &&
+        !(parquet_ && nested);
+    column.hasMinMax = column.countsNulls &&
+        column.mode.kind != ColumnStatsMode::Kind::kCounts &&
+        hasMinMax(type, column.timestampPrecision, parquet_);
+    if (column.countsNulls) {
+      disabled_ = false;
+    }
+  }
+}
+
+void ValueStatsCollector::add(const RowVector& rows) {
+  if (disabled_) {
+    return;
+  }
+  const auto numRows = rows.size();
+  for (column_index_t i = 0; i < columns_.size(); ++i) {
+    auto& column = columns_[i];
+    if (!column.countsNulls) {
+      continue;
+    }
+    decoded_.decode(*rows.childAt(i));
+    if (!column.hasMinMax) {
+      const auto* nulls = decoded_.nulls();
+      column.numNulls += nulls == nullptr
+          ? 0
+          : static_cast<int64_t>(bits::countNulls(nulls, 0, numRows));
+      continue;
+    }
+    switch (rowType_->childAt(i)->kind()) {
+      case TypeKind::BOOLEAN:
+        addValues<bool>(numRows, std::less<bool>(), column);
+        break;
+      case TypeKind::TINYINT:
+        addValues<int8_t>(numRows, std::less<int8_t>(), column);
+        break;
+      case TypeKind::SMALLINT:
+        addValues<int16_t>(numRows, std::less<int16_t>(), column);
+        break;
+      case TypeKind::INTEGER:
+        addValues<int32_t>(numRows, std::less<int32_t>(), column);
+        break;
+      case TypeKind::BIGINT:
+        addValues<int64_t>(numRows, std::less<int64_t>(), column);
+        break;
+      case TypeKind::HUGEINT:
+        addValues<int128_t>(numRows, std::less<int128_t>(), column);
+        break;
+      case TypeKind::REAL:
+        addValues<float>(numRows, javaLess<float>, column);
+        break;
+      case TypeKind::DOUBLE:
+        addValues<double>(numRows, javaLess<double>, column);
+        break;
+      case TypeKind::VARCHAR:
+        addValues<StringView>(numRows, std::less<StringView>(), column);
+        break;
+      case TypeKind::TIMESTAMP:
+        addValues<Timestamp>(numRows, std::less<Timestamp>(), column);
+        break;
+      default:
+        VELOX_UNREACHABLE(
+            "Paimon statistics have no minimum of: {}",
+            rowType_->childAt(i)->toString());
+    }
+  }
+}
+
+template <typename T, typename Less>
+void ValueStatsCollector::addValues(
+    vector_size_t numRows,
+    const Less& less,
+    Column& column) {
+  // A Variant holds a VARCHAR value as a std::string.
+  using Stored =
+      std::conditional_t<std::is_same_v<T, StringView>, std::string, T>;
+  std::optional<T> min;
+  std::optional<T> max;
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    if (decoded_.isNullAt(row)) {
+      ++column.numNulls;
+      continue;
+    }
+    const auto value = decoded_.valueAt<T>(row);
+    if (!min.has_value() || less(value, *min)) {
+      min = value;
+    }
+    if (!max.has_value() || less(*max, value)) {
+      max = value;
+    }
+  }
+  if (!min.has_value()) {
+    return;
+  }
+  if (column.min.isNull() || less(*min, T(column.min.value<Stored>()))) {
+    column.min = Variant(Stored(*min));
+  }
+  if (column.max.isNull() || less(T(column.max.value<Stored>()), *max)) {
+    column.max = Variant(Stored(*max));
+  }
+}
+
+std::pair<Variant, Variant> ValueStatsCollector::bounds(
+    const Column& column,
+    const Type& type) const {
+  if (!column.hasMinMax || column.min.isNull()) {
+    return {};
+  }
+  if (type.kind() == TypeKind::VARCHAR &&
+      column.mode.kind == ColumnStatsMode::Kind::kTruncate) {
+    const auto nchars = column.mode.truncateLength;
+    auto max = truncateMax(column.max.value<std::string>(), nchars);
+    if (!max.has_value()) {
+      return {};
+    }
+    return {
+        Variant(
+            std::string(
+                truncateString(column.min.value<std::string>(), nchars))),
+        Variant(std::move(*max))};
+  }
+  // Paimon Java's Parquet writer stores a TIMESTAMP of a precision of 4 to 6
+  // in microseconds.
+  if (parquet_ && type.kind() == TypeKind::TIMESTAMP &&
+      column.timestampPrecision > kMaxMillisecondTimestampPrecision) {
+    const auto toMicros = [](const Variant& value) {
+      const auto& timestamp = value.value<Timestamp>();
+      return Variant(Timestamp(
+          timestamp.getSeconds(),
+          timestamp.getNanos() - timestamp.getNanos() % 1'000));
+    };
+    return {toMicros(column.min), toMicros(column.max)};
+  }
+  return {column.min, column.max};
+}
+
+ValueStatsCollector::Stats ValueStatsCollector::finish() const {
+  // Columns that the statistics are of: those that have statistics with the
+  // 'metadata.stats-dense-store' option, or else all.
+  std::vector<column_index_t> channels;
+  for (column_index_t i = 0; i < columns_.size(); ++i) {
+    if (!statsDenseStore_ || columns_[i].countsNulls) {
+      channels.push_back(i);
+    }
+  }
+  const auto numFields = static_cast<int32_t>(channels.size());
+  auto minWriter = PaimonBinaryWriter::row(numFields);
+  auto maxWriter = PaimonBinaryWriter::row(numFields);
+  std::vector<std::optional<int64_t>> nullCounts;
+  for (int32_t field = 0; field < numFields; ++field) {
+    const auto& column = columns_[channels[field]];
+    const auto& type = *rowType_->childAt(channels[field]);
+    const auto [min, max] = bounds(column, type);
+    minWriter.writeField(field, min, type, column.timestampPrecision);
+    maxWriter.writeField(field, max, type, column.timestampPrecision);
+    nullCounts.emplace_back(
+        column.countsNulls ? std::optional<int64_t>(column.numNulls)
+                           : std::nullopt);
+  }
+  Stats stats{
+      .valueStats =
+          {
+              .minValues =
+                  PaimonBinaryRow::serialize(numFields, minWriter.complete()),
+              .maxValues =
+                  PaimonBinaryRow::serialize(numFields, maxWriter.complete()),
+              .nullCounts = std::move(nullCounts),
+          },
+      .valueStatsColumns = std::nullopt,
+  };
+  if (statsDenseStore_ && channels.size() != columns_.size()) {
+    stats.valueStatsColumns.emplace();
+    for (const auto channel : channels) {
+      stats.valueStatsColumns->emplace_back(rowType_->nameOf(channel));
+    }
+  }
+  return stats;
+}
+
 } // namespace
+
+class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
+ public:
+  // Writes with 'writer', collects the statistics of the values and the file
+  // indexes of the file of a table of 'handle' in 'format', with memory of
+  // 'pool' for the indexes, and calls 'onClose' with what the metadata of the
+  // file holds about its rows when it closes the file, with the file indexes
+  // in FileMeta::embeddedIndex.
+  FileMetaWriter(
+      std::unique_ptr<dwio::common::Writer> writer,
+      const PaimonInsertTableHandle& handle,
+      dwio::common::FileFormat format,
+      memory::MemoryPool* pool,
+      std::function<void(FileMeta)> onClose)
+      : writer_(std::move(writer)),
+        onClose_(std::move(onClose)),
+        indexWriter_(
+            handle.writeOptions().fileIndexes.empty()
+                ? nullptr
+                : std::make_unique<PaimonFileIndexWriter>(handle, pool)),
+        collector_(handle, format) {
+    setState(State::kRunning);
+  }
+
+  void write(const VectorPtr& data) override {
+    const auto& rows = *data->asChecked<RowVector>();
+    collector_.add(rows);
+    if (indexWriter_ != nullptr) {
+      indexWriter_->add(rows);
+    }
+    writer_->write(data);
+  }
+
+  void flush() override {
+    writer_->flush();
+  }
+
+  bool finish() override {
+    return writer_->finish();
+  }
+
+  std::unique_ptr<dwio::common::FileMetadata> close() override {
+    setState(State::kClosed);
+    auto metadata = writer_->close();
+    auto stats = collector_.finish();
+    FileMeta meta{
+        .valueStats = std::move(stats.valueStats),
+        .valueStatsColumns = std::move(stats.valueStatsColumns),
+    };
+    if (indexWriter_ != nullptr) {
+      meta.embeddedIndex = indexWriter_->serialize();
+    }
+    onClose_(std::move(meta));
+    return metadata;
+  }
+
+  void abort() override {
+    setState(State::kAborted);
+    writer_->abort();
+  }
+
+  folly::F14FastMap<std::string, RuntimeMetric> runtimeStats() const override {
+    return writer_->runtimeStats();
+  }
+
+  uint64_t numDuplicateRows() const override {
+    return writer_->numDuplicateRows();
+  }
+
+ private:
+  const std::unique_ptr<dwio::common::Writer> writer_;
+  const std::function<void(FileMeta)> onClose_;
+  // Null for a table without file indexes.
+  const std::unique_ptr<PaimonFileIndexWriter> indexWriter_;
+  ValueStatsCollector collector_;
+};
 
 PaimonDataSink::PaimonDataSink(
     RowTypePtr inputType,
@@ -415,10 +838,6 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
       static_cast<int32_t>(insertTableHandle_->partitionKeys().size());
   const auto emptyRow =
       PaimonBinaryRow::serialize(0, PaimonBinaryWriter::row(0).complete());
-
-  // TODO: Collect the statistics of the columns of each data file, as Paimon
-  // Java's writers do with the 'metadata.stats-mode' table option.
-  const auto noColumnStats = makeNoColumnStats(*insertTableHandle_);
   const auto creationTimeMs = localTimeNowMs();
   const auto version = commitMessageVersion();
   std::vector<std::string> messages;
@@ -435,8 +854,11 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
     // A bucket of restored files that the table had with another number of
     // buckets fails in ensureWriter().
     message.totalBuckets = writeOptions.numBuckets;
+    // The writer closed each file that it wrote.
+    VELOX_CHECK_EQ(writer.fileMetas.size(), files.size());
     auto sequenceNumber = writer.firstSequenceNumber;
-    for (const auto& file : files) {
+    for (size_t j = 0; j < files.size(); ++j) {
+      const auto& file = files[j];
       // Each data file of a data-evolution table numbers its rows from 0.
       if (writeOptions.dataEvolution) {
         sequenceNumber = 0;
@@ -449,7 +871,10 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
       dataFile.minKey = emptyRow;
       dataFile.maxKey = emptyRow;
       dataFile.keyStats = PaimonCommitMessage::Stats::empty();
-      dataFile.valueStats = noColumnStats;
+      dataFile.valueStats = writer.fileMetas[j].valueStats;
+      dataFile.valueStatsCols = writer.fileMetas[j].valueStatsColumns;
+      dataFile.embeddedIndex = writer.fileMetas[j].embeddedIndex;
+      dataFile.extraFiles = writer.fileMetas[j].extraFiles;
       dataFile.minSequenceNumber = sequenceNumber;
       dataFile.maxSequenceNumber = sequenceNumber + numRows - 1;
       dataFile.schemaId = insertTableHandle_->schemaId();
@@ -457,9 +882,6 @@ std::vector<std::string> PaimonDataSink::commitMessage() const {
       dataFile.creationTimeMs = creationTimeMs;
       dataFile.deleteRowCount = 0;
       dataFile.fileSource = PaimonDataFile::Source::kAppend;
-      if (writeOptions.statsDenseStore) {
-        dataFile.valueStatsCols = std::vector<std::string>{};
-      }
       message.dataIncrement.newFiles.emplace_back(std::move(dataFile));
       sequenceNumber += numRows;
     }
@@ -565,7 +987,7 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
   // Keeps memory from being reclaimed from the writer while it is created.
   memory::NonReclaimableSectionGuard nonReclaimableGuard(
       info->nonReclaimableSectionHolder.get());
-  return writerFactory_->createWriter(
+  auto writer = writerFactory_->createWriter(
       dwio::common::FileSink::create(
           fmt::format(
               "{}/{}", info->writerParameters.targetDirectory(), fileName),
@@ -580,6 +1002,50 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
               .storageParameters = {},
           }),
       options);
+  return std::make_unique<FileMetaWriter>(
+      std::move(writer),
+      *insertTableHandle_,
+      storageFormat_,
+      info->sinkPool.get(),
+      [this, writerIndex, fileName](FileMeta meta) {
+        if (meta.embeddedIndex.has_value() &&
+            static_cast<int64_t>(meta.embeddedIndex->size()) >
+                insertTableHandle_->writeOptions()
+                    .fileIndexInManifestThreshold) {
+          meta.extraFiles.emplace_back(
+              writeIndexFile(writerIndex, fileName, *meta.embeddedIndex));
+          meta.embeddedIndex.reset();
+        }
+        bucketWriters_[writerIndex].fileMetas.emplace_back(std::move(meta));
+      });
+}
+
+std::string PaimonDataSink::writeIndexFile(
+    size_t writerIndex,
+    std::string_view fileName,
+    std::string_view bytes) {
+  const auto& info = writerInfo_[writerIndex];
+  auto indexFileName = fmt::format("{}.index", fileName);
+  // Leaves the IoStatistics of the writer alone: FileDataSink takes the size
+  // of the data file from them after the writer closes the file.
+  auto sink = dwio::common::FileSink::create(
+      fmt::format(
+          "{}/{}", info->writerParameters.targetDirectory(), indexFileName),
+      {
+          .bufferWrite = false,
+          .connectorProperties = paimonConfig_->config(),
+          .fileCreateConfig = "",
+          .pool = info->sinkPool.get(),
+          .metricLogger = dwio::common::MetricsLog::voidLog(),
+          .stats = nullptr,
+          .fileSystemStats = fileSystemStats_.get(),
+          .storageParameters = {},
+      });
+  dwio::common::DataBuffer<char> buffer(*info->sinkPool);
+  buffer.append(0, bytes.data(), bytes.size());
+  sink->write(std::move(buffer));
+  sink->close();
+  return indexFileName;
 }
 
 std::shared_ptr<dwio::common::WriterOptions>

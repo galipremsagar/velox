@@ -834,6 +834,16 @@ class QueryConfig {
       256ULL << 20,
       "Maximum scratch bytes per spill run for prefix-sort. 0 means no limit.")
 
+  /// Enables parallel single-copy gatherCopy batches during ExternalSorter
+  /// spill merge when a spill executor is configured.
+  VELOX_QUERY_CONFIG(
+      kSpillParallelMergeEnabled,
+      spillParallelMergeEnabled,
+      "spill_parallel_merge_enabled",
+      bool,
+      false,
+      "Enable parallel gatherCopy batches during ExternalSorter spill merge.")
+
   /// Specifies spill write buffer size in bytes. 0 disables buffering.
   VELOX_QUERY_CONFIG(
       kSpillWriteBufferSize,

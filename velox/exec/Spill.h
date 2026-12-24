@@ -72,7 +72,11 @@ class SpillMergeStream : public MergeStream {
 
   int32_t compare(const MergeStream& other) const override;
 
-  void pop();
+  /// Advances the stream to the next row. When 'detachBatch' is true and the
+  /// current batch is exhausted, drops this stream's reference to 'rowVector_'
+  /// before loading the next batch so callers pinning 'current()' on background
+  /// threads do not race 'nextBatch()' buffer reuse.
+  void pop(bool detachBatch = false);
 
   const RowVectorPtr& current() const {
     VELOX_CHECK(!closed_);
@@ -129,7 +133,7 @@ class SpillMergeStream : public MergeStream {
       args.clear();
     }
     nextBatch();
-    if (!decoded_.empty()) {
+    if (!closed_ && !decoded_.empty()) {
       ensureRows();
       for (auto i = 0; i < decoded_.size(); ++i) {
         decoded_[i].decode(*rowVector_->childAt(i), rows_);

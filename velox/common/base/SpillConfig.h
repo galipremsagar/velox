@@ -82,7 +82,8 @@ struct SpillConfig {
       std::optional<PrefixSortConfig> _prefixSortConfig = std::nullopt,
       const std::string& _fileCreateConfig = {},
       uint32_t _windowMinReadBatchRows = 1'000,
-      uint64_t _prefixSortMaxBytes = 256ULL << 20);
+      uint64_t _prefixSortMaxBytes = 256ULL << 20,
+      bool _parallelMergeEnabled = false);
 
   /// Returns the spilling level with given 'startBitOffset' and
   /// 'numPartitionBits'.
@@ -182,5 +183,8 @@ struct SpillConfig {
   /// Maximum scratch memory in bytes per spill run when prefix-sort is enabled.
   /// If zero, no byte limit is applied beyond maxSpillRunRows.
   uint64_t prefixSortMaxBytes{256ULL << 20};
+
+  /// Enables parallel gatherCopy batches during ExternalSorter spill merge.
+  bool parallelMergeEnabled{false};
 };
 } // namespace facebook::velox::common

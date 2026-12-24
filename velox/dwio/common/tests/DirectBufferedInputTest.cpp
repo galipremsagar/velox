@@ -400,6 +400,22 @@ TEST_F(DirectBufferedInputTest, reset) {
   }
 }
 
+TEST_F(DirectBufferedInputTest, nextFetchSize) {
+  const std::string content(1 << 20, 'a');
+  auto input = makeInput(
+      std::make_shared<InMemoryReadFile>(content),
+      makeReaderOptions(*pool_),
+      executor_.get());
+  EXPECT_EQ(input.nextFetchSize(), 0);
+
+  auto stream1 = input.enqueue(common::Region{0, 10'000}, nullptr);
+  auto stream2 = input.enqueue(common::Region{100'000, 20'000}, nullptr);
+  EXPECT_EQ(input.nextFetchSize(), 30'000);
+
+  input.load(LogType::TEST);
+  EXPECT_EQ(input.nextFetchSize(), 0);
+}
+
 TEST_F(DirectBufferedInputTest, queuedPrefetch) {
   folly::ManualExecutor executor;
   auto root = memoryManager()->addRootPool();

@@ -98,6 +98,36 @@ class DateTimeFunctionsTest : public SparkFunctionBaseTest {
   auto secondsToTimestamp(T seconds) {
     return evaluateOnce<Timestamp, T>("timestamp_seconds(c0)", seconds);
   }
+
+  // Asserts that 'functionName' raises DATETIME_OVERFLOW for each of 'values'
+  // with ANSI mode off and on, and that TRY returns NULL. 'unit' is the unit of
+  // 'values' in the expected error message.
+  void assertTimestampOverflow(
+      std::string_view functionName,
+      std::string_view unit,
+      const std::vector<int64_t>& values) {
+    const auto expr = fmt::format("{}(c0)", functionName);
+    const auto tryExpr = fmt::format("try({})", expr);
+    for (const bool ansiEnabled : {false, true}) {
+      queryCtx_->testingOverrideConfigUnsafe({
+          {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
+           ansiEnabled ? "true" : "false"},
+      });
+      for (const auto value : values) {
+        SCOPED_TRACE(fmt::format("{} ANSI: {}", value, ansiEnabled));
+        VELOX_ASSERT_USER_THROW_CODE(
+            (evaluateOnce<Timestamp, int64_t>(expr, value)),
+            spark_error_code::kDatetimeOverflow,
+            fmt::format(
+                "Datetime operation overflow: create a TIMESTAMP from {}L {} "
+                "since the epoch",
+                value,
+                unit));
+        EXPECT_EQ(
+            (evaluateOnce<Timestamp, int64_t>(tryExpr, value)), std::nullopt);
+      }
+    }
+  }
 };
 
 TEST_F(DateTimeFunctionsTest, toUtcTimestamp) {
@@ -1526,11 +1556,26 @@ TEST_F(DateTimeFunctionsTest, millisToTimestamp) {
   EXPECT_EQ(millisToTimestamp(kMax), parseTimestamp("1970-01-25 20:31:23.647"));
   EXPECT_EQ(millisToTimestamp(kMin), parseTimestamp("1969-12-07 03:28:36.352"));
   EXPECT_EQ(
-      millisToTimestamp(kMaxBigint),
-      parseTimestamp("292278994-08-17 07:12:55.807"));
+      evaluateOnce<Timestamp>(
+          "timestamp_millis(c0)", std::optional<int64_t>(std::nullopt)),
+      std::nullopt);
+
+  // Largest and smallest milliseconds whose microseconds fit in BIGINT.
   EXPECT_EQ(
-      millisToTimestamp(kMinBigint),
-      parseTimestamp("-292275055-05-16 16:47:04.192"));
+      millisToTimestamp(9'223'372'036'854'775),
+      parseTimestamp("294247-01-10 04:00:54.775"));
+  EXPECT_EQ(
+      millisToTimestamp(-9'223'372'036'854'775),
+      parseTimestamp("-290308-12-21 19:59:05.225"));
+
+  assertTimestampOverflow(
+      "timestamp_millis",
+      "milliseconds",
+      {9'223'372'036'854'776,
+       -9'223'372'036'854'776,
+       int64_t{1} << 62,
+       kMaxBigint,
+       kMinBigint});
 }
 
 TEST_F(DateTimeFunctionsTest, secondsToTimestamp) {
@@ -1644,6 +1689,27 @@ TEST_F(DateTimeFunctionsTest, secondsToTimestamp) {
   EXPECT_EQ(
       secondsToTimestamp<double>(std::numeric_limits<double>::infinity()),
       std::nullopt);
+
+  // Tests using integral seconds at the BIGINT microseconds bounds.
+  EXPECT_EQ(
+      evaluateOnce<Timestamp>(
+          "timestamp_seconds(c0)", std::optional<int64_t>(std::nullopt)),
+      std::nullopt);
+  EXPECT_EQ(
+      secondsToTimestamp<int64_t>(9'223'372'036'854),
+      parseTimestamp("294247-01-10 04:00:54"));
+  EXPECT_EQ(
+      secondsToTimestamp<int64_t>(-9'223'372'036'854),
+      parseTimestamp("-290308-12-21 19:59:06"));
+
+  assertTimestampOverflow(
+      "timestamp_seconds",
+      "seconds",
+      {9'223'372'036'855,
+       -9'223'372'036'855,
+       int64_t{1} << 62,
+       kMaxBigint,
+       kMinBigint});
 }
 
 TEST_F(DateTimeFunctionsTest, timestampToMicros) {

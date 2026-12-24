@@ -195,6 +195,10 @@ TEST_F(PaimonBucketFunctionTest, bucketKeys) {
   EXPECT_THAT(
       paimonBucketKeys(*rowType, {}, {"a"}, {{"bucket-key", " \t"}}),
       ElementsAre("a"));
+  // Java's whitespace also takes the separators '\x1c' to '\x1f'.
+  EXPECT_THAT(
+      paimonBucketKeys(*rowType, {}, {"a"}, {{"bucket-key", " \x1c"}}),
+      ElementsAre("a"));
 
   // Names are not trimmed.
   VELOX_ASSERT_THROW(

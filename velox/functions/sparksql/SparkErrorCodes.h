@@ -55,6 +55,9 @@ inline constexpr std::string_view kCollectionSizeLimitExceededParameter =
     "SPARK:COLLECTION_SIZE_LIMIT_EXCEEDED.PARAMETER";
 inline constexpr std::string_view kDatetimeFieldOutOfBoundsWithoutSuggestion =
     "SPARK:DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION";
+/// Spark raises it when a datetime operation overflows, such as building a
+/// timestamp from seconds or milliseconds.
+inline constexpr std::string_view kDatetimeOverflow = "SPARK:DATETIME_OVERFLOW";
 inline constexpr std::string_view kDivideByZero = "SPARK:DIVIDE_BY_ZERO";
 inline constexpr std::string_view kIllegalDayOfWeek =
     "SPARK:ILLEGAL_DAY_OF_WEEK";

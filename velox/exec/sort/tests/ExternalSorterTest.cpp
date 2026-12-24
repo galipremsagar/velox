@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <numeric>
+#include <thread>
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -1165,6 +1166,479 @@ TEST_P(ExternalSorterTest, emptySpill) {
     sorter->noMoreInput();
     ASSERT_TRUE(spillStats.empty());
   }
+}
+
+TEST_P(ExternalSorterTest, parallelGatherMerge) {
+  statWriter_.clear();
+  auto spillDirectory = TempDirectoryPath::create();
+  auto spillConfig = getSpillConfig(spillDirectory->getPath());
+  spillConfig.parallelMergeEnabled = true;
+  // Use small write/read buffers to exercise frequent batch detach boundaries
+  // across concurrent background gatherCopy tasks.
+  spillConfig.writeBufferSize = 4'096;
+  spillConfig.readBufferSize = 4'096;
+  exec::SpillStats spillStats;
+  auto sorter = std::make_unique<ExternalSorter>(
+      inputType_,
+      sortColumnIndices_,
+      sortCompareFlags_,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &spillConfig,
+      &spillStats);
+  auto referenceDirectory = TempDirectoryPath::create();
+  auto syncSpillConfig = getSpillConfig(referenceDirectory->getPath());
+  syncSpillConfig.parallelMergeEnabled = false;
+  syncSpillConfig.writeBufferSize = 4'096;
+  syncSpillConfig.readBufferSize = 4'096;
+  exec::SpillStats syncSpillStats;
+  auto referenceSorter = std::make_unique<ExternalSorter>(
+      inputType_,
+      sortColumnIndices_,
+      sortCompareFlags_,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &syncSpillConfig,
+      &syncSpillStats);
+
+  VectorFuzzer::Options fuzzerOpts;
+  fuzzerOpts.vectorSize = 1'024;
+  fuzzerOpts.nullRatio = 0.1;
+  fuzzerOpts.stringLength = 32;
+  VectorFuzzer fuzzer(fuzzerOpts, fuzzerPool_.get());
+
+  constexpr int kNumSpillRuns{8};
+  // Include an all-null run and a uniform duplicate-key run alongside fuzzed
+  // runs to verify null handling and tie ordering across spilled streams.
+  auto allNullBatch = makeRowVector({
+      makeNullableFlatVector<int64_t>(
+          std::vector<std::optional<int64_t>>(1'024, std::nullopt)),
+      makeNullableFlatVector<int32_t>(
+          std::vector<std::optional<int32_t>>(1'024, std::nullopt)),
+      makeNullableFlatVector<int16_t>(
+          std::vector<std::optional<int16_t>>(1'024, std::nullopt)),
+      makeNullableFlatVector<float>(
+          std::vector<std::optional<float>>(1'024, std::nullopt)),
+      makeNullableFlatVector<double>(
+          std::vector<std::optional<double>>(1'024, std::nullopt)),
+      makeNullableFlatVector<std::string>(
+          std::vector<std::optional<std::string>>(1'024, std::nullopt)),
+  });
+  auto constantValueBatch = makeRowVector({
+      makeFlatVector<int64_t>(1'024, [](auto) { return 42; }),
+      makeFlatVector<int32_t>(1'024, [](auto) { return 7; }),
+      makeFlatVector<int16_t>(1'024, [](auto) { return 3; }),
+      makeFlatVector<float>(1'024, [](auto) { return 1.5f; }),
+      makeFlatVector<double>(1'024, [](auto) { return 2.5; }),
+      makeFlatVector<std::string>(
+          1'024, [](auto) { return std::string(32, 'c'); }),
+  });
+  for (const auto& specialBatch : {allNullBatch, constantValueBatch}) {
+    sorter->addInput(specialBatch);
+    sorter->spill();
+    referenceSorter->addInput(specialBatch);
+    referenceSorter->spill();
+  }
+
+  for (int i{0}; i < kNumSpillRuns; ++i) {
+    auto batch = fuzzer.fuzzRow(inputType_);
+    sorter->addInput(batch);
+    sorter->spill();
+    referenceSorter->addInput(batch);
+    referenceSorter->spill();
+  }
+  sorter->noMoreInput();
+  referenceSorter->noMoreInput();
+  ASSERT_EQ(spillStats.spilledFiles, kNumSpillRuns + 2);
+
+  // Exercise every mid-flight batch-size transition: steady fast path, shrink
+  // leaving 'gatherOutput', full 4-slot tiny queue jumping to 2'500 rows
+  // (draining the queue mid-stitch), cross-batch stitch, mid-merge reclaim,
+  // and oversized final request exceeding remaining rows.
+  const std::vector<vector_size_t> batchSizes{
+      2,
+      1,
+      1,
+      2'500,
+      333,
+      333,
+      17,
+      500,
+      100'000,
+  };
+  vector_size_t totalRows{0};
+  size_t step{0};
+  for (;;) {
+    const vector_size_t reqRows{batchSizes[step % batchSizes.size()]};
+    ++step;
+    auto actual = sorter->getOutput(reqRows);
+    auto expected = referenceSorter->getOutput(reqRows);
+    if (expected == nullptr) {
+      ASSERT_EQ(actual, nullptr);
+      break;
+    }
+    ASSERT_NE(actual, nullptr);
+    ASSERT_LE(actual->size(), reqRows);
+    ASSERT_EQ(actual->size(), expected->size());
+    if (step == 2 || step == 5) {
+      sorter->spill();
+      pool_->release();
+    }
+    for (vector_size_t row{0}; row < expected->size(); ++row) {
+      ASSERT_EQ(
+          expected->compare(
+              actual.get(),
+              row,
+              row,
+              CompareFlags{
+                  true,
+                  true,
+                  false,
+                  CompareFlags::NullHandlingMode::kNullAsValue,
+              }),
+          0)
+          << "Mismatch at row " << (totalRows + row);
+    }
+    totalRows += actual->size();
+  }
+  ASSERT_EQ(totalRows, (kNumSpillRuns + 2) * 1'024);
+  const auto stats = statWriter_.runtimeStats();
+  ASSERT_GT(
+      stats.count(std::string(ExternalSorter::kNumParallelGatherBatches)), 0);
+  ASSERT_GT(
+      stats.at(std::string(ExternalSorter::kNumParallelGatherBatches)).sum, 0);
+  sorter.reset();
+  referenceSorter.reset();
+  allNullBatch.reset();
+  constantValueBatch.reset();
+  ASSERT_EQ(pool_->usedBytes(), 0);
+
+  // Also verify early destruction mid-merge while background gather tasks are
+  // actively in flight releases all memory cleanly.
+  auto abortDirectory = TempDirectoryPath::create();
+  auto abortConfig = getSpillConfig(abortDirectory->getPath());
+  abortConfig.parallelMergeEnabled = true;
+  abortConfig.writeBufferSize = 4'096;
+  abortConfig.readBufferSize = 4'096;
+  exec::SpillStats abortStats;
+  auto abortSorter = std::make_unique<ExternalSorter>(
+      inputType_,
+      sortColumnIndices_,
+      sortCompareFlags_,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &abortConfig,
+      &abortStats);
+  for (int i{0}; i < 6; ++i) {
+    abortSorter->addInput(fuzzer.fuzzRow(inputType_));
+    abortSorter->spill();
+  }
+  abortSorter->noMoreInput();
+  auto firstBatch = abortSorter->getOutput(500);
+  ASSERT_NE(firstBatch, nullptr);
+  firstBatch.reset();
+  abortSorter.reset();
+  ASSERT_EQ(pool_->usedBytes(), 0);
+}
+
+DEBUG_ONLY_TEST_P(ExternalSorterTest, parallelGatherMergeWorkerFailure) {
+  auto spillDirectory = TempDirectoryPath::create();
+  auto spillConfig = getSpillConfig(spillDirectory->getPath());
+  spillConfig.parallelMergeEnabled = true;
+  spillConfig.writeBufferSize = 4'096;
+  spillConfig.readBufferSize = 4'096;
+  exec::SpillStats spillStats;
+  auto sorter = std::make_unique<ExternalSorter>(
+      inputType_,
+      sortColumnIndices_,
+      sortCompareFlags_,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &spillConfig,
+      &spillStats);
+
+  VectorFuzzer fuzzer({.vectorSize = 1'024}, fuzzerPool_.get());
+  for (int i{0}; i < 6; ++i) {
+    sorter->addInput(fuzzer.fuzzRow(inputType_));
+    sorter->spill();
+  }
+  sorter->noMoreInput();
+
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::ExternalSorter::parallelGather",
+      std::function<void(uint64_t*)>([](uint64_t* batchOrdinal) {
+        if (*batchOrdinal == 1) {
+          VELOX_FAIL("Injected parallel gatherCopy failure");
+        }
+      }));
+
+  // Batch 1 succeeds while Batch 2 fails in the background and Batches 3..4
+  // are concurrently queued; Batch 2's getOutput() must surface the error and
+  // teardown must release all pinned/output memory cleanly.
+  auto batch1 = sorter->getOutput(500);
+  ASSERT_NE(batch1, nullptr);
+  VELOX_ASSERT_THROW(
+      sorter->getOutput(500), "Injected parallel gatherCopy failure");
+  batch1.reset();
+  sorter.reset();
+  ASSERT_EQ(pool_->usedBytes(), 0);
+
+  // Also verify that a worker exception encountered during mid-merge spill()
+  // reclamation is deferred cleanly and rethrown on the next getOutput().
+  auto deferredDirectory = TempDirectoryPath::create();
+  auto deferredConfig = getSpillConfig(deferredDirectory->getPath());
+  deferredConfig.parallelMergeEnabled = true;
+  deferredConfig.writeBufferSize = 4'096;
+  deferredConfig.readBufferSize = 4'096;
+  exec::SpillStats deferredStats;
+  auto deferredSorter = std::make_unique<ExternalSorter>(
+      inputType_,
+      sortColumnIndices_,
+      sortCompareFlags_,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &deferredConfig,
+      &deferredStats);
+  for (int i{0}; i < 6; ++i) {
+    deferredSorter->addInput(fuzzer.fuzzRow(inputType_));
+    deferredSorter->spill();
+  }
+  deferredSorter->noMoreInput();
+
+  auto deferredBatch1 = deferredSorter->getOutput(500);
+  ASSERT_NE(deferredBatch1, nullptr);
+  ASSERT_NO_THROW(deferredSorter->spill());
+  VELOX_ASSERT_THROW(
+      deferredSorter->getOutput(500), "Injected parallel gatherCopy failure");
+  deferredBatch1.reset();
+  deferredSorter.reset();
+  ASSERT_EQ(pool_->usedBytes(), 0);
+}
+
+TEST_P(ExternalSorterTest, parallelGatherMergeExecutorRejection) {
+  // Executor that rejects every submission to exercise the inline driver-thread
+  // fallback path in scheduleParallelGatherBatch().
+  class RejectingExecutor : public folly::Executor {
+   public:
+    // Throws on every task submission to simulate executor queue rejection.
+    void add(folly::Func /*func*/) override {
+      throw std::runtime_error("executor rejected");
+    }
+  };
+
+  statWriter_.clear();
+  auto spillDirectory = TempDirectoryPath::create();
+  auto syncDirectory = TempDirectoryPath::create();
+  RejectingExecutor rejectingExecutor;
+  auto spillConfig = getSpillConfig(spillDirectory->getPath());
+  spillConfig.parallelMergeEnabled = true;
+  spillConfig.executor = &rejectingExecutor;
+  spillConfig.writeBufferSize = 4'096;
+  spillConfig.readBufferSize = 4'096;
+
+  auto syncConfig = getSpillConfig(syncDirectory->getPath());
+  syncConfig.parallelMergeEnabled = false;
+  syncConfig.writeBufferSize = 4'096;
+  syncConfig.readBufferSize = 4'096;
+
+  exec::SpillStats spillStats;
+  exec::SpillStats syncStats;
+  auto sorter = std::make_unique<ExternalSorter>(
+      inputType_,
+      sortColumnIndices_,
+      sortCompareFlags_,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &spillConfig,
+      &spillStats);
+  auto referenceSorter = std::make_unique<ExternalSorter>(
+      inputType_,
+      sortColumnIndices_,
+      sortCompareFlags_,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &syncConfig,
+      &syncStats);
+
+  VectorFuzzer fuzzer({.vectorSize = 1'024}, fuzzerPool_.get());
+  for (int i{0}; i < 5; ++i) {
+    auto batch = fuzzer.fuzzRow(inputType_);
+    sorter->addInput(batch);
+    sorter->spill();
+    referenceSorter->addInput(batch);
+    referenceSorter->spill();
+  }
+  sorter->noMoreInput();
+  referenceSorter->noMoreInput();
+
+  vector_size_t totalRows{0};
+  for (;;) {
+    auto actual = sorter->getOutput(1'024);
+    auto expected = referenceSorter->getOutput(1'024);
+    if (expected == nullptr) {
+      ASSERT_EQ(actual, nullptr);
+      break;
+    }
+    ASSERT_NE(actual, nullptr);
+    velox::test::assertEqualVectors(expected, actual);
+    totalRows += actual->size();
+  }
+  ASSERT_EQ(totalRows, 5 * 1'024);
+  const auto stats = statWriter_.runtimeStats();
+  ASSERT_EQ(
+      stats.count(std::string(ExternalSorter::kNumParallelGatherBatches)), 0);
+  ASSERT_EQ(
+      stats.count(std::string(ExternalSorter::kParallelGatherCpuNanos)), 0);
+  sorter.reset();
+  referenceSorter.reset();
+  ASSERT_EQ(pool_->usedBytes(), 0);
+}
+
+TEST_P(ExternalSorterTest, parallelGatherMergeZeroWorkerAlloc) {
+  // Executes each submitted gather task on a background worker thread while the
+  // driver is blocked in add(), asserting that worker gatherCopy() performs
+  // zero allocations against 'pool_'.
+  class ZeroAllocCheckingExecutor : public folly::Executor {
+   public:
+    explicit ZeroAllocCheckingExecutor(memory::MemoryPool* pool)
+        : pool_(pool) {}
+
+    // Runs 'func' on a dedicated worker thread and verifies 'pool_' observes
+    // zero allocations and zero net byte delta while 'func' executes.
+    void add(folly::Func func) override {
+      const auto driverThreadId = std::this_thread::get_id();
+      const auto allocsBefore = pool_->stats().numAllocs;
+      const auto bytesBefore = pool_->usedBytes();
+      bool ranOnWorker{false};
+      std::thread worker([&, func = std::move(func)]() mutable {
+        ranOnWorker = (std::this_thread::get_id() != driverThreadId);
+        func();
+      });
+      worker.join();
+      EXPECT_TRUE(ranOnWorker);
+      EXPECT_EQ(pool_->stats().numAllocs, allocsBefore);
+      EXPECT_EQ(pool_->usedBytes(), bytesBefore);
+      ++numExecuted_;
+    }
+
+    // Returns the number of gather tasks executed on worker threads.
+    int numExecuted() const {
+      return numExecuted_;
+    }
+
+   private:
+    // Sorter memory pool checked for zero allocations on worker threads.
+    memory::MemoryPool* const pool_;
+    // Count of tasks executed via add().
+    int numExecuted_{0};
+  };
+
+  const auto schema = ROW({
+      {"c0", BIGINT()},
+      {"c1", INTEGER()},
+      {"c2", SMALLINT()},
+      {"c3", REAL()},
+      {"c4", DOUBLE()},
+      {"c5", BOOLEAN()},
+      {"c6", VARCHAR()},
+  });
+  const std::vector<column_index_t> sortCols{4, 1};
+  const std::vector<CompareFlags> sortFlags{
+      {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue},
+      {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue},
+  };
+
+  auto spillDirectory = TempDirectoryPath::create();
+  auto syncDirectory = TempDirectoryPath::create();
+  ZeroAllocCheckingExecutor checkingExecutor(pool_.get());
+  auto spillConfig = getSpillConfig(spillDirectory->getPath());
+  spillConfig.parallelMergeEnabled = true;
+  spillConfig.executor = &checkingExecutor;
+  spillConfig.writeBufferSize = 4'096;
+  spillConfig.readBufferSize = 4'096;
+  auto syncSpillConfig = getSpillConfig(syncDirectory->getPath());
+  syncSpillConfig.parallelMergeEnabled = false;
+  syncSpillConfig.writeBufferSize = 4'096;
+  syncSpillConfig.readBufferSize = 4'096;
+
+  exec::SpillStats spillStats;
+  exec::SpillStats syncSpillStats;
+  auto sorter = std::make_unique<ExternalSorter>(
+      schema,
+      sortCols,
+      sortFlags,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &spillConfig,
+      &spillStats);
+  auto referenceSorter = std::make_unique<ExternalSorter>(
+      schema,
+      sortCols,
+      sortFlags,
+      pool_.get(),
+      &nonReclaimableSection_,
+      prefixSortConfig_,
+      &syncSpillConfig,
+      &syncSpillStats);
+
+  VectorFuzzer::Options fuzzerOpts;
+  fuzzerOpts.vectorSize = 1'024;
+  fuzzerOpts.nullRatio = 0.25;
+  fuzzerOpts.stringLength = 64;
+  fuzzerOpts.stringVariableLength = true;
+  VectorFuzzer fuzzer(fuzzerOpts, fuzzerPool_.get());
+
+  constexpr int kNumSpillRuns{6};
+  for (int i{0}; i < kNumSpillRuns; ++i) {
+    auto batch = fuzzer.fuzzRow(schema);
+    sorter->addInput(batch);
+    sorter->spill();
+    referenceSorter->addInput(batch);
+    referenceSorter->spill();
+  }
+  sorter->noMoreInput();
+  referenceSorter->noMoreInput();
+
+  vector_size_t totalRows{0};
+  for (;;) {
+    auto actual = sorter->getOutput(2'048);
+    auto expected = referenceSorter->getOutput(2'048);
+    if (expected == nullptr) {
+      ASSERT_EQ(actual, nullptr);
+      break;
+    }
+    ASSERT_NE(actual, nullptr);
+    ASSERT_EQ(actual->size(), expected->size());
+    for (vector_size_t row{0}; row < expected->size(); ++row) {
+      ASSERT_EQ(
+          expected->compare(
+              actual.get(),
+              row,
+              row,
+              CompareFlags{
+                  true,
+                  true,
+                  false,
+                  CompareFlags::NullHandlingMode::kNullAsValue,
+              }),
+          0)
+          << "Mismatch at row " << (totalRows + row);
+    }
+    totalRows += actual->size();
+  }
+  ASSERT_EQ(totalRows, kNumSpillRuns * 1'024);
+  ASSERT_EQ(checkingExecutor.numExecuted(), 3);
+  sorter.reset();
+  referenceSorter.reset();
+  ASSERT_EQ(pool_->usedBytes(), 0);
 }
 
 VELOX_INSTANTIATE_TEST_SUITE_P(

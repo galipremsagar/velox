@@ -29,6 +29,7 @@
 
 namespace facebook::velox {
 class DecodedVector;
+class Variant;
 } // namespace facebook::velox
 
 namespace facebook::velox::connector::paimon {
@@ -147,6 +148,16 @@ class PaimonBinaryWriter {
       int32_t pos,
       const DecodedVector& decoded,
       vector_size_t row,
+      const Type& type,
+      int32_t timestampPrecision);
+
+  /// Writes field 'pos' of a row from 'value' of 'type', as writeField() of a
+  /// vector writes a value: a null 'value' is setNullField(). A DECIMAL is the
+  /// BIGINT or HUGEINT of its unscaled value, and a DATE the INTEGER of its
+  /// days, as BaseVector::variantAt() returns them.
+  void writeField(
+      int32_t pos,
+      const Variant& value,
       const Type& type,
       int32_t timestampPrecision);
 

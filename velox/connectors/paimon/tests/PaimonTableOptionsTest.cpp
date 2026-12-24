@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <cmath>
 #include <limits>
 
 #include "velox/common/base/Exceptions.h"
@@ -38,6 +39,18 @@ TEST(PaimonTableOptionsTest, parseBoolean) {
   }
 }
 
+TEST(PaimonTableOptionsTest, isDigit) {
+  for (char character = '0'; character <= '9'; ++character) {
+    EXPECT_TRUE(isDigit(character)) << character;
+  }
+  // The characters around the digits, and the first byte of the UTF-8 of the
+  // Arabic-Indic digit zero.
+  for (const char character :
+       {'/', ':', 'a', ' ', '-', '+', '.', '\0', '\xd9'}) {
+    EXPECT_FALSE(isDigit(character)) << static_cast<int>(character);
+  }
+}
+
 TEST(PaimonTableOptionsTest, parseInteger) {
   EXPECT_EQ(PaimonTableOptions::parseInteger("k", "42"), 42);
   EXPECT_EQ(PaimonTableOptions::parseInteger("k", "+7"), 7);
@@ -54,6 +67,65 @@ TEST(PaimonTableOptionsTest, parseInteger) {
     VELOX_ASSERT_THROW(
         PaimonTableOptions::parseInteger("k", value),
         "Paimon table option must be an integer: k");
+  }
+}
+
+TEST(PaimonTableOptionsTest, parseDouble) {
+  struct TestParam {
+    std::string value;
+    double expected;
+
+    std::string debugString() const {
+      return fmt::format("value '{}', expected {}", value, expected);
+    }
+  };
+  std::vector<TestParam> testSettings = {
+      {"0.1", 0.1},
+      {"1e-2", 0.01},
+      {" \t0.5\n", 0.5},
+      {"+.5", 0.5},
+      {"5.", 5.0},
+      {"1E3", 1'000.0},
+      {"2.5f", 2.5},
+      {"-2.5D", -2.5},
+      {"Infinity", std::numeric_limits<double>::infinity()},
+      {"-Infinity", -std::numeric_limits<double>::infinity()},
+      {"1e400", std::numeric_limits<double>::infinity()},
+      {"1e-400", 0.0},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    EXPECT_EQ(
+        PaimonTableOptions::parseDouble("k", testData.value),
+        testData.expected);
+  }
+  EXPECT_TRUE(std::isnan(PaimonTableOptions::parseDouble("k", "NaN")));
+  EXPECT_TRUE(std::isnan(PaimonTableOptions::parseDouble("k", "-NaN")));
+  EXPECT_TRUE(std::signbit(PaimonTableOptions::parseDouble("k", "-0")));
+  for (const auto* value :
+       {"",
+        " ",
+        "-",
+        ".",
+        "e5",
+        "1e",
+        "1e+",
+        "0x1p3",
+        "inf",
+        "Inf",
+        "infinity",
+        "nan",
+        "NaNd",
+        "1ff",
+        "1.5.5",
+        "1 5",
+        "1 d",
+        "1_000",
+        "--1"}) {
+    SCOPED_TRACE(value);
+    VELOX_ASSERT_THROW(
+        PaimonTableOptions::parseDouble("k", value),
+        "Paimon table option must be a number: k");
   }
 }
 
@@ -123,6 +195,89 @@ TEST(PaimonTableOptionsTest, splitList) {
       PaimonTableOptions::splitList(",a,,b,,"),
       testing::ElementsAre("", "a", "", "b"));
   EXPECT_THAT(PaimonTableOptions::splitList(",,"), testing::IsEmpty());
+}
+
+TEST(PaimonTableOptionsTest, split) {
+  EXPECT_THAT(
+      PaimonTableOptions::split("bloom-filter.id.items", '.'),
+      testing::ElementsAre("bloom-filter", "id", "items"));
+  // A value without the delimiter stays whole, even when empty.
+  EXPECT_THAT(PaimonTableOptions::split("", '.'), testing::ElementsAre(""));
+  // Trailing empty fields are dropped, but not leading or inner ones.
+  EXPECT_THAT(
+      PaimonTableOptions::split(".a..b..", '.'),
+      testing::ElementsAre("", "a", "", "b"));
+  EXPECT_THAT(PaimonTableOptions::split("..", '.'), testing::IsEmpty());
+}
+
+TEST(PaimonTableOptionsTest, trim) {
+  using namespace std::string_view_literals;
+  EXPECT_EQ(PaimonTableOptions::trim(" a b "), "a b");
+  EXPECT_EQ(PaimonTableOptions::trim(" \t "), "");
+  EXPECT_EQ(PaimonTableOptions::trim(""), "");
+  // Java's String.trim() removes the control characters, NUL included, but
+  // not DEL or other whitespace, such as U+3000.
+  EXPECT_EQ(PaimonTableOptions::trim("\0\t\n\v\f\r\x1f a\x01"sv), "a");
+  EXPECT_EQ(PaimonTableOptions::trim("\x7f"), "\x7f");
+  EXPECT_EQ(PaimonTableOptions::trim("\xe3\x80\x80"), "\xe3\x80\x80");
+}
+
+TEST(PaimonTableOptionsTest, isBlank) {
+  using namespace std::string_view_literals;
+  for (const auto value : {""sv, " "sv, "\t\n\v\f\r"sv, "\x1c\x1d\x1e\x1f"sv}) {
+    SCOPED_TRACE(testing::PrintToString(value));
+    EXPECT_TRUE(PaimonTableOptions::isBlank(value));
+  }
+  // Control characters that are not whitespace in Java, NUL included, and
+  // whitespace beyond ASCII, such as U+3000, which Java's
+  // Character.isWhitespace() also takes.
+  for (const auto value :
+       {"a"sv, " a "sv, "\0"sv, "\x01"sv, "\x1b"sv, "\xe3\x80\x80"sv}) {
+    SCOPED_TRACE(testing::PrintToString(value));
+    EXPECT_FALSE(PaimonTableOptions::isBlank(value));
+  }
+}
+
+TEST(PaimonTableOptionsTest, parseIndexColumn) {
+  struct TestParam {
+    std::string name;
+    std::string column;
+    std::optional<std::string> mapKey;
+
+    std::string debugString() const {
+      return fmt::format("name '{}'", name);
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"id", "id", std::nullopt},
+      {"attrs[color]", "attrs", "color"},
+      // The key is between the first '[' and the last ']'.
+      {"attrs[]", "attrs", ""},
+      {"m[a][b]", "m", "a][b"},
+      // A name that does not end with ']' names a column.
+      {"attrs[color", "attrs[color", std::nullopt},
+      {"attrs]", "attrs]", std::nullopt},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto column = PaimonTableOptions::parseIndexColumn(testData.name);
+    EXPECT_EQ(column.column, testData.column);
+    EXPECT_EQ(column.mapKey, testData.mapKey);
+  }
+}
+
+TEST(PaimonTableOptionsTest, fileIndexKind) {
+  using Kind = PaimonTableOptions::FileIndexKind;
+  EXPECT_EQ(
+      PaimonTableOptions::fileIndexKind("bloom-filter"), Kind::kBloomFilter);
+  EXPECT_EQ(PaimonTableOptions::fileIndexKind("bitmap"), Kind::kBitmap);
+  EXPECT_EQ(PaimonTableOptions::fileIndexKind("bsi"), Kind::kBsi);
+  EXPECT_EQ(
+      PaimonTableOptions::fileIndexKind("range-bitmap"), Kind::kRangeBitmap);
+  // Paimon Java looks the type up by its exact name.
+  VELOX_ASSERT_THROW(
+      PaimonTableOptions::fileIndexKind("Bitmap"),
+      "Paimon file index type must be bloom-filter, bitmap, bsi or range-bitmap: Bitmap");
 }
 
 } // namespace

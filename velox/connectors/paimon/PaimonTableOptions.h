@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -135,6 +136,13 @@ class PaimonTableOptions {
   /// an optional sign, then decimal digits.
   static int32_t parseInteger(std::string_view key, std::string_view value);
 
+  /// Parses 'value' of the double option 'key' as Java's Double.parseDouble
+  /// does: a decimal number with an optional sign, fraction, exponent and 'f',
+  /// 'F', 'd' or 'D' suffix, or 'NaN' or 'Infinity' with an optional sign,
+  /// without the characters up to ' ' around it. Hexadecimal numbers, which
+  /// Java also takes, fail.
+  static double parseDouble(std::string_view key, std::string_view value);
+
   /// Parses 'value' of the memory size option 'key' as Paimon Java's
   /// MemorySize.parse does, and returns it in bytes. The value is decimal
   /// digits, then a unit, with optional whitespace around and between them.
@@ -148,6 +156,67 @@ class PaimonTableOptions {
   /// does: drops trailing empty fields, and returns a value without commas
   /// whole, even an empty one.
   static std::vector<std::string> splitList(std::string_view value);
+
+  /// Splits 'value' at 'delimiter' as Java's String.split() does with a
+  /// pattern of only 'delimiter': drops trailing empty fields, and returns a
+  /// value without 'delimiter' whole, even an empty one.
+  static std::vector<std::string_view> split(
+      std::string_view value,
+      char delimiter);
+
+  /// Returns 'value' without the characters up to ' ' around it, as Java's
+  /// String.trim() removes them.
+  static std::string_view trim(std::string_view value);
+
+  /// Returns whether 'value' is empty or holds only the ASCII characters that
+  /// Java's Character.isWhitespace() takes: ' ', '\t' to '\r', and '\x1c' to
+  /// '\x1f'.
+  static bool isBlank(std::string_view value);
+
+  /// Column of a file index, as a 'file-index.<type>.columns' option names
+  /// it: 'column', or 'column[key]' for an index of the values of key 'key'
+  /// in the maps of map column 'column'. For example, 'attrs[color]' indexes
+  /// the value of 'color' in the map of 'attrs' of each row, or a null for a
+  /// null map or a map without 'color'.
+  struct IndexColumn {
+    /// The column, a map column for an index of a map key.
+    std::string column{};
+
+    /// The key of the map entries whose values the index is of. Unset for an
+    /// index of the values of 'column'.
+    std::optional<std::string> mapKey{};
+
+    auto operator<=>(const IndexColumn& other) const = default;
+  };
+
+  /// Parses 'name', a column of a 'file-index.<type>.columns' option, as
+  /// Paimon Java's FileIndexOptions does: a name with a '[' that ends with ']'
+  /// names the map key between its first '[' and the last ']', of the column
+  /// before that '['. Any other name names a column.
+  static IndexColumn parseIndexColumn(std::string_view name);
+
+  /// Type of a file index, as the 'file-index.<type>.columns' option names it.
+  enum class FileIndexKind {
+    /// 'bloom-filter': a bloom filter of the hashes of the values.
+    kBloomFilter,
+    /// 'bitmap': the rows of each value.
+    kBitmap,
+    /// 'bsi': the rows of each bit of the integer values, a bit-sliced index.
+    kBsi,
+    /// 'range-bitmap': the sorted values in a dictionary, and a bit-sliced
+    /// index of the position of the value of each row in it.
+    kRangeBitmap,
+  };
+
+  /// Returns the kind of file index that 'type' of a
+  /// 'file-index.<type>.columns' option names. Throws a user error for a type
+  /// that Paimon Java does not have.
+  static FileIndexKind fileIndexKind(std::string_view type);
 };
+
+/// Returns whether 'character' is a decimal digit, '0' to '9'.
+inline bool isDigit(char character) {
+  return character >= '0' && character <= '9';
+}
 
 } // namespace facebook::velox::connector::paimon

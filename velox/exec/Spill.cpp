@@ -178,9 +178,12 @@ void SpillMergeStream::encodeRowKeyPrefix() {
   prefixKey_->numCompleteKeys = completeKeys;
 }
 
-void SpillMergeStream::pop() {
+void SpillMergeStream::pop(bool detachBatch) {
   VELOX_CHECK(!closed_);
   if (++index_ >= size_) {
+    if (detachBatch) {
+      rowVector_.reset();
+    }
     setNextBatch();
   } else if (prefixKey_.has_value() && !prefixKey_->keys.empty()) {
     encodeRowKeyPrefix();

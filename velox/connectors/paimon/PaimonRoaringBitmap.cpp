@@ -1558,4 +1558,42 @@ std::unique_ptr<PaimonRoaringBitmap> PaimonRoaringBitmap::deserialize(
   return std::make_unique<PaimonRoaringBitmap32>(data);
 }
 
+std::string PaimonRoaringBitmap::serialize32(std::span<const uint32_t> values) {
+  using Kind = RoaringContainer::Kind;
+  for (size_t i = 1; i < values.size(); ++i) {
+    VELOX_CHECK_LT(
+        values[i - 1], values[i], "Values of a Roaring bitmap must ascend");
+  }
+  Roaring32 bitmap;
+  size_t begin{0};
+  while (begin < values.size()) {
+    const auto key = static_cast<uint16_t>(values[begin] >> 16);
+    size_t end{begin + 1};
+    while (end < values.size() && (values[end] >> 16) == key) {
+      ++end;
+    }
+    // RoaringBitmap.add keeps up to 4,096 values of a container in an array,
+    // and more in a bitmap.
+    const auto cardinality = static_cast<int32_t>(end - begin);
+    RoaringContainer container{
+        cardinality <= kRoaringMaxArrayValues ? Kind::kArray : Kind::kBitmap};
+    if (container.kind == Kind::kArray) {
+      container.values.reserve(cardinality);
+      for (auto i = begin; i < end; ++i) {
+        container.values.push_back(static_cast<uint16_t>(values[i]));
+      }
+    } else {
+      container.words.resize(kRoaringBitmapWords);
+      for (auto i = begin; i < end; ++i) {
+        bits::setBit(container.words.data(), values[i] & 0xffff);
+      }
+      container.bitmapCardinality = cardinality;
+    }
+    bitmap.emplace_back(
+        key, runOptimizeRoaring(std::move(container), /*keepRuns=*/false));
+    begin = end;
+  }
+  return serializeRoaring32(bitmap);
+}
+
 } // namespace facebook::velox::connector::paimon

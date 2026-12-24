@@ -386,6 +386,18 @@ TEST(PaimonBinaryRowTest, writeField) {
     }
     return std::string(writer.complete());
   };
+  // Writes the fields from the Variants of the same values.
+  const auto writeVariantRow = [&](vector_size_t row) {
+    auto writer = PaimonBinaryWriter::row(numFields);
+    for (int32_t i = 0; i < numFields; ++i) {
+      writer.writeField(
+          i,
+          fields[i].values->variantAt(row),
+          *fields[i].values->type(),
+          fields[i].timestampPrecision);
+    }
+    return std::string(writer.complete());
+  };
 
   const auto values = makeRow(numFields, [&](auto& writer) {
     writer.writeBoolean(0, true);
@@ -405,6 +417,7 @@ TEST(PaimonBinaryRowTest, writeField) {
     writer.writeTimestamp(14, timestamp, 6);
   });
   EXPECT_EQ(folly::hexlify(writeRow(0)), folly::hexlify(values));
+  EXPECT_EQ(folly::hexlify(writeVariantRow(0)), folly::hexlify(values));
 
   // A null decimal of precision over 18 and a null timestamp of precision over
   // 3 keep their bytes of the variable-length part, as in Paimon Java.
@@ -416,12 +429,16 @@ TEST(PaimonBinaryRowTest, writeField) {
     writer.writeTimestamp(14, std::nullopt, 6);
   });
   EXPECT_EQ(folly::hexlify(writeRow(1)), folly::hexlify(nulls));
+  EXPECT_EQ(folly::hexlify(writeVariantRow(1)), folly::hexlify(nulls));
 
   const auto arrays = maker.arrayVector<int32_t>({{1}});
   const DecodedVector decoded(*arrays);
   auto writer = PaimonBinaryWriter::row(1);
   VELOX_ASSERT_THROW(
       writer.writeField(0, decoded, 0, *arrays->type(), 0),
+      "Type of a Paimon BinaryRow field is not supported: ARRAY<INTEGER>");
+  VELOX_ASSERT_THROW(
+      writer.writeField(0, arrays->variantAt(0), *arrays->type(), 0),
       "Type of a Paimon BinaryRow field is not supported: ARRAY<INTEGER>");
 }
 

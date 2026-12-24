@@ -750,8 +750,9 @@ TEST_F(PaimonTableHandleTest, mergeOptions) {
       make({{"ignore-delete", "yes"}}),
       "Paimon table option must be true or false: ignore-delete");
 
-  // Like Paimon Java, drops trailing empty fields before trimming fields.
-  const auto options = make({{"sequence.field", " value , id,,"},
+  // Like Paimon Java, drops trailing empty fields before trimming fields of
+  // the characters up to ' ', as String.trim() does.
+  const auto options = make({{"sequence.field", "\f value , id\v,,"},
                              {"sequence.field.sort-order", "DESCENDING"}})
                            .mergeOptions();
   EXPECT_EQ(options.sequenceFields, (std::vector<std::string>{"value", "id"}));
@@ -999,10 +1000,10 @@ TEST_F(PaimonTableHandleTest, fieldAggregationOptions) {
   }
   {
     // Like Java's String.split, the nested key drops trailing empty fields,
-    // and Java trims the field names.
+    // and Java's String.trim() trims the field names.
     const auto handle = make({
         {"fields.a.aggregate-function", "nested_update"},
-        {"fields.a.nested-key", " k1 , k2,,"},
+        {"fields.a.nested-key", "\f k1 , k2\v,,"},
         {"fields.a.count-limit", "+10"},
         {"fields.a.distinct", "yes"},
         {"fields.b.aggregate-function", "merge_map_with_keytime"},

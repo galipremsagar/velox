@@ -79,9 +79,6 @@ int main(int argc, char** argv) {
       // from_unixtime throws VeloxRuntimeError when the timestamp is out of the
       // supported range.
       "from_unixtime",
-      // timestamp_millis(bigint) can generate timestamps out of the supported
-      // range that make other functions throw VeloxRuntimeErrors.
-      "timestamp_millis(bigint) -> timestamp",
       // Aliases run the same code as the functions they alias.
       "cardinality",
       "ceiling",

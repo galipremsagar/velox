@@ -22,6 +22,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
+#include "velox/connectors/paimon/PaimonJava.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -41,12 +42,6 @@ constexpr int32_t kNumGlobalIndexFields{5};
 // Precision of DataFileMeta's _CREATION_TIME.
 constexpr int32_t kCreationTimePrecision{3};
 
-// Appends 'value' as Java's DataOutputStream.writeInt does: big endian.
-void appendInt(int32_t value, std::string& out) {
-  const auto bigEndian = folly::Endian::big(value);
-  out.append(reinterpret_cast<const char*>(&bigEndian), sizeof(bigEndian));
-}
-
 // Appends 'value' as Java's DataOutputStream.writeBoolean does.
 void appendBoolean(bool value, std::string& out) {
   out.push_back(value ? 1 : 0);
@@ -56,7 +51,7 @@ void appendBoolean(bool value, std::string& out) {
 // writes a BinaryRow and SerializationUtils.serializeBinaryRow writes a
 // serialized one.
 void appendSized(std::string_view bytes, std::string& out) {
-  appendInt(static_cast<int32_t>(bytes.size()), out);
+  PaimonJava::appendBigEndian(static_cast<int32_t>(bytes.size()), out);
   out.append(bytes);
 }
 
@@ -424,7 +419,7 @@ IndexFile readIndexFile(std::string_view bytes) {
 // Appends 'files' as ObjectSerializer.serializeList does: the number of files,
 // then each file as a BinaryRow with its size first.
 void appendDataFiles(const std::vector<DataFile>& files, std::string& out) {
-  appendInt(static_cast<int32_t>(files.size()), out);
+  PaimonJava::appendBigEndian(static_cast<int32_t>(files.size()), out);
   for (const auto& file : files) {
     appendSized(writeDataFile(file), out);
   }
@@ -456,7 +451,7 @@ std::vector<DataFile> readDataFiles(DataInput& input) {
 }
 
 void appendIndexFiles(const std::vector<IndexFile>& files, std::string& out) {
-  appendInt(static_cast<int32_t>(files.size()), out);
+  PaimonJava::appendBigEndian(static_cast<int32_t>(files.size()), out);
   for (const auto& file : files) {
     appendSized(writeIndexFile(file), out);
   }
@@ -483,10 +478,10 @@ PaimonCommitMessage::Stats PaimonCommitMessage::Stats::empty() {
 std::string PaimonCommitMessage::serialize() const {
   std::string out;
   appendSized(partition, out);
-  appendInt(bucket, out);
+  PaimonJava::appendBigEndian(bucket, out);
   appendBoolean(totalBuckets.has_value(), out);
   if (totalBuckets.has_value()) {
-    appendInt(*totalBuckets, out);
+    PaimonJava::appendBigEndian(*totalBuckets, out);
   }
   appendDataFiles(dataIncrement.newFiles, out);
   appendDataFiles(dataIncrement.deletedFiles, out);

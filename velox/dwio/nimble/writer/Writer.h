@@ -471,4 +471,9 @@ velox::RuntimeMetric runtimeStat(
     const folly::F14FastMap<std::string, velox::RuntimeMetric>& stats,
     std::string_view key);
 
+/// Returns whether a shared dictionary can hold values of 'type': integers and
+/// strings. Every other kind returns false, ARRAY, MAP and ROW included. A
+/// shared dictionary on an array or map column holds its innermost values.
+bool isSharedDictionaryLogicalType(const velox::Type& type);
+
 } // namespace facebook::nimble

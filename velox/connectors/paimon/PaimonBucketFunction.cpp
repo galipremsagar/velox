@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -31,6 +30,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/functions/lib/HiveHash.h"
 #include "velox/vector/FlatVector.h"
 
@@ -52,27 +52,16 @@ std::vector<std::string> parseBucketKeyOption(
     const std::vector<std::string>& partitionKeys,
     const std::vector<std::string>& primaryKeys,
     std::string_view option) {
-  const bool whitespaceOnly =
-      std::all_of(option.begin(), option.end(), [](char character) {
-        return std::isspace(static_cast<unsigned char>(character));
-      });
   // A blank option, such as 'bucket-key' = '' in the table options, is not an
   // error. Paimon Java's TableSchema.originalBucketKeys() treats it as unset
   // (StringUtils.isNullOrWhitespaceOnly), and the bucket key falls back to the
   // primary keys.
-  if (whitespaceOnly) {
+  if (PaimonTableOptions::isBlank(option)) {
     return {};
   }
-  std::vector<std::string_view> names;
-  folly::split(',', option, names);
-  while (!names.empty() && names.back().empty()) {
-    names.pop_back();
-  }
-  std::vector<std::string> keys;
-  keys.reserve(names.size());
+  auto keys = PaimonTableOptions::splitList(option);
   std::unordered_set<std::string> uniqueKeys;
-  for (const auto name : names) {
-    std::string key{name};
+  for (const auto& key : keys) {
     VELOX_USER_CHECK(
         rowType.containsChild(key),
         "Paimon bucket key must be a column of the table: {}",
@@ -89,7 +78,6 @@ std::vector<std::string> parseBucketKeyOption(
     }
     VELOX_USER_CHECK(
         uniqueKeys.insert(key).second, "Duplicate Paimon bucket key: {}", key);
-    keys.push_back(std::move(key));
   }
   return keys;
 }

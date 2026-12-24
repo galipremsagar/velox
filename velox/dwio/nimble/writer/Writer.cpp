@@ -869,6 +869,8 @@ bool isSharedDictionaryScalarKind(ScalarKind scalarKind) {
       scalarKind == ScalarKind::Binary;
 }
 
+} // namespace
+
 bool isSharedDictionaryLogicalType(const velox::Type& type) {
   // Enumerated exhaustively rather than defaulted, so adding a TypeKind is a
   // compile-time decision about shared-dictionary eligibility.
@@ -898,6 +900,8 @@ bool isSharedDictionaryLogicalType(const velox::Type& type) {
       fmt::format(
           "Unknown Velox type kind: {}.", static_cast<int>(type.kind())));
 }
+
+namespace {
 
 template <typename T>
 // NOLINTNEXTLINE(facebook-hte-NullableReturn)

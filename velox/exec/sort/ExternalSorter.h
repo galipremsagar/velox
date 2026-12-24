@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <deque>
+#include <exception>
+
 #include <folly/CancellationToken.h>
 
 #include "velox/exec/ContainerRowSerde.h"
@@ -25,6 +28,11 @@
 #include "velox/exec/sort/PrefixSort.h"
 #include "velox/exec/sort/Sorter.h"
 #include "velox/vector/BaseVector.h"
+
+namespace facebook::velox {
+template <typename T>
+class AsyncSource;
+} // namespace facebook::velox
 
 namespace facebook::velox::exec {
 class SortInputSpiller;
@@ -52,6 +60,13 @@ class ExternalSorter {
   /// already in sort order, and so output without sorting.
   static constexpr std::string_view kNumPresortedRows{
       Sorter::kNumPresortedRows};
+
+  /// Runtime stats for parallel gatherCopy spill merge batches and off-thread
+  /// worker CPU time.
+  static constexpr std::string_view kNumParallelGatherBatches{
+      "numParallelGatherBatches"};
+  static constexpr std::string_view kParallelGatherCpuNanos{
+      "parallelGatherCpuNanos"};
 
   void addInput(const VectorPtr& input);
 
@@ -111,6 +126,103 @@ class ExternalSorter {
   void getOutputWithoutSpill();
 
   void getOutputWithSpill();
+
+  // Encapsulates pipeline state and runtime counters for off-thread parallel
+  // gatherCopy during spilled output merge.
+  struct ParallelSpillOutputGather {
+    // Collected source coordinates and pinned source batches popped from
+    // 'spillMerger_' for a single gatherCopy batch.
+    struct MergeBatchInputs {
+      // Source batch pointer per output row.
+      std::vector<const RowVector*> sources;
+      // Source row index within 'sources[row]' per output row.
+      std::vector<vector_size_t> sourceRows;
+      // Distinct spilled source batches kept alive until gatherCopy completes.
+      std::vector<RowVectorPtr> pinnedSources;
+    };
+
+    // Pairs an optional background gatherCopy task ('nullptr' when already
+    // complete) with driver-owned output and pinned source vectors so
+    // RowVectorPtrs are never captured or destroyed on worker threads.
+    // 'pinnedSources' and 'output' are declared before 'asyncTask' so
+    // destruction releases 'asyncTask' before the vectors it references.
+    struct GatherTask {
+      // Spilled source batches kept alive until 'asyncTask' completes.
+      std::vector<RowVectorPtr> pinnedSources;
+      // Gathered output batch ready to return once 'asyncTask' completes.
+      RowVectorPtr output;
+      // Async gatherCopy completion handle, or nullptr if already complete.
+      std::shared_ptr<AsyncSource<bool>> asyncTask;
+      // Exception captured if 'asyncTask' failed during memory reclamation.
+      std::exception_ptr error;
+    };
+
+    ParallelSpillOutputGather()
+        : outputOffset{0}, numGatherRows{0}, numGatherBatches{0}, cpuNs{0} {}
+
+    // Queued gatherCopy batches in FIFO output order.
+    std::deque<GatherTask> gatherTasks;
+    // Remainder slice when a caller varies 'maxOutputRows' across calls.
+    RowVectorPtr gatherOutput;
+    // Next unread row in 'gatherOutput'.
+    vector_size_t outputOffset;
+    // Number of spilled rows popped from 'spillMerger_' into 'gatherTasks'.
+    uint64_t numGatherRows;
+    // Accumulated runtime stats emitted once on merge completion.
+    uint64_t numGatherBatches;
+    // Accumulated off-thread worker CPU time in nanoseconds.
+    uint64_t cpuNs;
+  };
+
+  // Returns true when spilled output merge can dispatch gatherCopy batches in
+  // parallel onto 'spillConfig_->executor'.
+  bool canParallelGatherMerge() const;
+
+  // Returns true when parallel spilled output gather merge is active.
+  bool hasSpillOutputGather() const;
+
+  // Prefetches and returns the next output batch using
+  // 'parallelSpillOutputGather_'.
+  RowVectorPtr getOutputWithParallelSpillGather(vector_size_t maxOutputRows);
+
+  // Returns true when another gather batch of 'nextBatchRows' fits within
+  // batch-count and byte prefetch limits while satisfying 'targetRows'.
+  bool canPrefetchNextGatherBatch(
+      vector_size_t nextBatchRows,
+      vector_size_t targetRows) const;
+
+  // Pops 'batchSize' ordered rows from 'spillMerger_' and records their source
+  // batches, row indices, and pinning metadata.
+  ParallelSpillOutputGather::MergeBatchInputs collectMergeBatch(
+      vector_size_t batchSize);
+
+  // Allocates an output batch and dispatches gatherCopy for 'batchSize' rows.
+  void scheduleParallelGatherBatch(vector_size_t batchSize);
+
+  // Waits for 'task.asyncTask' if still active, records off-thread CPU time if
+  // it executed on a worker thread, and releases 'task.asyncTask' and
+  // 'task.pinnedSources'.
+  void waitForGatherTask(ParallelSpillOutputGather::GatherTask& task);
+
+  // Pops the next completed batch from
+  // 'parallelSpillOutputGather_->gatherTasks', releasing pinned source vectors
+  // on this thread.
+  RowVectorPtr getNextParallelGatherOutputBatch();
+
+  // Returns an output RowVector of exact 'targetRows' from the parallel gather
+  // pipeline.
+  RowVectorPtr getParallelGatherOutput(vector_size_t targetRows);
+
+  // Emits accumulated parallel gather runtime stats onto thread-local operator
+  // stats and resets 'parallelSpillOutputGather_' on normal merge completion.
+  void finishParallelSpillGather();
+
+  // Waits for in-flight gather tasks during memory reclamation and releases
+  // their pinned source vectors while preserving gathered output rows.
+  void reclaimPendingGatherMemory();
+
+  // Drains and discards all queued gather state on teardown without allocating.
+  void drainPendingGatherTasks() noexcept;
 
   // Spill during input stage.
   void spillInput();
@@ -174,5 +286,8 @@ class ExternalSorter {
 
   // The number of rows that has been returned.
   uint64_t numOutputRows_{0};
+
+  // Populated when parallel gatherCopy merge is active.
+  std::optional<ParallelSpillOutputGather> parallelSpillOutputGather_;
 };
 } // namespace facebook::velox::exec

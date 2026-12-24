@@ -16,6 +16,7 @@
 
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <limits>
@@ -26,10 +27,14 @@
 #include "folly/CancellationToken.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/caching/FileIds.h"
+#include "velox/common/caching/ScanTracker.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/tests/TestUtils.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/common/DirectBufferedInput.h"
+#include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/tablet/FileLayout.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
@@ -41,6 +46,7 @@
 
 #include <fmt/core.h>
 #include <fmt/ranges.h> // IWYU pragma: keep
+#include <algorithm>
 
 using namespace facebook::nimble;
 using namespace facebook;
@@ -51,6 +57,17 @@ enum class CreationMode { kDirect, kCached };
 
 int32_t sharedDictionaryValue(velox::vector_size_t row) {
   return row % 2 == 0 ? 0 : std::numeric_limits<int32_t>::max();
+}
+
+// Reads all bytes of 'stream'.
+std::string readAll(velox::dwio::common::SeekableInputStream& stream) {
+  std::string bytes;
+  const void* data{nullptr};
+  int32_t size{0};
+  while (stream.Next(&data, &size)) {
+    bytes.append(static_cast<const char*>(data), size);
+  }
+  return bytes;
 }
 
 // Keeps the cancellation token of the last read, so a test can check which
@@ -1004,6 +1021,47 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   EXPECT_FALSE(plainLoader);
 }
 
+TEST_P(ReaderBaseTest, prefetchedStripeDictionaryAlphabetLoader) {
+  const auto fileData =
+      writeSharedDictionaryFile(SharedDictionaryScope::Stripe);
+  // Keep the file out of memory so the check below sees any fallback read.
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setFilePreloadThreshold(0);
+  auto reader = createReaderBase(fileData, readerOpts);
+  const auto sharedStreamId = sharedDictionaryStreamId(*reader);
+  ASSERT_TRUE(
+      reader->tablet().stripeDictionaryStreamId(sharedStreamId).has_value());
+
+  const std::vector<uint32_t> streamIds{sharedStreamId};
+  std::weak_ptr<PrefetchedStripe> weakPrefetchedStripe;
+  DictionaryAlphabetLoader loader;
+  {
+    auto prefetchedStripe = PrefetchedStripe::load(
+        reader, reader->tablet().stripeIdentifier(0), streamIds);
+    weakPrefetchedStripe = prefetchedStripe;
+    StripeStreams streams(reader);
+    streams.setStripe(0);
+    streams.setPrefetchedStripe(std::move(prefetchedStripe));
+    auto valueInput = streams.enqueue(sharedStreamId);
+    ASSERT_NE(valueInput, nullptr);
+    // The value and dictionary streams came from the prefetched stripe.
+    EXPECT_EQ(reader->input().nextFetchSize(), 0);
+    streams.load();
+    loader = streams.dictionaryAlphabetLoader(sharedStreamId);
+    ASSERT_TRUE(loader);
+  }
+  // The dictionary bytes were copied, so the pending alphabet loader does not
+  // keep the prefetched stripe alive.
+  EXPECT_TRUE(weakPrefetchedStripe.expired());
+  const auto alphabet = loader();
+  ASSERT_NE(alphabet, nullptr);
+  EXPECT_EQ(alphabet->entryCount(), 2);
+  EXPECT_EQ(alphabet->physicalValueAt<int32_t>(0), 0);
+  EXPECT_EQ(
+      alphabet->physicalValueAt<int32_t>(1),
+      std::numeric_limits<int32_t>::max());
+}
+
 INSTANTIATE_TEST_CASE_P(
     AllCreationModes,
     ReaderBaseTest,
@@ -1038,7 +1096,11 @@ class StripeStreamsMultiStripeTest
     fileData_ = writeMultiStripeFile();
   }
 
-  std::string writeMultiStripeFile() {
+  // Writes 3 stripes of 'rowsPerStripe' rows. With 'scrambleValues', column
+  // 'a' holds hashed values that do not encode compactly, for long streams.
+  std::string writeMultiStripeFile(
+      velox::vector_size_t rowsPerStripe = 100,
+      bool scrambleValues = false) {
     std::string file;
     velox::test::VectorMaker vectorMaker(pool_.get());
 
@@ -1057,15 +1119,22 @@ class StripeStreamsMultiStripeTest
         std::move(writerOptions));
 
     for (int stripe = 0; stripe < 3; ++stripe) {
-      const auto offset = stripe * 100;
+      const int64_t offset = stripe * rowsPerStripe;
       auto vector = vectorMaker.rowVector(
           {"a", "b"},
           {vectorMaker.flatVector<int64_t>(
-               100, [offset](auto i) { return offset + i; }),
-           vectorMaker.flatVector<velox::StringView>(100, [offset](auto i) {
-             return velox::StringView::makeInline(
-                 "v" + std::to_string(offset + i));
-           })});
+               rowsPerStripe,
+               [offset, scrambleValues](auto i) -> int64_t {
+                 return scrambleValues ? static_cast<int64_t>(
+                                             static_cast<uint64_t>(offset + i) *
+                                             0x9E3779B97F4A7C15ULL)
+                                       : offset + i;
+               }),
+           vectorMaker.flatVector<velox::StringView>(
+               rowsPerStripe, [offset](auto i) {
+                 return velox::StringView::makeInline(
+                     "v" + std::to_string(offset + i));
+               })});
       writer->write(vector);
     }
     writer->close();
@@ -1081,6 +1150,68 @@ class StripeStreamsMultiStripeTest
     opts.setMetadataIoStats(metadataIoStats_);
     opts.setIndexIoStats(indexIoStats_);
     return opts;
+  }
+
+  // Reader options that keep the file out of memory, as production readers of
+  // large files do. A preloaded file is served from memory, which would hide
+  // whether a stream came from a PrefetchedStripe.
+  velox::dwio::common::ReaderOptions makeReaderOptionsNoPreload() {
+    auto opts = makeReaderOptions();
+    opts.setFilePreloadThreshold(0);
+    return opts;
+  }
+
+  // Returns a BufferedInput over 'file', or a DirectBufferedInput with
+  // 'loadQuantum', which reads a stream's bytes on its first Next().
+  std::unique_ptr<velox::dwio::common::BufferedInput> makeInput(
+      std::shared_ptr<velox::ReadFile> file,
+      bool directInput,
+      int32_t loadQuantum = velox::io::ReaderOptions::kDefaultLoadQuantum) {
+    if (!directInput) {
+      return std::make_unique<velox::dwio::common::BufferedInput>(
+          std::move(file), velox::FileIoContext{.pool = pool_.get()});
+    }
+    auto& ids = velox::fileIds();
+    velox::io::ReaderOptions ioOptions(pool_.get());
+    ioOptions.setDataIoStats(dataIoStats_);
+    ioOptions.setMetadataIoStats(metadataIoStats_);
+    ioOptions.setLoadQuantum(loadQuantum);
+    return std::make_unique<velox::dwio::common::DirectBufferedInput>(
+        std::move(file),
+        velox::dwio::common::MetricsLog::voidLog(),
+        velox::StringIdLease(ids, "prefetchTestFile"),
+        std::make_shared<velox::cache::ScanTracker>(
+            "prefetchTestTracker", nullptr, 256 << 10),
+        velox::StringIdLease(ids, "prefetchTestGroup"),
+        dataIoStats_,
+        nullptr,
+        /*executor=*/nullptr,
+        ioOptions,
+        velox::FileIoContext{.pool = pool_.get()});
+  }
+
+  // Reads 'streamIds' of 'stripe' the usual way, through a reader of its own.
+  std::vector<std::string> readStreamsOnDemand(
+      uint32_t stripe,
+      const std::vector<uint32_t>& streamIds) {
+    auto reader = ReaderBase::create(
+        makeInput(
+            std::make_shared<velox::InMemoryReadFile>(fileData_),
+            /*directInput=*/false),
+        makeReaderOptionsNoPreload());
+    StripeStreams streams(reader);
+    streams.setStripe(stripe);
+    std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>>
+        inputs;
+    for (const auto streamId : streamIds) {
+      inputs.push_back(streams.enqueue(streamId));
+    }
+    streams.load();
+    std::vector<std::string> bytes;
+    for (auto& streamInput : inputs) {
+      bytes.push_back(readAll(*streamInput));
+    }
+    return bytes;
   }
 
   std::shared_ptr<velox::memory::MemoryPool> pool_;
@@ -1191,6 +1322,187 @@ TEST_P(StripeStreamsMultiStripeTest, preloadCollapsesStripeReads) {
 
   EXPECT_EQ(preadsReadingAllStripes(fileData_.size() + 1), 1);
   EXPECT_GE(preadsReadingAllStripes(0), kStripeCount);
+}
+
+TEST_P(StripeStreamsMultiStripeTest, enqueuedStreamIdsSkipLazyStreams) {
+  auto input = std::make_unique<velox::dwio::common::BufferedInput>(
+      std::make_shared<velox::InMemoryReadFile>(fileData_),
+      velox::FileIoContext{.pool = pool_.get()});
+  auto reader =
+      ReaderBase::create(std::move(input), makeReaderOptionsNoPreload());
+  StripeStreams streams(reader);
+
+  streams.setStripe(0);
+  streams.createLazyInput();
+  auto eagerInput = streams.enqueue(1);
+  auto lazyInput = streams.enqueue(2, /*lazyColumnIo=*/true);
+  EXPECT_THAT(streams.enqueuedStreamIds(), testing::ElementsAre(1));
+
+  streams.setStripe(1);
+  EXPECT_THAT(streams.enqueuedStreamIds(), testing::IsEmpty());
+}
+
+TEST_P(
+    StripeStreamsMultiStripeTest,
+    prefetchedStripeServesStreamsWithoutReads) {
+  constexpr uint32_t kStripe{1};
+  const std::vector<uint32_t> streamIds{1, 2};
+  // Read the expected bytes through a separate reader, so the reader under
+  // test has nothing buffered that a fallback enqueue could reuse.
+  const auto expected = readStreamsOnDemand(kStripe, streamIds);
+
+  for (const bool directInput : {false, true}) {
+    SCOPED_TRACE(fmt::format("directInput={}", directInput));
+    auto countingFile =
+        std::make_shared<velox::tests::utils::CountingReadFile>(fileData_);
+    auto reader = ReaderBase::create(
+        makeInput(countingFile, directInput), makeReaderOptionsNoPreload());
+
+    auto prefetchedStripe = PrefetchedStripe::load(
+        reader, reader->tablet().stripeIdentifier(kStripe), streamIds);
+    const std::weak_ptr<PrefetchedStripe> weakPrefetchedStripe =
+        prefetchedStripe;
+    const auto numReadsAfterPrefetch = countingFile->numReads();
+    StripeStreams streams(reader);
+    streams.setStripe(kStripe);
+    streams.setPrefetchedStripe(std::move(prefetchedStripe));
+    std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>>
+        inputs;
+    for (const auto streamId : streamIds) {
+      inputs.push_back(streams.enqueue(streamId));
+    }
+    // Nothing fell back to the reader's input.
+    EXPECT_EQ(reader->input().nextFetchSize(), 0);
+    streams.load();
+
+    // The streams keep the prefetched stripe alive after StripeStreams drops
+    // it.
+    streams.setStripe(kStripe + 1);
+    EXPECT_FALSE(weakPrefetchedStripe.expired());
+    std::vector<std::string> actual;
+    for (auto& streamInput : inputs) {
+      actual.push_back(readAll(*streamInput));
+    }
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(countingFile->numReads(), numReadsAfterPrefetch);
+    inputs.clear();
+    EXPECT_TRUE(weakPrefetchedStripe.expired());
+  }
+}
+
+TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeLongStreamsSmallQuantum) {
+  constexpr uint32_t kStripe{1};
+  // DirectBufferedInput reads ahead only the first load quantum of a stream
+  // it loads alone or last in a coalesced read; the rest is read on demand.
+  // Streams and the quantum are above DirectBufferedInput::kTinySize, which
+  // takes a different buffer path.
+  constexpr int32_t kLoadQuantum{4 << 10};
+  fileData_ =
+      writeMultiStripeFile(/*rowsPerStripe=*/2'000, /*scrambleValues=*/true);
+  const std::vector<uint32_t> streamIds{1, 2};
+  const auto expected = readStreamsOnDemand(kStripe, streamIds);
+  ASSERT_TRUE(
+      std::any_of(
+          expected.begin(), expected.end(), [](const std::string& bytes) {
+            return bytes.size() > kLoadQuantum;
+          }));
+
+  auto reader = ReaderBase::create(
+      makeInput(
+          std::make_shared<velox::InMemoryReadFile>(fileData_),
+          /*directInput=*/true,
+          kLoadQuantum),
+      makeReaderOptionsNoPreload());
+  StripeStreams streams(reader);
+  streams.setStripe(kStripe);
+  streams.setPrefetchedStripe(
+      PrefetchedStripe::load(
+          reader, reader->tablet().stripeIdentifier(kStripe), streamIds));
+  std::vector<std::unique_ptr<velox::dwio::common::SeekableInputStream>> inputs;
+  for (const auto streamId : streamIds) {
+    inputs.push_back(streams.enqueue(streamId));
+  }
+  EXPECT_EQ(reader->input().nextFetchSize(), 0);
+  streams.load();
+
+  std::vector<std::string> actual;
+  for (auto& streamInput : inputs) {
+    actual.push_back(readAll(*streamInput));
+  }
+  EXPECT_EQ(actual, expected);
+}
+
+TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeMissingStreamFallsBack) {
+  constexpr uint32_t kStripe{1};
+  const auto expected = readStreamsOnDemand(kStripe, {1, 2});
+  auto reader = ReaderBase::create(
+      makeInput(
+          std::make_shared<velox::InMemoryReadFile>(fileData_),
+          /*directInput=*/false),
+      makeReaderOptionsNoPreload());
+
+  StripeStreams streams(reader);
+  streams.setStripe(kStripe);
+  streams.setPrefetchedStripe(
+      PrefetchedStripe::load(
+          reader,
+          reader->tablet().stripeIdentifier(kStripe),
+          std::vector<uint32_t>{1}));
+  auto prefetchedInput = streams.enqueue(1);
+  EXPECT_EQ(reader->input().nextFetchSize(), 0);
+  auto fallbackInput = streams.enqueue(2);
+  EXPECT_GT(reader->input().nextFetchSize(), 0);
+  streams.load();
+
+  EXPECT_EQ(readAll(*prefetchedInput), expected[0]);
+  EXPECT_EQ(readAll(*fallbackInput), expected[1]);
+}
+
+TEST_P(StripeStreamsMultiStripeTest, setPrefetchedStripeChecks) {
+  auto reader = ReaderBase::create(
+      makeInput(
+          std::make_shared<velox::InMemoryReadFile>(fileData_),
+          /*directInput=*/false),
+      makeReaderOptionsNoPreload());
+  const std::vector<uint32_t> streamIds{1};
+  StripeStreams streams(reader);
+  {
+    streams.setStripe(0);
+    NIMBLE_ASSERT_THROW(
+        streams.setPrefetchedStripe(
+            PrefetchedStripe::load(
+                reader, reader->tablet().stripeIdentifier(1), streamIds)),
+        "Prefetched stripe must be the current stripe");
+  }
+  {
+    streams.setStripe(0);
+    auto input = streams.enqueue(1);
+    NIMBLE_ASSERT_THROW(
+        streams.setPrefetchedStripe(
+            PrefetchedStripe::load(
+                reader, reader->tablet().stripeIdentifier(0), streamIds)),
+        "Prefetched stripe must be set before enqueueing streams");
+  }
+}
+
+TEST_P(StripeStreamsMultiStripeTest, prefetchedStripeIoSize) {
+  auto input = std::make_unique<velox::dwio::common::BufferedInput>(
+      std::make_shared<velox::InMemoryReadFile>(fileData_),
+      velox::FileIoContext{.pool = pool_.get()});
+  auto reader = ReaderBase::create(std::move(input), makeReaderOptions());
+  const auto& tablet = reader->tablet();
+  constexpr uint32_t kStripe{2};
+  const std::vector<uint32_t> streamIds{1, 2};
+
+  const auto stripeIdentifier = tablet.stripeIdentifier(kStripe);
+  uint64_t expectedSize{0};
+  for (const auto streamId : streamIds) {
+    ASSERT_FALSE(tablet.stripeDictionaryStreamId(streamId).has_value());
+    expectedSize += tablet.streamSize(stripeIdentifier, streamId);
+  }
+  EXPECT_EQ(
+      PrefetchedStripe::ioSize(*reader, stripeIdentifier, streamIds),
+      expectedSize);
 }
 
 TEST_P(StripeStreamsMultiStripeTest, preloadKeepsQueryCancellation) {

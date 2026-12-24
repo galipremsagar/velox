@@ -158,7 +158,7 @@ FieldAggregation makeFieldAggregation(
     if (auto it = options.find(PaimonTableOptions::fieldNestedKey(column));
         it != options.end()) {
       for (const auto& field : PaimonTableOptions::splitList(it->second)) {
-        aggregation.nestedKey.emplace_back(folly::trimWhitespace(field));
+        aggregation.nestedKey.emplace_back(PaimonTableOptions::trim(field));
       }
     }
   }
@@ -406,14 +406,9 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
       it != options.end()) {
     // Java's String.split drops trailing empty fields before each field is
     // trimmed.
-    std::vector<std::string_view> fields;
-    folly::split(',', it->second, fields);
-    while (!fields.empty() && fields.back().empty()) {
-      fields.pop_back();
-    }
     std::unordered_set<std::string> names;
-    for (auto field : fields) {
-      std::string name(folly::trimWhitespace(field));
+    for (const auto& field : PaimonTableOptions::splitList(it->second)) {
+      std::string name{PaimonTableOptions::trim(field)};
       VELOX_USER_CHECK(
           rowType->containsChild(name),
           "Unknown Paimon sequence field: {}",
